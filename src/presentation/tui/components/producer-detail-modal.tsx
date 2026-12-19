@@ -17,13 +17,25 @@ type ProducerDetailModalProps = {
   values: ProducerArgumentInputValues;
 };
 
+/** Tracks which multi-select options are currently checked. */
+type MultiSelectState = Record<string, Set<string>>;
+
 type TextArgument =
   | Extract<ProducerArgument, { type: "string" }>
   | Extract<ProducerArgument, { type: "number" }>;
 
+type MultiSelectArgument = Extract<ProducerArgument, { type: "multi-select" }>;
+
 /** Narrows arguments rendered by text inputs. */
 function isTextArgument(argument: ProducerArgument): argument is TextArgument {
   return argument.type === "string" || argument.type === "number";
+}
+
+/** Narrows arguments rendered as multi-select checkboxes. */
+function isMultiSelectArgument(
+  argument: ProducerArgument,
+): argument is MultiSelectArgument {
+  return argument.type === "multi-select";
 }
 
 /** Displays producer metadata and editable argument controls. */
@@ -38,6 +50,19 @@ export function ProducerDetailModal({
   const argumentsList = producer.args ?? [];
   const [focusIndex, setFocusIndex] = useState(0);
   const { helpOpen, setHelpShortcutEnabled } = useApp();
+
+  // Track checked options for each multi-select argument
+  const [multiSelectStates, setMultiSelectStates] = useState<MultiSelectState>(
+    () => {
+      const initial: MultiSelectState = {};
+      for (const arg of argumentsList) {
+        if (isMultiSelectArgument(arg) && Array.isArray(arg.default)) {
+          initial[arg.key] = new Set(arg.default as string[]);
+        }
+      }
+      return initial;
+    },
+  );
 
   const focusedArgument = argumentsList[focusIndex];
 
@@ -89,6 +114,23 @@ export function ProducerDetailModal({
           : (currentIndex + direction + options.length) % options.length;
       const nextOption = options[nextIndex];
       if (nextOption) onChange(argument.key, nextOption.value);
+    } else if (argument?.type === "multi-select" && key.name === "space") {
+      // Toggle the first unchecked option or check the last checked one
+      const state = multiSelectStates[argument.key] ?? new Set();
+      const nextValue =
+        [...state].length > 0
+          ? [...state][[...state].length - 1]
+          : argument.options[0]?.value;
+      if (!nextValue) return;
+
+      const newState = new Set(state);
+      if (newState.has(nextValue)) {
+        newState.delete(nextValue);
+      } else {
+        newState.add(nextValue);
+      }
+      setMultiSelectStates((prev) => ({ ...prev, [argument.key]: newState }));
+      onChange(argument.key, [...newState].join(", "));
     }
   });
 
@@ -151,6 +193,44 @@ export function ProducerDetailModal({
                     <text fg={isFocused ? colors.accent : colors.foreground}>
                       {`  [${value === true ? "x" : " "}] ${value === true ? "Enabled" : "Disabled"}  (Space to toggle)`}
                     </text>
+                  ) : isMultiSelectArgument(argument) ? (
+                    <box flexDirection="column" gap={0} paddingX={2}>
+                      {argument.options.map((option) => {
+                        const isChecked = (
+                          multiSelectStates[argument.key] ?? new Set()
+                        ).has(option.value);
+                        return (
+                          <text
+                            fg={isChecked ? colors.accent : colors.muted}
+                            key={option.value}
+                          >
+                            {`  [${isChecked ? "x" : " "}] ${option.label}  `}
+                          </text>
+                        );
+                      })}
+                      <text fg={colors.muted}>
+                        {`      (Space to toggle selections)`}
+                      </text>
+                      <input
+                        focused={isFocused}
+                        onChange={(nextValue) => {
+                          onChange(argument.key, nextValue);
+                          // Update internal state from user input
+                          const parts = nextValue
+                            .split(",")
+                            .map((s) => s.trim())
+                            .filter(Boolean);
+                          setMultiSelectStates((prev) => ({
+                            ...prev,
+                            [argument.key]: new Set(parts),
+                          }));
+                        }}
+                        placeholder="Custom separators (comma-separated)"
+                        value={String(value ?? "")}
+                        width="100%"
+                      />
+                      <text fg={colors.muted}> {`Enter custom values`}</text>
+                    </box>
                   ) : (
                     <box flexDirection="row" gap={1}>
                       {argument.options.map((option) => (

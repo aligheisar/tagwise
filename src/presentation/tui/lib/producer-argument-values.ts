@@ -8,16 +8,18 @@ import type {
 function toProducerArgumentInputValues(
   producer: Producer,
 ): ProducerArgumentInputValues {
-  return Object.fromEntries(
-    (producer.args ?? [])
-      .filter((argument) => argument.default !== undefined)
-      .map((argument) => [
-        argument.key,
-        typeof argument.default === "boolean"
-          ? argument.default
-          : String(argument.default),
-      ]),
-  );
+  const entries = (producer.args ?? []).flatMap((argument) => {
+    if (argument.default === undefined) return [];
+    if (argument.type === "multi-select") {
+      // Store as comma-separated string for input field
+      return [[argument.key, (argument.default as string[]).join(", ")]];
+    }
+    if (typeof argument.default === "boolean") {
+      return [[argument.key, argument.default]];
+    }
+    return [[argument.key, String(argument.default)]];
+  });
+  return Object.fromEntries(entries);
 }
 
 /** Validates form values and converts them to producer argument values. */
@@ -25,15 +27,19 @@ function resolveProducerArgumentValues(
   producer: Producer,
   values: ProducerArgumentInputValues,
 ): ProducerArguments {
-  const resolved: Record<string, string | number | boolean> = {};
+  const resolved: Record<string, string | number | boolean | string[]> = {};
   for (const argument of producer.args ?? []) {
     const inputValue = values[argument.key];
     const defaultValue =
-      typeof argument.default === "boolean"
+      argument.type === "multi-select"
         ? argument.default
-        : argument.default === undefined
-          ? undefined
-          : String(argument.default);
+          ? (argument.default as string[]).join(", ")
+          : undefined
+        : typeof argument.default === "boolean"
+          ? argument.default
+          : argument.default === undefined
+            ? undefined
+            : String(argument.default);
     const isBlankNumber =
       argument.type === "number" &&
       typeof inputValue === "string" &&
@@ -42,6 +48,34 @@ function resolveProducerArgumentValues(
       inputValue == null || isBlankNumber ? defaultValue : inputValue;
     const isRequired =
       argument.required === true && argument.default === undefined;
+
+    // Handle multi-select specially
+    if (argument.type === "multi-select") {
+      let rawValue: string[];
+      if (value === undefined || value === "") {
+        rawValue = argument.default ? (argument.default as string[]) : [];
+      } else if (typeof value === "string") {
+        rawValue = value
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+      } else {
+        rawValue = [];
+      }
+
+      // Validate each selection against options
+      const validValues = new Set(argument.options.map((o) => o.value));
+      const invalidSelections = rawValue.filter((v) => !validValues.has(v));
+      if (invalidSelections.length > 0) {
+        throw new Error(
+          `Invalid separator(s) for "${argument.title}": ${invalidSelections.join(", ")}`,
+        );
+      }
+
+      resolved[argument.key] = rawValue;
+      continue;
+    }
+
     if (
       isRequired &&
       (value === undefined ||
@@ -72,13 +106,14 @@ function resolveProducerArgumentValues(
     }
     if (
       argument.type === "select" &&
+      typeof value === "string" &&
       !argument.options.some((option) => option.value === value)
     ) {
       throw new Error(`Choose a valid option for "${argument.title}"`);
     }
     resolved[argument.key] = value ?? "";
   }
-  return resolved;
+  return resolved as ProducerArguments;
 }
 
 export { resolveProducerArgumentValues, toProducerArgumentInputValues };

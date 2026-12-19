@@ -37,6 +37,15 @@ type ProducerArgument<
       required?: boolean;
       title: string;
       type: "select";
+    }
+  | {
+      default?: string[];
+      description?: string;
+      key: string;
+      options: readonly SelectOption[];
+      required?: boolean;
+      title: string;
+      type: "multi-select";
     };
 
 type ProducerArgumentValue<Argument extends ProducerArgument> =
@@ -44,12 +53,14 @@ type ProducerArgumentValue<Argument extends ProducerArgument> =
     ? number
     : Argument extends { type: "boolean" }
       ? boolean
-      : Argument extends {
-            options: readonly { value: infer Value extends string }[];
-            type: "select";
-          }
-        ? Value
-        : string;
+      : Argument extends { type: "multi-select" }
+        ? string[]
+        : Argument extends {
+              options: readonly { value: infer Value extends string }[];
+              type: "select";
+            }
+          ? Value
+          : string;
 
 type ProducerArguments<
   Arguments extends readonly ProducerArgument[] | null = null,
@@ -67,7 +78,7 @@ type ProducerArguments<
           ? never
           : Argument["key"]]?: ProducerArgumentValue<Argument>;
     }
-  : Record<string, string | number | boolean>;
+  : Record<string, string | number | boolean | string[]>;
 
 type ValidProducerArguments<Arguments extends readonly ProducerArgument[]> = {
   [Index in keyof Arguments]: Arguments[Index] extends {
@@ -78,7 +89,15 @@ type ValidProducerArguments<Arguments extends readonly ProducerArgument[]> = {
     ? Default extends Options[number]["value"]
       ? Arguments[Index]
       : never
-    : Arguments[Index];
+    : Arguments[Index] extends {
+          default: infer MultiDefault;
+          options: infer MultiOptions extends readonly SelectOption[];
+          type: "multi-select";
+        }
+      ? MultiDefault extends MultiOptions[number]["value"][]
+        ? Arguments[Index]
+        : never
+      : Arguments[Index];
 };
 
 type ProducerArgumentInputValues = Record<string, string | boolean>;

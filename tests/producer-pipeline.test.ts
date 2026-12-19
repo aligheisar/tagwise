@@ -118,7 +118,7 @@ describe("runProducerPipeline", () => {
       root: "/music",
     } as Library;
     let receivedArguments:
-      | Record<string, string | number | boolean>
+      | Record<string, string | number | boolean | string[]>
       | undefined;
     const producer: Producer = {
       args: [

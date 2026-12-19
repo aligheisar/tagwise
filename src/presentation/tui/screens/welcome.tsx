@@ -1,5 +1,5 @@
 import { useKeyboard, useRenderer } from "@opentui/react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { CachedLibraries } from "@/components/cached-libraries";
 import { ScanFolderInput } from "@/components/scan-folder-input";
 import { ScreenInfo } from "@/components/screen-info";
@@ -10,11 +10,19 @@ import { useLibraries } from "@/hooks/use-libraries";
 export function WelcomeScreen() {
   const renderer = useRenderer();
   const { handleSelectCached, helpOpen, setHelpShortcutEnabled } = useApp();
-  const { libraries } = useLibraries();
+  const { libraries, isLoading } = useLibraries();
   const [selectedIndex, setSelectedIndex] = useState(0);
-  const [focusMode, setFocusMode] = useState<"cached" | "input">(
-    libraries.length === 0 ? "input" : "cached",
-  );
+  const isLoaded = useRef(false);
+  const [focusMode, setFocusMode] = useState<"cached" | "input">("cached");
+
+  useEffect(() => {
+    if (isLoaded.current) return;
+
+    if (!isLoading) {
+      isLoaded.current = true;
+      setFocusMode(libraries.length === 0 && !isLoading ? "input" : "cached");
+    }
+  }, [isLoading, libraries]);
 
   useEffect(() => {
     setHelpShortcutEnabled(focusMode !== "input");
