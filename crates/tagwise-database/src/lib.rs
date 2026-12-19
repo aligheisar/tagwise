@@ -3,7 +3,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::path::Path;
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 #[derive(Debug, Error)]
 pub enum DatabaseError {
@@ -64,6 +64,12 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
         let tx = conn.transaction()?;
         tx.execute_batch("ALTER TABLE libraries ADD COLUMN active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1));")?;
         tx.pragma_update(None, "user_version", 2)?;
+        tx.commit()?;
+    }
+    if version < 3 {
+        let tx = conn.transaction()?;
+        tx.execute_batch("CREATE TABLE file_content_hashes (file_id TEXT PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE, content_hash TEXT NOT NULL);")?;
+        tx.pragma_update(None, "user_version", 3)?;
         tx.commit()?;
     }
     Ok(())
@@ -355,4 +361,235 @@ mod tests {
         drop(conn);
         let _ = std::fs::remove_file(path);
     }
+}
+
+/// Progress emitted during a synchronization. Only `Finished` indicates a commit.
+#[derive(Debug)]
+pub enum SyncEvent {
+    Discovered(usize),
+    Reading(std::path::PathBuf),
+    Finished {
+        indexed: usize,
+        unchanged: usize,
+        missing: usize,
+    },
+    Error(String),
+}
+
+/// Index a library atomically. Any discovery or metadata error aborts the scan;
+/// existing snapshots and missing flags are left intact.
+pub fn synchronize(
+    conn: &mut Connection,
+    library_id: &str,
+    metadata: &impl tagwise_metadata::MetadataStore,
+    mut event: impl FnMut(SyncEvent),
+) -> Result<()> {
+    synchronize_with_mode(conn, library_id, metadata, SyncMode::Fast, &mut event)
+}
+
+/// Select whether unchanged attributes are trusted or content is rehashed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncMode {
+    Fast,
+    VerifyContent,
+}
+
+/// Synchronize with optional full content verification.
+pub fn synchronize_with_mode(
+    conn: &mut Connection,
+    library_id: &str,
+    metadata: &impl tagwise_metadata::MetadataStore,
+    mode: SyncMode,
+    mut event: impl FnMut(SyncEvent),
+) -> Result<()> {
+    let result = synchronize_inner(conn, library_id, metadata, mode, &mut event);
+    if let Err(error) = &result {
+        event(SyncEvent::Error(error.to_string()));
+    }
+    result
+}
+
+fn synchronize_inner(
+    conn: &mut Connection,
+    library_id: &str,
+    metadata: &impl tagwise_metadata::MetadataStore,
+    mode: SyncMode,
+    event: &mut impl FnMut(SyncEvent),
+) -> Result<()> {
+    let library = LibraryService::new(conn)
+        .get(library_id)?
+        .ok_or_else(|| DatabaseError::Invalid("library is not registered".into()))?;
+    let root = Path::new(&library.root);
+    let scan = tagwise_filesystem::scan(root)?;
+    if let Some(error) = scan.errors.first() {
+        return Err(DatabaseError::Invalid(format!(
+            "scan failed at {}: {}",
+            error.path.display(),
+            error.error
+        )));
+    }
+    event(SyncEvent::Discovered(scan.files.len()));
+    let tx = conn.transaction()?;
+    tx.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS sync_seen(path TEXT PRIMARY KEY); DELETE FROM sync_seen;",
+    )?;
+    let mut indexed = 0;
+    let mut unchanged = 0;
+    for file in scan.files {
+        let relative = file
+            .path
+            .strip_prefix(root)
+            .map_err(|e| DatabaseError::Invalid(e.to_string()))?;
+        let path = relative
+            .to_str()
+            .ok_or_else(|| DatabaseError::Invalid("file path must be UTF-8".into()))?;
+        let size = i64::try_from(file.size)
+            .map_err(|_| DatabaseError::Invalid("file size exceeds SQLite integer range".into()))?;
+        let modified = unix_nanos(file.modified)?.to_string();
+        tx.execute("INSERT INTO sync_seen(path) VALUES (?1)", [path])?;
+        type ExistingFile = (String, i64, Option<String>, bool, Option<String>);
+        let existing: Option<ExistingFile> = tx.query_row(
+            "SELECT f.id,f.size,f.modified_at, EXISTS(SELECT 1 FROM file_metadata m WHERE m.file_id=f.id), (SELECT content_hash FROM file_content_hashes h WHERE h.file_id=f.id) FROM files f WHERE f.library_id=?1 AND f.path=?2",
+            params![library_id,path], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
+        let mut verified_hash = None;
+        if let Some((id, old_size, old_modified, true, Some(old_hash))) = &existing
+            && *old_size == size
+            && old_modified.as_deref() == Some(modified.as_str())
+        {
+            let matches = if mode == SyncMode::Fast {
+                true
+            } else {
+                let hash = hash_file(&file.path)?;
+                let same = &hash == old_hash;
+                verified_hash = Some(hash);
+                same
+            };
+            if matches {
+                let after = std::fs::symlink_metadata(&file.path)?;
+                ensure_unchanged(&file, &after)?;
+                tx.execute("UPDATE files SET missing=0 WHERE id=?1", [id])?;
+                unchanged += 1;
+                continue;
+            }
+        }
+        let before_hash = match verified_hash {
+            Some(hash) => hash,
+            None => hash_file(&file.path)?,
+        };
+        event(SyncEvent::Reading(file.path.clone()));
+        let snapshot = metadata.read(&file.path).map_err(|e| {
+            DatabaseError::Invalid(format!(
+                "metadata read failed at {}: {e}",
+                file.path.display()
+            ))
+        })?;
+        let after_hash = hash_file(&file.path)?;
+        let after = std::fs::symlink_metadata(&file.path)?;
+        ensure_unchanged(&file, &after)?;
+        if before_hash != after_hash {
+            return Err(DatabaseError::Invalid(format!(
+                "file changed during scan: {}",
+                file.path.display()
+            )));
+        }
+        let json =
+            serde_json::to_string(&snapshot).map_err(|e| DatabaseError::Invalid(e.to_string()))?;
+        let id = match existing {
+            Some((id, _, _, _, _)) => id,
+            None => tx.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?,
+        };
+        tx.execute("INSERT INTO files(id,library_id,path,size,modified_at,missing) VALUES (?1,?2,?3,?4,?5,0) ON CONFLICT(id) DO UPDATE SET size=excluded.size,modified_at=excluded.modified_at,missing=0", params![id,library_id,path,size,modified])?;
+        tx.execute("INSERT INTO file_metadata(file_id,snapshot_json,captured_at) VALUES (?1,?2,datetime('now')) ON CONFLICT(file_id) DO UPDATE SET snapshot_json=excluded.snapshot_json,captured_at=excluded.captured_at", params![id,json])?;
+        tx.execute("INSERT INTO file_content_hashes(file_id,content_hash) VALUES (?1,?2) ON CONFLICT(file_id) DO UPDATE SET content_hash=excluded.content_hash", params![id,after_hash])?;
+        indexed += 1;
+    }
+    let missing = tx.execute("UPDATE files SET missing=1 WHERE library_id=?1 AND missing=0 AND path NOT IN (SELECT path FROM sync_seen)", [library_id])?;
+    tx.commit()?;
+    event(SyncEvent::Finished {
+        indexed,
+        unchanged,
+        missing,
+    });
+    Ok(())
+}
+
+fn hash_file(path: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        digest.update(&buffer[..n]);
+    }
+    Ok(format!("sha256:{:x}", digest.finalize()))
+}
+
+fn ensure_unchanged(
+    file: &tagwise_filesystem::DiscoveredFile,
+    after: &std::fs::Metadata,
+) -> Result<()> {
+    if !after.is_file()
+        || after.file_type().is_symlink()
+        || after.len() != file.size
+        || after.modified()? != file.modified
+    {
+        return Err(DatabaseError::Invalid(format!(
+            "file changed during scan: {}",
+            file.path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Load indexed snapshots for one active library, including missing files.
+pub fn indexed_files(
+    conn: &Connection,
+    library_id: &str,
+) -> Result<Vec<tagwise_core::IndexedFile>> {
+    let active: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM libraries WHERE id=?1 AND active=1)",
+        [library_id],
+        |r| r.get(0),
+    )?;
+    if !active {
+        return Err(DatabaseError::Invalid("library is not registered".into()));
+    }
+    let mut stmt = conn.prepare("SELECT f.id,f.path,f.size,f.modified_at,f.missing,m.snapshot_json,h.content_hash FROM files f JOIN file_metadata m ON m.file_id=f.id LEFT JOIN file_content_hashes h ON h.file_id=f.id WHERE f.library_id=?1 ORDER BY f.path")?;
+    let mut rows = stmt.query([library_id])?;
+    let mut result = Vec::new();
+    while let Some(row) = rows.next()? {
+        let size: i64 = row.get(2)?;
+        let modified: String = row.get(3)?;
+        let snapshot: String = row.get(5)?;
+        result.push(tagwise_core::IndexedFile {
+            id: row.get(0)?,
+            library_id: library_id.to_owned(),
+            path: row.get(1)?,
+            missing: row.get(4)?,
+            state: tagwise_core::ExpectedFileState {
+                size: u64::try_from(size).map_err(|e| DatabaseError::Invalid(e.to_string()))?,
+                modified_unix_nanos: modified
+                    .parse()
+                    .map_err(|e: std::num::ParseIntError| DatabaseError::Invalid(e.to_string()))?,
+                content_hash: row.get(6)?,
+            },
+            metadata: serde_json::from_str(&snapshot)
+                .map_err(|e| DatabaseError::Invalid(e.to_string()))?,
+        });
+    }
+    Ok(result)
+}
+
+fn unix_nanos(time: std::time::SystemTime) -> Result<i64> {
+    let nanos = match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(duration) => i128::try_from(duration.as_nanos()),
+        Err(error) => i128::try_from(error.duration().as_nanos()).map(|n| -n),
+    }
+    .map_err(|e| DatabaseError::Invalid(e.to_string()))?;
+    i64::try_from(nanos).map_err(|e| DatabaseError::Invalid(e.to_string()))
 }

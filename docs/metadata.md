@@ -25,3 +25,10 @@ Artwork `Keep` leaves every picture intact. `Replace` replaces all pictures in t
 ## Test fixtures
 
 `crates/tagwise-metadata/tests/roundtrip.rs` runs file-to-file workflows and reopens the resulting audio files, without an external process or network. Its silent audio fixtures were generated specifically for this project from FFmpeg's `anullsrc` (44.1 kHz mono, 0.15 s), using `libmp3lame`, `flac`, `aac`, and `libvorbis`; the MP4 fixture is a copy of the M4A container with an MP4 extension. The Ogg file tests unsupported-format behavior. The 1×1 PNG and 2×2 JPEG were generated for the tests as solid-color images. These synthetic fixtures contain no third-party music or artwork. The suite also creates files with private Vorbis, ID3 and MP4 metadata to test preservation, checks artwork replacement, and exercises failed writes and destination collisions. Run it with `cargo test -p tagwise-metadata --test roundtrip`.
+
+For reading, an MP3 with a malformed ID3v1 year is retried using Lofty's
+best-attempt parser, which omits the invalid year. That retry also uses Lofty's
+best-effort behavior for any other malformed data in the same file. Other
+strict parsing errors are reported normally. Metadata writes continue to use
+strict parsing and reject such files, protecting secondary tags from silent
+changes. Reading and indexing do not modify the source file.

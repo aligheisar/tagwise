@@ -442,3 +442,30 @@ fn unknown_mp4_atom_survives_an_unrelated_edit() {
             .any(|d| d == &AtomData::UTF8("untouched".into()))
     );
 }
+
+#[test]
+fn malformed_id3v1_year_is_read_but_not_silently_rewritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("malformed.mp3");
+    let output = dir.path().join("output.mp3");
+    let mut bytes = fs::read(fixture("mp3")).unwrap();
+    let mut tag = [0u8; 128];
+    tag[..3].copy_from_slice(b"TAG");
+    tag[3..8].copy_from_slice(b"Title");
+    tag[93..97].copy_from_slice(b"bad!");
+    bytes.extend_from_slice(&tag);
+    fs::write(&input, &bytes).unwrap();
+    let snapshot = LoftyMetadata.read(&input).unwrap();
+    // The primary ID3v2 tag takes precedence; the malformed secondary tag
+    // must not prevent indexing or change the source bytes.
+    assert_eq!(
+        snapshot,
+        LoftyMetadata.read(Path::new(&fixture("mp3"))).unwrap()
+    );
+    assert_eq!(fs::read(&input).unwrap(), bytes);
+    assert!(matches!(
+        LoftyMetadata.write_copy(&input, &output, &MetadataEdit::default()),
+        Err(MetadataError::Parse(_))
+    ));
+    assert!(!output.exists());
+}
