@@ -112,9 +112,26 @@ fn error_chain(error: &dyn std::error::Error) -> String {
 }
 
 fn parse(file: &mut File) -> Result<TaggedFile, MetadataError> {
+    parse_with_mode(file, ParsingMode::Strict)
+}
+
+// Tolerate an invalid ID3v1 year only when reading. Writes remain strict so
+// an unparseable secondary tag can never be silently rewritten or lost.
+fn parse_for_read(file: &mut File) -> Result<TaggedFile, MetadataError> {
+    match parse(file) {
+        Err(MetadataError::Parse(message))
+            if message.contains("failed to parse Id3v1 tag: expected 4 digit year field") =>
+        {
+            parse_with_mode(file, ParsingMode::BestAttempt)
+        }
+        other => other,
+    }
+}
+
+fn parse_with_mode(file: &mut File, mode: ParsingMode) -> Result<TaggedFile, MetadataError> {
     file.seek(SeekFrom::Start(0))?;
     let mut options = ParseOptions::new();
-    options.parsing_mode(ParsingMode::Strict);
+    options.parsing_mode(mode);
     let tagged = Probe::new(file)
         .options(options)
         .guess_file_type()
@@ -201,7 +218,7 @@ fn key(name: &str) -> Result<ItemKey, MetadataError> {
 
 impl MetadataStore for LoftyMetadata {
     fn read_artwork_details(&self, path: &Path) -> Result<Vec<ArtworkDetails>, MetadataError> {
-        let tagged = parse(&mut File::open(path)?)?;
+        let tagged = parse_for_read(&mut File::open(path)?)?;
         let tag = tagged.primary_tag().or_else(|| tagged.first_tag());
         Ok(tag
             .into_iter()
@@ -228,7 +245,7 @@ impl MetadataStore for LoftyMetadata {
     }
 
     fn read(&self, path: &Path) -> Result<MetadataSnapshot, MetadataError> {
-        let tagged = parse(&mut File::open(path)?)?;
+        let tagged = parse_for_read(&mut File::open(path)?)?;
         Ok(snapshot(
             tagged.primary_tag().or_else(|| tagged.first_tag()),
         ))
