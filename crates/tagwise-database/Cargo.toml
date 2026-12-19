@@ -7,3 +7,9 @@ license.workspace = true
 [dependencies]
 rusqlite.workspace = true
 thiserror.workspace = true
+tagwise-filesystem = { path = "../tagwise-filesystem" }
+
+[dev-dependencies]
+tempfile = "3"
+tagwise-core = { path = "../tagwise-core" }
+serde_json = "1"
