@@ -123,3 +123,5 @@ bun run test:coverage
 bun run typecheck
 bun run check
 ```
+
+For the Rust metadata adapter, supported audio formats, edit semantics, and fixture tests, see [metadata documentation](docs/metadata.md).
