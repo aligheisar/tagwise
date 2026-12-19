@@ -30,49 +30,25 @@
 
 ## 2. Features
 
-### 2.1 Producer registry and parameters (foundation)
-
-Define every producer once, with a declarative parameter schema. The CLI, the TUI and the completions are all generated from it.
-
-```ts
-defineProducer({
-  id: "remove-from-title",
-  label: "Remove text from title",
-  params: {
-    text: { type: "string", label: "Text", default: " (Remix)" },
-    trim: { type: "boolean", label: "Trim result", default: true },
-  },
-  run: (tags, { text, trim }) => ({ title: /* ... */ }),
-});
-```
-
-- [ ] Replace the hand-written completions with ones generated from the registry (producer ids, param names, enum values).
-- [ ] Every producer, built-in or custom, can declare params.
-- [ ] CLI: `--text ' (Remix)' --trim`.
-- [ ] TUI: auto-generated config modal with one widget per param type (`string` → input, `boolean` → checkbox, `enum` → select, `number` → number input).
-- [ ] A custom producer is a saved preset: a base producer plus fixed args plus a name.
-
 ### 2.2 Pipeline screen (TUI)
 
 - [ ] The producer select screen starts empty. Users add producers from a picker, and each one opens its config modal.
 - [ ] The same producer can be added more than once with different args (for example, two `remove-from-title` steps).
-- [ ] Reorder and remove steps, and show each step's args inline (`remove-from-title · text=" (Remix)", trim`).
 - [ ] Each step gets an instance id, so it is not confused with the producer id.
 
 ### 2.3 Custom producer management (TUI)
 
-- [ ] Create a producer from the TUI, using the same config modal as 2.1.
+- [ ] Create a producer from the TUI, using the same config modal.
 - [ ] Remove a custom producer, with a confirmation.
 
 ### 2.4 Cache
 
-- [ ] `p`: purge the selected cache item.
+- [ ] `p`: purge the selected cache item with a confirmation.
 - [ ] `P`: purge all items, with a confirmation that shows the count.
 
 ### 2.5 Apply screen
 
 - [ ] Progress bar showing done/total, the current file, and errors collected so far.
-- [ ] Show a summary at the end (changed, skipped, failed).
 
 ---
 
@@ -80,7 +56,7 @@ defineProducer({
 
 ### 3.1 AI producer
 
-An OpenAI-compatible endpoint, so it works with Ollama, LM Studio, vLLM and hosted APIs. Configurable from both the CLI and the TUI.
+An OpenAI-compatible endpoint, so it works with Ollama, LM Studio, vLLM and hosted APIs.
 
 **Setup and instructions**
 - [ ] Config: base URL, model, API key (env var or config file), timeout.
@@ -117,13 +93,6 @@ An OpenAI-compatible endpoint, so it works with Ollama, LM Studio, vLLM and host
 - [ ] Merge variants into one canonical value (for example "Beyonce" and "Beyoncé"), applied to every affected song.
 
 ---
-
-## Suggested order
-
-1. Fixes (small wins, and they remove daily friction).
-2. 2.1 Registry and params, then 2.2 Pipeline screen. Everything else depends on these.
-3. 2.3 to 2.5 (cache, custom producers, apply progress).
-4. Vision items, starting with 3.4 (cheap) and 3.2 (a self-contained producer). Then 3.1 (AI), which builds on the registry, the pipeline and the in-memory tag overlay.
 
 ## Open questions
 

@@ -43,7 +43,10 @@ function isNoopTagUpdate(
 async function runProducerPipeline(
   library: Library,
   producers: Producer[],
-  producerArguments: Record<string, ProducerArguments> = {},
+  producerArguments: Record<
+    string,
+    ProducerArguments | Record<string, unknown>
+  > = {},
 ): Promise<ProducerPipelineResult> {
   const projection = new MutableLibrary(library);
   const operations: Operation[] = [];
@@ -57,7 +60,7 @@ async function runProducerPipeline(
     const snapshot = projection.snapshot();
     const generated = await producer.produce(snapshot, {
       ...getProducerArgumentDefaults(producer),
-      ...producerArguments[producer.name],
+      ...((producerArguments[producer.name] as ProducerArguments) ?? {}),
     });
     if (!Array.isArray(generated)) {
       throw new Error(`Producer "${producer.name}" must return an array`);
