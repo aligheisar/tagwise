@@ -34,3 +34,8 @@ report.[0-9]_.[0-9]_.[0-9]_.[0-9]_.json
 .DS_Store
 
 .mimocode
+
+# Rust / Cargo
+/target/
+**/target/
+Cargo.lock

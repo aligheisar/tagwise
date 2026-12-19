@@ -1,0 +1,16 @@
+[workspace]
+members = ["crates/tagwise-core", "crates/tagwise-sdk", "crates/tagwise-plugin-manager", "crates/tagwise-plugin-protocol", "crates/tagwise-metadata", "crates/tagwise-database", "crates/tagwise-filesystem", "crates/tagwise-operations", "crates/tagwise-tui"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+crossterm = "0.28"
+ratatui = "0.29"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
