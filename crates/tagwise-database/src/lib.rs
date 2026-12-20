@@ -313,6 +313,49 @@ impl<'a> LibraryService<'a> {
             .ok_or_else(|| DatabaseError::Invalid("registered library disappeared".into()))
     }
 
+    /// Open an existing directory, registering or restoring it when needed.
+    pub fn open_folder(&mut self, path: &Path) -> Result<RegisteredLibrary> {
+        let root = tagwise_filesystem::normalize_root(path)?;
+        let root_text = root
+            .to_str()
+            .ok_or_else(|| DatabaseError::Invalid("library root must be UTF-8".into()))?;
+        let existing: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT id,name FROM libraries WHERE root_path=?1",
+                [root_text],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let (id, name) = match existing {
+            Some((id, name)) => {
+                if let Some(library) = self.get(&id)? {
+                    self.select(&id)?;
+                    return Ok(library);
+                }
+                (id, name)
+            }
+            None => {
+                let id = self
+                    .conn
+                    .query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?;
+                let name = root
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(root_text);
+                (id, name.to_owned())
+            }
+        };
+        let timestamp: String =
+            self.conn
+                .query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", [], |row| {
+                    row.get(0)
+                })?;
+        let library = self.register(&id, &name, &root, &timestamp)?;
+        self.select(&id)?;
+        Ok(library)
+    }
+
     pub fn list(&self) -> Result<Vec<RegisteredLibrary>> {
         let mut statement = self.conn.prepare(
             "SELECT id,name,root_path,created_at FROM libraries WHERE active=1 ORDER BY name,id",

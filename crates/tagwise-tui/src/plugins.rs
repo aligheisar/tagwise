@@ -11,7 +11,7 @@ use tagwise_plugin_manager::{PluginManager, ProducerConfig, Registry};
 
 pub struct Plugins {
     manager: PluginManager,
-    conn: Connection,
+    pub(crate) conn: Connection,
     registry: Registry,
     selection: usize,
     input: Option<(Edit, String)>,
@@ -117,10 +117,53 @@ impl Plugins {
         self.registry.producers.len() + self.registry.diagnostics.len()
     }
 
-    pub fn view(&self) -> Text<'static> {
+    pub fn shortcuts(&self) -> &'static str {
+        if self.editing() {
+            "Enter Save  ·  Esc Cancel"
+        } else {
+            "↑↓ j/k Move  ·  i Install  ·  Space Toggle  ·  a Arguments  ·  r Refresh  ·  Esc Libraries  ·  q Quit"
+        }
+    }
+
+    pub fn inspector(&self) -> Text<'static> {
+        if let Some((id, producer)) = self.registry.producers.iter().nth(self.selection) {
+            let config = match self.registry.configuration(&self.conn, id) {
+                Ok(config) => format!(
+                    "{}\n\nArguments\n{}",
+                    if config.enabled {
+                        "Enabled"
+                    } else {
+                        "Disabled"
+                    },
+                    serde_json::to_string_pretty(&config.arguments).unwrap_or_default()
+                ),
+                Err(error) => error.to_string(),
+            };
+            return Text::from(format!("{}\n{id}\n\n{config}", producer.metadata().title));
+        }
+        let Some(diagnostic) = self
+            .selection
+            .checked_sub(self.registry.producers.len())
+            .and_then(|index| self.registry.diagnostics.get(index))
+        else {
+            return Text::from("Install a plugin to see its configuration.");
+        };
+        let output = diagnostic
+            .message
+            .lines()
+            .skip(self.diagnostic_offset)
+            .take(9)
+            .collect::<Vec<_>>()
+            .join("\n");
+        Text::from(format!(
+            "{}\n\nPgUp/PgDn Compiler output\n{output}",
+            diagnostic.path.display()
+        ))
+    }
+
+    pub fn view(&self, inline_details: bool) -> Text<'static> {
         let mut lines = vec![
             "TagWise · Plugins".into(),
-            "↑/↓ Select  r Refresh  i Install  Space Enable/disable  a Arguments  q Exit".into(),
             self.manager.installed.display().to_string(),
         ];
         if self.row_count() == 0 {
@@ -156,21 +199,6 @@ impl Plugins {
                 ));
             }
         }
-        if let Some(diagnostic) = self
-            .selection
-            .checked_sub(self.registry.producers.len())
-            .and_then(|index| self.registry.diagnostics.get(index))
-        {
-            lines.extend(
-                diagnostic
-                    .message
-                    .lines()
-                    .skip(self.diagnostic_offset)
-                    .take(9)
-                    .map(str::to_owned),
-            );
-            lines.push("Page Up / Page Down · Compiler output".into());
-        }
         if !self.message.is_empty() {
             lines.push(self.message.clone());
         }
@@ -182,11 +210,20 @@ impl Plugins {
             lines.push(format!("{label} · Enter to save, Esc to cancel"));
             lines.push(value.clone());
         }
-        Text::from(lines.join("\n"))
+        let mut text = Text::from(lines.join("\n"));
+        if inline_details && !self.editing() {
+            text.lines.push("".into());
+            text.lines.extend(self.inspector().lines);
+        }
+        text
     }
 
     fn marker(&self, index: usize) -> &'static str {
         if index == self.selection { ">" } else { " " }
+    }
+
+    pub fn editing(&self) -> bool {
+        self.input.is_some()
     }
 
     pub fn key(&mut self, key: KeyCode) -> bool {
@@ -214,12 +251,12 @@ impl Plugins {
         }
         match key {
             KeyCode::Char('q') | KeyCode::Esc => return true,
-            KeyCode::Up => {
+            KeyCode::Up | KeyCode::Char('k') => {
                 self.selection = self.selection.saturating_sub(1);
                 self.message.clear();
                 self.diagnostic_offset = 0;
             }
-            KeyCode::Down => {
+            KeyCode::Down | KeyCode::Char('j') => {
                 self.selection = (self.selection + 1).min(self.row_count().saturating_sub(1));
                 self.message.clear();
                 self.diagnostic_offset = 0;

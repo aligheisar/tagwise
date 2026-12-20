@@ -33,6 +33,21 @@ MP3 files it also splits semicolon-separated values and removes duplicates.
 These modes are not always inverses: if a tag value itself contains a comma,
 combining it and then splitting can turn that one value into multiple values.
 
+## Rust welcome screen
+
+Run `cargo run -p tagwise-tui --bin tagwise` to open the library picker,
+or append `-- ~/Music` to register and select that folder at startup.
+Tagwise remembers the selected library across launches.
+
+| Key | Action |
+| --- | --- |
+| Tab or a | Enter a library folder path |
+| ↑ / ↓ or k / j | Move through registered libraries |
+| Enter | Open the typed folder or select the highlighted library |
+| p | Open plugin management |
+| Esc | Cancel folder entry, return from plugins, or exit from the welcome screen |
+| q | Exit when no text field is active |
+
 ## Configuration
 
 All settings are optional and can be set as environment variables:

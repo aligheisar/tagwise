@@ -17,11 +17,15 @@ fn terminal_settings(fd: i32) -> libc::termios {
 }
 
 fn exits_cleanly(key: &[u8], data: &std::path::Path) -> Vec<u8> {
+    run_terminal(key, data, None)
+}
+
+fn run_terminal(key: &[u8], data: &std::path::Path, folder: Option<&std::path::Path>) -> Vec<u8> {
     let mut master = -1;
     let mut slave = -1;
     let size = libc::winsize {
         ws_row: 24,
-        ws_col: 80,
+        ws_col: if folder.is_some() { 120 } else { 80 },
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
@@ -42,8 +46,9 @@ fn exits_cleanly(key: &[u8], data: &std::path::Path) -> Vec<u8> {
     let slave = unsafe { File::from_raw_fd(slave) };
     let before = terminal_settings(slave.as_raw_fd());
     let builtins = data.join("builtins");
-    std::fs::create_dir(&builtins).unwrap();
+    std::fs::create_dir_all(&builtins).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_tagwise"))
+        .args(folder)
         .stdin(Stdio::from(slave.try_clone().unwrap()))
         .stdout(Stdio::from(slave.try_clone().unwrap()))
         .stderr(Stdio::from(slave.try_clone().unwrap()))
@@ -163,9 +168,52 @@ fn installs_a_project_and_shows_its_manifest_error() {
     std::fs::create_dir(&project).unwrap();
     std::fs::write(project.join("Cargo.toml"), "invalid manifest").unwrap();
     let data = tempfile::tempdir().unwrap();
-    let keys = format!("i{}\rq", project.display());
+    let keys = format!("pi{}\rq", project.display());
     let output = exits_cleanly(keys.as_bytes(), data.path());
     assert!(data.path().join("plugins/bad-plugin/Cargo.toml").is_file());
     let screen = String::from_utf8_lossy(&output);
     assert!(screen.contains("Cargo.toml:1"), "{screen:?}");
+}
+
+#[test]
+fn adds_switches_and_remembers_libraries() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path();
+    let albums = data.join("Albums");
+    let records = data.join("Records");
+    std::fs::create_dir(&albums).unwrap();
+    std::fs::create_dir(&records).unwrap();
+
+    let keys = format!("a{}\rq", albums.display());
+    let output = exits_cleanly(keys.as_bytes(), data);
+    assert!(String::from_utf8_lossy(&output).contains("Welcome"));
+    assert_eq!(selected_name(data), "Albums");
+
+    let output = run_terminal(b"q", data, Some(&records));
+    let screen = String::from_utf8_lossy(&output);
+    assert!(screen.contains("Navigate"), "{screen}");
+    assert!(screen.contains("Inspector"), "{screen}");
+    assert_eq!(selected_name(data), "Records");
+    let output = exits_cleanly(b"k\rq", data);
+    assert!(String::from_utf8_lossy(&output).contains("Records"));
+    assert_eq!(selected_name(data), "Albums");
+
+    run_terminal(b"q", data, Some(&albums));
+    let mut conn = tagwise_database::open(data.join("tagwise.sqlite3")).unwrap();
+    assert_eq!(
+        tagwise_database::LibraryService::new(&mut conn)
+            .list()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+fn selected_name(data: &std::path::Path) -> String {
+    let mut conn = tagwise_database::open(data.join("tagwise.sqlite3")).unwrap();
+    tagwise_database::LibraryService::new(&mut conn)
+        .selected()
+        .unwrap()
+        .unwrap()
+        .name
 }

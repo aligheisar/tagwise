@@ -1,18 +1,16 @@
 mod plugins;
+mod welcome;
+mod workspace;
 
-use std::io;
+use std::{io, path::Path};
 
 use anyhow::Result;
 use crossterm::{
-    event::{self, Event, KeyEventKind},
+    event::{self, Event, KeyCode, KeyEventKind},
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
-use ratatui::{
-    Terminal,
-    backend::CrosstermBackend,
-    widgets::{Block, Borders, Paragraph, Wrap},
-};
+use ratatui::{Terminal, backend::CrosstermBackend, widgets::Paragraph};
 
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -30,57 +28,78 @@ fn main() -> Result<()> {
 }
 
 fn run() -> Result<()> {
-    let args: Vec<_> = std::env::args().skip(1).collect();
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
     let mut plugins = plugins::Plugins::open()?;
-    match args.as_slice() {
-        [] => {}
+    let folder = match args.as_slice() {
+        [] => None,
+        [folder] => Some(Path::new(folder)),
         [command, producer, library, batch] if command == "run-producer" => {
-            return plugins.prepare(producer, library, batch);
+            return plugins.prepare(utf8(producer)?, utf8(library)?, utf8(batch)?);
         }
         [command, library, ids @ ..] if command == "preview-producers" && !ids.is_empty() => {
-            return plugins.preview(library, ids);
+            let ids = ids
+                .iter()
+                .map(|id| utf8(id).map(str::to_owned))
+                .collect::<Result<Vec<_>>>()?;
+            return plugins.preview(utf8(library)?, &ids);
         }
         _ => anyhow::bail!(
-            "usage: tagwise [run-producer PRODUCER_ID LIBRARY_ID BATCH_ID | preview-producers LIBRARY_ID PRODUCER_ID...]"
+            "usage: tagwise [FOLDER | run-producer PRODUCER_ID LIBRARY_ID BATCH_ID | preview-producers LIBRARY_ID PRODUCER_ID...]"
         ),
-    }
+    };
+    let mut welcome = welcome::Welcome::new(&mut plugins.conn, folder)?;
     enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
     let result = (|| -> Result<()> {
-        terminal.draw(|frame| {
-            frame.render_widget(Paragraph::new("Discovering TagWise plugins…"), frame.area());
-        })?;
-        plugins.refresh();
+        let mut stdout = io::stdout();
+        execute!(stdout, EnterAlternateScreen)?;
+        let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
+        let mut show_plugins = false;
+        let mut discovered = false;
         loop {
-            terminal.draw(|frame| {
-                let area = frame.area();
-                frame.render_widget(
-                    Paragraph::new(plugins.view())
-                        .wrap(Wrap { trim: false })
-                        .block(Block::default().borders(Borders::ALL)),
-                    area,
-                );
-            })?;
-            if let Event::Key(key) = event::read()?
-                && key.kind == KeyEventKind::Press
-                && plugins.key(key.code)
-            {
-                break;
+            terminal.draw(|frame| workspace::draw(frame, &welcome, &plugins, show_plugins))?;
+            let Event::Key(key) = event::read()? else {
+                continue;
+            };
+            if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+                continue;
+            }
+            if show_plugins {
+                if key.code == KeyCode::Esc && !plugins.editing() {
+                    show_plugins = false;
+                } else if plugins.key(key.code) {
+                    break;
+                }
+            } else {
+                match welcome.key(key.code, &mut plugins.conn) {
+                    welcome::Action::Quit => break,
+                    welcome::Action::Plugins => {
+                        if !discovered {
+                            terminal.draw(|frame| {
+                                frame.render_widget(
+                                    Paragraph::new("Discovering TagWise plugins…"),
+                                    frame.area(),
+                                );
+                            })?;
+                            plugins.refresh();
+                            discovered = true;
+                        }
+                        show_plugins = true;
+                    }
+                    welcome::Action::Stay => {}
+                }
             }
         }
         Ok(())
     })();
-    // Always restore terminal state, including when drawing or input handling fails.
-    let restore = (|| -> Result<()> {
-        disable_raw_mode()?;
-        execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-        terminal.show_cursor()?;
-        Ok(())
-    })();
+    let raw = disable_raw_mode();
+    let screen = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
     result?;
-    restore?;
+    raw?;
+    screen?;
     Ok(())
+}
+
+fn utf8(arg: &std::ffi::OsStr) -> Result<&str> {
+    arg.to_str()
+        .ok_or_else(|| anyhow::anyhow!("producer command arguments must be UTF-8"))
 }

@@ -120,3 +120,20 @@ fn real_library_discovery_and_persistence() {
         .unwrap();
     assert_eq!(usize::try_from(stored).unwrap(), count);
 }
+
+#[test]
+fn opening_a_removed_folder_restores_its_original_library() {
+    let root = tempfile::tempdir().unwrap();
+    let mut conn = tagwise_database::open_in_memory().unwrap();
+    let mut service = LibraryService::new(&mut conn);
+    let original = service
+        .register("original", "My music", root.path(), "2026-01-01")
+        .unwrap();
+    assert!(service.remove(&original.id).unwrap());
+    assert_eq!(
+        service.open_folder(&root.path().join(".")).unwrap(),
+        original
+    );
+    assert_eq!(service.selected().unwrap(), Some(original.clone()));
+    assert_eq!(service.list().unwrap(), [original]);
+}
