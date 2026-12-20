@@ -1025,6 +1025,7 @@ pub mod operation_store {
         conn: &mut Connection,
         batch_id: &str,
         operation: &Operation,
+        installed: &tagwise_core::ExpectedFileState,
     ) -> Result<()> {
         if operation.execution != ExecutionStatus::Pending
             || operation
@@ -1052,6 +1053,7 @@ pub mod operation_store {
         let mut staged = operation.clone();
         staged.execution = ExecutionStatus::Applying;
         tx.execute("UPDATE operations SET operation_json=?1 WHERE id=?2 AND batch_id=?3 AND execution_status='applying'", params![json(&staged)?,operation.id,batch_id])?;
+        record_checkpoint(&tx, &operation.id, installed)?;
         tx.commit()?;
         Ok(())
     }

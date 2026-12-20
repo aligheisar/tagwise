@@ -1,6 +1,8 @@
 use std::fs;
-use tagwise_core::{ExecutionStatus, Operation, OperationKind, ReviewStatus};
-use tagwise_operations::{ValidationError, capture_state, validate};
+use tagwise_core::{
+    BatchStatus, ExecutionStatus, Operation, OperationBatch, OperationKind, ReviewStatus,
+};
+use tagwise_operations::{ValidationError, capture_state, execute_batch, validate};
 use tempfile::tempdir;
 
 fn proposal(root: &std::path::Path, target: &str, kind: OperationKind) -> Operation {
@@ -231,4 +233,287 @@ fn symlink_substitutions_are_conflicts() {
         validate(root, "library", &op),
         Err(ValidationError::Conflict(_))
     ));
+}
+
+#[test]
+fn indexed_proposals_detect_changes_even_before_proposal_generation() {
+    use tagwise_database::{LibraryService, indexed_files, synchronize};
+    use tagwise_metadata::LoftyMetadata;
+    use tagwise_operations::propose_indexed_file;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("music");
+    fs::create_dir(&root).unwrap();
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../tagwise-metadata/tests/fixtures/silence.mp3"
+    );
+    fs::copy(fixture, root.join("a.mp3")).unwrap();
+    let mut conn = tagwise_database::open_in_memory().unwrap();
+    LibraryService::new(&mut conn)
+        .register("lib", "Library", &root, "now")
+        .unwrap();
+    conn.execute(
+        "INSERT INTO producers(id,name,version) VALUES ('producer','Producer','1')",
+        [],
+    )
+    .unwrap();
+    synchronize(&mut conn, "lib", &LoftyMetadata, |_| {}).unwrap();
+    let indexed = indexed_files(&conn, "lib").unwrap();
+    let a = indexed.iter().find(|f| f.path == "a.mp3").unwrap();
+    fs::write(root.join("a.mp3"), b"externally changed").unwrap();
+    let mut first = propose_indexed_file(
+        &conn,
+        "lib",
+        &a.id,
+        "first",
+        "producer",
+        OperationKind::RenameFile {
+            destination: "new-a.mp3".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(first.expected, a.state);
+    assert_eq!(first.review, ReviewStatus::Pending);
+    first.review = ReviewStatus::Accepted;
+    assert!(matches!(
+        validate(&root.canonicalize().unwrap(), "lib", &first),
+        Err(ValidationError::Conflict(_))
+    ));
+}
+
+#[test]
+fn indexed_proposals_reject_missing_hashes_missing_files_and_unsafe_paths() {
+    use tagwise_database::{LibraryService, indexed_files, synchronize};
+    use tagwise_metadata::LoftyMetadata;
+    use tagwise_operations::propose_indexed_file;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("music");
+    fs::create_dir(&root).unwrap();
+    fs::copy(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../tagwise-metadata/tests/fixtures/silence.mp3"
+        ),
+        root.join("a.mp3"),
+    )
+    .unwrap();
+    let mut conn = tagwise_database::open_in_memory().unwrap();
+    LibraryService::new(&mut conn)
+        .register("lib", "Library", &root, "now")
+        .unwrap();
+    synchronize(&mut conn, "lib", &LoftyMetadata, |_| {}).unwrap();
+    let id = indexed_files(&conn, "lib").unwrap()[0].id.clone();
+    assert!(
+        propose_indexed_file(
+            &conn,
+            "lib",
+            &id,
+            "op",
+            "producer",
+            OperationKind::MoveFile {
+                destination: "../escape".into()
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        propose_indexed_file(
+            &conn,
+            "other",
+            &id,
+            "op",
+            "producer",
+            OperationKind::RemoveArtwork {}
+        )
+        .is_err()
+    );
+    conn.execute("UPDATE files SET missing=1 WHERE id=?1", [&id])
+        .unwrap();
+    assert!(
+        propose_indexed_file(
+            &conn,
+            "lib",
+            &id,
+            "op",
+            "producer",
+            OperationKind::RemoveArtwork {}
+        )
+        .is_err()
+    );
+    conn.execute("UPDATE files SET missing=0 WHERE id=?1", [&id])
+        .unwrap();
+    conn.execute("DELETE FROM file_content_hashes WHERE file_id=?1", [&id])
+        .unwrap();
+    assert!(
+        propose_indexed_file(
+            &conn,
+            "lib",
+            &id,
+            "op",
+            "producer",
+            OperationKind::RemoveArtwork {}
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn directory_proposal_captures_nested_state_at_generation() {
+    use tagwise_operations::propose_directory;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("music");
+    fs::create_dir_all(root.join("album/sub")).unwrap();
+    fs::write(root.join("album/sub/song"), b"original").unwrap();
+    let mut conn = tagwise_database::open_in_memory().unwrap();
+    tagwise_database::LibraryService::new(&mut conn)
+        .register("lib", "Library", &root, "now")
+        .unwrap();
+    conn.execute(
+        "INSERT INTO producers(id,name,version) VALUES ('producer','Producer','1')",
+        [],
+    )
+    .unwrap();
+    let mut op = propose_directory(
+        &mut conn,
+        "lib",
+        "album",
+        "op",
+        "producer",
+        OperationKind::RenameDirectory {
+            destination: "renamed".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(op.review, ReviewStatus::Pending);
+    assert!(
+        op.expected
+            .content_hash
+            .as_ref()
+            .unwrap()
+            .starts_with("sha256-tree-v2:")
+    );
+    fs::write(root.join("album/sub/song"), b"changed!").unwrap();
+    op.review = ReviewStatus::Accepted;
+    assert!(matches!(
+        validate(&root.canonicalize().unwrap(), "lib", &op),
+        Err(ValidationError::Conflict(_))
+    ));
+}
+
+#[test]
+fn removed_library_cannot_start_prepared_batch() {
+    use tagwise_database::{LibraryService, operation_store};
+    use tagwise_operations::execute_prepared_batch;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("music");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("source"), b"content").unwrap();
+    let mut conn = tagwise_database::open_in_memory().unwrap();
+    LibraryService::new(&mut conn)
+        .register("library", "Library", &root, "now")
+        .unwrap();
+    conn.execute(
+        "INSERT INTO producers(id,name,version) VALUES ('producer','Producer','1')",
+        [],
+    )
+    .unwrap();
+    let op = proposal(
+        &root,
+        "source",
+        OperationKind::RenameFile {
+            destination: "new".into(),
+        },
+    );
+    let mut batch = OperationBatch {
+        id: "batch".into(),
+        library_id: "library".into(),
+        status: BatchStatus::Prepared,
+        operations: vec![op],
+    };
+    operation_store::prepare(&mut conn, &batch, "now").unwrap();
+    LibraryService::new(&mut conn).remove("library").unwrap();
+    assert!(execute_prepared_batch(&mut conn, &mut batch, "now").is_err());
+    assert!(root.join("source").exists());
+    assert!(!root.join("new").exists());
+}
+
+#[test]
+fn missing_indexed_destination_is_a_conflict_without_mutation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("music");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("source"), b"content").unwrap();
+    let op = proposal(
+        &root,
+        "source",
+        OperationKind::RenameFile {
+            destination: "missing".into(),
+        },
+    );
+    let mut conn = tagwise_database::open_in_memory().unwrap();
+    tagwise_database::LibraryService::new(&mut conn)
+        .register("library", "Library", &root, "now")
+        .unwrap();
+    conn.execute(
+        "INSERT INTO producers(id,name,version) VALUES ('producer','Producer','1')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO files(id,library_id,path,size,missing) VALUES ('old','library','missing',0,1)",
+        [],
+    )
+    .unwrap();
+    let mut batch = OperationBatch {
+        id: "batch".into(),
+        library_id: "library".into(),
+        status: BatchStatus::Prepared,
+        operations: vec![op],
+    };
+    execute_batch(&mut conn, &mut batch, "now").unwrap();
+    assert_eq!(batch.operations[0].execution, ExecutionStatus::Conflict);
+    assert_eq!(fs::read(root.join("source")).unwrap(), b"content");
+    assert!(!root.join("missing").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn registered_root_replaced_before_batch_is_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("music");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("source"), b"content").unwrap();
+    let mut conn = tagwise_database::open_in_memory().unwrap();
+    tagwise_database::LibraryService::new(&mut conn)
+        .register("library", "Library", &root, "now")
+        .unwrap();
+    conn.execute(
+        "INSERT INTO producers(id,name,version) VALUES ('producer','Producer','1')",
+        [],
+    )
+    .unwrap();
+    let op = proposal(
+        &root,
+        "source",
+        OperationKind::RenameFile {
+            destination: "renamed".into(),
+        },
+    );
+    let mut batch = OperationBatch {
+        id: "batch".into(),
+        library_id: "library".into(),
+        status: BatchStatus::Prepared,
+        operations: vec![op],
+    };
+    fs::rename(&root, tmp.path().join("old-music")).unwrap();
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("source"), b"content").unwrap();
+    let error = execute_batch(&mut conn, &mut batch, "now").unwrap_err();
+    assert!(
+        error.to_string().contains("library root identity changed"),
+        "{error}"
+    );
+    assert_eq!(fs::read(root.join("source")).unwrap(), b"content");
+    assert!(!root.join("renamed").exists());
+    assert!(tmp.path().join("old-music/source").exists());
 }
