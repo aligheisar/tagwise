@@ -16,7 +16,7 @@ fn terminal_settings(fd: i32) -> libc::termios {
     unsafe { settings.assume_init() }
 }
 
-fn exits_cleanly(key: &[u8]) {
+fn exits_cleanly(key: &[u8], data: &std::path::Path) -> Vec<u8> {
     let mut master = -1;
     let mut slave = -1;
     let size = libc::winsize {
@@ -46,6 +46,9 @@ fn exits_cleanly(key: &[u8]) {
         .stdout(Stdio::from(slave.try_clone().unwrap()))
         .stderr(Stdio::from(slave.try_clone().unwrap()))
         .env("TERM", "xterm-256color")
+        .env("TAGWISE_DATA_DIR", data)
+        .env("TAGWISE_PLUGIN_DIR", data.join("plugins"))
+        .env_remove("TAGWISE_BUILTIN_PLUGIN_DIRS")
         .spawn()
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -138,14 +141,29 @@ fn exits_cleanly(key: &[u8]) {
         before.c_cc, after.c_cc,
         "terminal control characters must be restored"
     );
+    output
 }
 
 #[test]
 fn exits_on_q_and_restores_terminal() {
-    exits_cleanly(b"q");
+    exits_cleanly(b"q", tempfile::tempdir().unwrap().path());
 }
 
 #[test]
 fn exits_on_escape_and_restores_terminal() {
-    exits_cleanly(b"\x1b");
+    exits_cleanly(b"\x1b", tempfile::tempdir().unwrap().path());
+}
+
+#[test]
+fn installs_a_project_and_shows_its_manifest_error() {
+    let source = tempfile::tempdir().unwrap();
+    let project = source.path().join("bad-plugin");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("Cargo.toml"), "invalid manifest").unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let keys = format!("i{}\rq", project.display());
+    let output = exits_cleanly(keys.as_bytes(), data.path());
+    assert!(data.path().join("plugins/bad-plugin/Cargo.toml").is_file());
+    let screen = String::from_utf8_lossy(&output);
+    assert!(screen.contains("Cargo.toml:1"), "{screen:?}");
 }

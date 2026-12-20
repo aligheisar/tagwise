@@ -1,0 +1,487 @@
+use std::{
+    collections::BTreeMap,
+    ffi::{OsStr, OsString},
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+};
+
+use rusqlite::{Connection, params};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use tagwise_plugin_protocol::{Arguments, VERSION};
+
+use crate::{ExecutableProducer, ProducerRun};
+
+use anyhow::{Result, anyhow};
+
+pub struct PluginManager {
+    pub installed: PathBuf,
+    pub built_in: Vec<PathBuf>,
+    pub builds: PathBuf,
+    /// Cargo executable, normally resolved through PATH.
+    pub cargo: OsString,
+}
+
+#[derive(Default)]
+pub struct Registry {
+    pub producers: BTreeMap<String, ExecutableProducer>,
+    pub diagnostics: Vec<PluginDiagnostic>,
+}
+
+pub struct PluginDiagnostic {
+    pub path: PathBuf,
+    pub message: String,
+}
+
+#[derive(Debug)]
+pub struct ProducerConfig {
+    pub enabled: bool,
+    pub arguments: Arguments,
+}
+
+impl Registry {
+    pub fn configuration(&self, conn: &Connection, id: &str) -> Result<ProducerConfig> {
+        self.get(id)?;
+        let enabled =
+            conn.query_row("SELECT enabled FROM producers WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })?;
+        let mut statement =
+            conn.prepare("SELECT name, value_json FROM producer_arguments WHERE producer_id = ?1")?;
+        let mut rows = statement.query([id])?;
+        let mut arguments = Arguments::new();
+        while let Some(row) = rows.next()? {
+            let value: String = row.get(1)?;
+            arguments.insert(row.get(0)?, serde_json::from_str(&value)?);
+        }
+        Ok(ProducerConfig { enabled, arguments })
+    }
+
+    pub fn configure(&self, conn: &mut Connection, id: &str, config: ProducerConfig) -> Result<()> {
+        self.get(id)?
+            .metadata()
+            .resolve_arguments(config.arguments.clone())?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE producers SET enabled = ?2 WHERE id = ?1",
+            params![id, config.enabled],
+        )?;
+        tx.execute(
+            "DELETE FROM producer_arguments WHERE producer_id = ?1",
+            [id],
+        )?;
+        for (name, value) in config.arguments {
+            tx.execute(
+                "INSERT INTO producer_arguments (producer_id, name, value_json) VALUES (?1, ?2, ?3)",
+                params![id, name, serde_json::to_string(&value)?],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn set_enabled(&self, conn: &Connection, id: &str, enabled: bool) -> Result<()> {
+        self.get(id)?;
+        conn.execute(
+            "UPDATE producers SET enabled = ?2 WHERE id = ?1",
+            params![id, enabled],
+        )?;
+        Ok(())
+    }
+
+    pub fn run(
+        &self,
+        conn: &mut Connection,
+        id: &str,
+        library: &str,
+        batch: &str,
+    ) -> Result<ProducerRun> {
+        let config = self.configuration(conn, id)?;
+        if !config.enabled {
+            return Err(anyhow!(format!("producer {id:?} is disabled")));
+        }
+        Ok(self.get(id)?.run(conn, library, batch, config.arguments)?)
+    }
+
+    fn get(&self, id: &str) -> Result<&ExecutableProducer> {
+        self.producers
+            .get(id)
+            .ok_or_else(|| anyhow!("producer {id:?} is unavailable"))
+    }
+}
+
+impl PluginManager {
+    pub fn refresh(&self, conn: &Connection) -> Registry {
+        let mut registry = Registry::default();
+        for root in std::iter::once(&self.installed).chain(&self.built_in) {
+            let projects = match discover(root) {
+                Ok(projects) => projects,
+                Err(error) => {
+                    registry.diagnostics.push(PluginDiagnostic {
+                        path: root.clone(),
+                        message: error.to_string(),
+                    });
+                    continue;
+                }
+            };
+            for project in projects {
+                let result = (|| -> Result<()> {
+                    let producer = self.load(&project)?;
+                    let metadata = producer.metadata();
+                    if registry.producers.contains_key(&metadata.id) {
+                        return Err(anyhow!(format!("duplicate producer ID {:?}", metadata.id)));
+                    }
+                    conn.execute(
+                        "INSERT INTO producers (id, name, version) VALUES (?1, ?2, ?3)
+                         ON CONFLICT(id) DO UPDATE SET name = excluded.name, version = excluded.version",
+                        params![metadata.id, metadata.name, metadata.version],
+                    )?;
+                    registry.producers.insert(metadata.id.clone(), producer);
+                    Ok(())
+                })();
+                if let Err(error) = result {
+                    registry.diagnostics.push(PluginDiagnostic {
+                        path: project,
+                        message: error.to_string(),
+                    });
+                }
+            }
+        }
+        registry
+    }
+
+    /// Install a standalone Cargo project from a local directory.
+    pub fn install(&self, source: &Path) -> Result<()> {
+        let source = source.canonicalize()?;
+        if !source.join("Cargo.toml").is_file() {
+            return Err(anyhow!("select a directory containing Cargo.toml"));
+        }
+        let name = source
+            .file_name()
+            .ok_or_else(|| anyhow!("plugin directory has no name"))?;
+        fs::create_dir_all(&self.installed)?;
+        let installed = self.installed.canonicalize()?;
+        if installed.starts_with(&source) {
+            return Err(anyhow!("plugin source contains the installation directory"));
+        }
+        let destination = installed.join(name);
+        if destination.exists() {
+            return Err(anyhow!("{} already exists", destination.display()));
+        }
+        let staging = tempfile::tempdir_in(&installed)?;
+        let project = staging.path().join("project");
+        fs::create_dir(&project)?;
+        visit_files(&source, &mut |path| {
+            let output = project.join(path.strip_prefix(&source).expect("path under source"));
+            fs::create_dir_all(output.parent().expect("file has a parent"))?;
+            fs::copy(path, output)?;
+            Ok(())
+        })?;
+        fs::rename(project, destination)?;
+        Ok(())
+    }
+
+    fn load(&self, project: &Path) -> Result<ExecutableProducer> {
+        let manifest = project.canonicalize()?.join("Cargo.toml");
+        let project = manifest.parent().unwrap();
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let compiler = checked(Command::new(rustc).current_dir(project).arg("-vV"), "rustc")?;
+        let host = std::str::from_utf8(&compiler.stdout)?
+            .lines()
+            .find_map(|line| line.strip_prefix("host: "))
+            .ok_or_else(|| anyhow!("rustc did not report its host target"))?;
+        let target = std::env::var("CARGO_BUILD_TARGET").unwrap_or_else(|_| host.to_owned());
+
+        let mut cargo = Command::new(&self.cargo);
+        let metadata: CargoMetadata = serde_json::from_slice(
+            &checked(
+                cargo
+                    .current_dir(project)
+                    .args([
+                        "metadata",
+                        "--format-version",
+                        "1",
+                        "--filter-platform",
+                        &target,
+                        "--manifest-path",
+                    ])
+                    .arg(&manifest),
+                "cargo metadata",
+            )?
+            .stdout,
+        )?;
+        let package = metadata
+            .packages
+            .iter()
+            .find(|package| package.manifest_path == manifest)
+            .ok_or_else(|| anyhow!("Cargo.toml must define a producer package"))?;
+        let mut binaries = package
+            .targets
+            .iter()
+            .filter(|target| target.kind.iter().any(|kind| kind == "bin"));
+        let binary = binaries
+            .next()
+            .ok_or_else(|| anyhow!("plugin must define a binary target"))?;
+        let binary = if let Some(default) = &package.default_run {
+            default
+        } else if binaries.next().is_some() {
+            return Err(anyhow!(
+                "plugins with multiple binaries must set package.default-run"
+            ));
+        } else {
+            &binary.name
+        };
+
+        fs::create_dir_all(&self.builds)?;
+        let builds = self.builds.canonicalize()?;
+        let key = fingerprint(&metadata, &manifest, &compiler.stdout, &target, &builds)?;
+        let artifact = builds.join(format!("{key}{}", std::env::consts::EXE_SUFFIX));
+        if artifact.is_file() {
+            return Ok(ExecutableProducer::load(&artifact)?);
+        }
+        let target_dir = tempfile::tempdir_in(&builds)?;
+        let output = checked(
+            Command::new(&self.cargo)
+                .current_dir(project)
+                .args([
+                    "build",
+                    "--locked",
+                    "--message-format=json-render-diagnostics",
+                    "--target",
+                    &target,
+                    "--bin",
+                    binary,
+                    "--target-dir",
+                ])
+                .arg(target_dir.path())
+                .arg("--manifest-path")
+                .arg(&manifest),
+            "cargo build",
+        )?;
+        let executable = cargo_messages(&output.stdout)
+            .find_map(|message| {
+                (message["reason"] == "compiler-artifact"
+                    && message["package_id"] == package.id
+                    && message["target"]["name"] == binary.as_str())
+                .then(|| message["executable"].as_str().map(PathBuf::from))
+                .flatten()
+            })
+            .ok_or_else(|| anyhow!("Cargo did not report a producer executable"))?;
+        let mut temporary = tempfile::Builder::new()
+            .suffix(std::env::consts::EXE_SUFFIX)
+            .tempfile_in(&builds)?;
+        let mut compiled = fs::File::open(&executable)?;
+        io::copy(&mut compiled, &mut temporary)?;
+        temporary
+            .as_file()
+            .set_permissions(compiled.metadata()?.permissions())?;
+        temporary.flush()?;
+        // Close the writable descriptor before describing the executable.
+        let temporary = temporary.into_temp_path();
+        let mut producer = ExecutableProducer::load(&temporary)?;
+        if fingerprint(&metadata, &manifest, &compiler.stdout, &target, &builds)? != key {
+            return Err(anyhow!(
+                "plugin source changed during compilation; refresh to retry"
+            ));
+        }
+        temporary.persist(&artifact)?;
+        producer.executable = artifact;
+        Ok(producer)
+    }
+}
+
+#[derive(Deserialize)]
+struct CargoMetadata {
+    workspace_root: PathBuf,
+    packages: Vec<CargoPackage>,
+}
+
+#[derive(Deserialize)]
+struct CargoPackage {
+    id: String,
+    manifest_path: PathBuf,
+    source: Option<String>,
+    default_run: Option<String>,
+    targets: Vec<CargoTarget>,
+}
+
+#[derive(Deserialize)]
+struct CargoTarget {
+    name: String,
+    kind: Vec<String>,
+}
+
+fn discover(root: &Path) -> io::Result<Vec<PathBuf>> {
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut projects = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if !entry.file_name().as_encoded_bytes().starts_with(b".")
+            && path.join("Cargo.toml").is_file()
+        {
+            projects.push(path);
+        }
+    }
+    projects.sort();
+    Ok(projects)
+}
+
+fn visit_files(root: &Path, visitor: &mut impl FnMut(&Path) -> io::Result<()>) -> io::Result<()> {
+    let mut entries = fs::read_dir(root)?.collect::<io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        if matches!(
+            entry.file_name().to_str(),
+            Some(".git" | "target" | "node_modules")
+        ) {
+            continue;
+        }
+        let kind = entry.file_type()?;
+        let path = entry.path();
+        if kind.is_dir() {
+            visit_files(&path, visitor)?;
+        } else if kind.is_file() {
+            visitor(&path)?;
+        } else if kind.is_symlink() {
+            return Err(io::Error::other(format!(
+                "unsupported source symlink {}",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn fingerprint(
+    metadata: &CargoMetadata,
+    manifest: &Path,
+    compiler: &[u8],
+    target: &str,
+    builds: &Path,
+) -> io::Result<String> {
+    let mut hash = Sha256::new();
+    for field in [
+        b"tagwise-plugin-build-v1".as_slice(),
+        compiler,
+        target.as_bytes(),
+        env!("CARGO_PKG_VERSION").as_bytes(),
+        &VERSION.to_le_bytes(),
+    ] {
+        hash_field(&mut hash, field);
+    }
+    hash_field(&mut hash, manifest.as_os_str().as_encoded_bytes());
+    for key in [
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER",
+    ] {
+        hash_field(
+            &mut hash,
+            std::env::var_os(key)
+                .as_deref()
+                .unwrap_or(OsStr::new(""))
+                .as_encoded_bytes(),
+        );
+    }
+    let mut file = |path: &Path| -> io::Result<()> {
+        hash_field(&mut hash, path.as_os_str().as_encoded_bytes());
+        let mut file = fs::File::open(path)?;
+        hash.update(file.metadata()?.len().to_le_bytes());
+        io::copy(&mut file, &mut hash)?;
+        Ok(())
+    };
+    file(&metadata.workspace_root.join("Cargo.toml"))?;
+    file(&metadata.workspace_root.join("Cargo.lock"))?;
+    let mut manifests: Vec<_> = metadata
+        .packages
+        .iter()
+        .filter(|package| package.source.is_none())
+        .map(|package| &package.manifest_path)
+        .collect();
+    manifests.sort();
+    for manifest in manifests {
+        let root = manifest.parent().unwrap();
+        if builds.starts_with(root) {
+            return Err(io::Error::other(
+                "build directory must be outside plugin and local dependency packages",
+            ));
+        }
+        for directory in root.ancestors() {
+            for name in [".cargo/config.toml", ".cargo/config"] {
+                let config = directory.join(name);
+                if config.is_file() {
+                    file(&config)?;
+                }
+            }
+        }
+        visit_files(root, &mut file)?;
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn cargo_messages(stdout: &[u8]) -> impl Iterator<Item = serde_json::Value> + '_ {
+    stdout
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| serde_json::from_slice(line).ok())
+}
+
+fn checked(command: &mut Command, label: &str) -> Result<Output> {
+    let output = command
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| anyhow!("could not start {label}: {error}"))?;
+    if !output.status.success() {
+        let mut detail = String::from_utf8_lossy(&output.stderr).into_owned();
+        for message in cargo_messages(&output.stdout) {
+            if let Some(rendered) = message["message"]["rendered"].as_str() {
+                detail.push_str(rendered);
+            }
+        }
+        return Err(anyhow!(format!(
+            "{label} failed ({}): {}",
+            output.status,
+            detail.trim()
+        )));
+    }
+    Ok(output)
+}
+
+fn hash_field(hash: &mut Sha256, bytes: &[u8]) {
+    hash.update((bytes.len() as u64).to_le_bytes());
+    hash.update(bytes);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fingerprint_tracks_toolchain_target_and_lockfile() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let manifest = root.join("Cargo.toml");
+        fs::write(&manifest, "[package]").unwrap();
+        fs::write(root.join("Cargo.lock"), "first").unwrap();
+        let metadata = CargoMetadata {
+            workspace_root: root.into(),
+            packages: vec![],
+        };
+        let calculate = |compiler: &[u8], target| {
+            fingerprint(&metadata, &manifest, compiler, target, Path::new("unused")).unwrap()
+        };
+        let original = calculate(b"compiler", "host");
+        assert_eq!(original, calculate(b"compiler", "host"));
+        assert_ne!(original, calculate(b"new compiler", "host"));
+        assert_ne!(original, calculate(b"compiler", "other-target"));
+        fs::write(root.join("Cargo.lock"), "second").unwrap();
+        assert_ne!(original, calculate(b"compiler", "host"));
+    }
+}

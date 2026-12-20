@@ -1,5 +1,8 @@
-//! Host interface for explicitly selected producer executables.
+//! Discovery, compilation, and execution of local Rust producers.
 mod process;
+mod registry;
+
+pub use registry::{PluginDiagnostic, PluginManager, ProducerConfig, Registry};
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;

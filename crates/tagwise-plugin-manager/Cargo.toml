@@ -12,6 +12,10 @@ tagwise-plugin-protocol = { path = "../tagwise-plugin-protocol" }
 rusqlite.workspace = true
 tempfile = "3"
 thiserror.workspace = true
+anyhow.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
 
 [dev-dependencies]
 tagwise-metadata = { path = "../tagwise-metadata" }
