@@ -449,6 +449,19 @@ pub fn propose_indexed_file(
     producer_id: &str,
     kind: OperationKind,
 ) -> Result<Operation, ExecuteError> {
+    let file = tagwise_database::indexed_files(conn, library_id)?
+        .into_iter()
+        .find(|file| file.id == file_id)
+        .ok_or_else(|| ExecuteError::Invalid("indexed file not found in library".into()))?;
+    indexed_file_proposal(&file, operation_id, producer_id, kind)
+}
+
+fn indexed_file_proposal(
+    file: &tagwise_core::IndexedFile,
+    operation_id: &str,
+    producer_id: &str,
+    kind: OperationKind,
+) -> Result<Operation, ExecuteError> {
     if matches!(
         kind,
         OperationKind::RenameDirectory { .. } | OperationKind::MoveDirectory { .. }
@@ -457,10 +470,6 @@ pub fn propose_indexed_file(
             "directory operations require a directory proposal".into(),
         ));
     }
-    let file = tagwise_database::indexed_files(conn, library_id)?
-        .into_iter()
-        .find(|file| file.id == file_id)
-        .ok_or_else(|| ExecuteError::Invalid("indexed file not found in library".into()))?;
     if file.missing {
         return Err(ExecuteError::Invalid(
             "cannot propose an operation on a missing file".into(),
@@ -473,12 +482,12 @@ pub fn propose_indexed_file(
     }
     let op = Operation {
         id: operation_id.into(),
-        library_id: library_id.into(),
-        target: file.path,
-        file_id: Some(file.id),
+        library_id: file.library_id.clone(),
+        target: file.path.clone(),
+        file_id: Some(file.id.clone()),
         producer_id: producer_id.into(),
         kind,
-        expected: file.state,
+        expected: file.state.clone(),
         review: ReviewStatus::Pending,
         execution: tagwise_core::ExecutionStatus::Pending,
         previous_tags: None,
@@ -499,6 +508,27 @@ pub fn propose_indexed_file(
         }
         reject_internal_path(&path).map_err(|error| ExecuteError::Invalid(error.to_string()))?;
     }
+    Ok(op)
+}
+
+/// Validate a producer proposal against the indexed state behind its snapshot.
+/// The returned operation still requires review before execution.
+pub fn validate_indexed_proposal(
+    conn: &mut rusqlite::Connection,
+    file: &tagwise_core::IndexedFile,
+    operation_id: &str,
+    producer_id: &str,
+    kind: OperationKind,
+) -> Result<Operation, ExecuteError> {
+    let mut op = indexed_file_proposal(file, operation_id, producer_id, kind)?;
+    let guard = registered_guard(conn, &file.library_id)?;
+    op.review = ReviewStatus::Accepted;
+    validate(&guard.path, &file.library_id, &op)
+        .map_err(|error| ExecuteError::Invalid(error.to_string()))?;
+    guard
+        .check()
+        .map_err(|error| ExecuteError::Invalid(error.to_string()))?;
+    op.review = ReviewStatus::Pending;
     Ok(op)
 }
 

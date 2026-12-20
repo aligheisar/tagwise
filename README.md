@@ -125,3 +125,5 @@ bun run check
 ```
 
 For the Rust metadata adapter, supported audio formats, edit semantics, and fixture tests, see [metadata documentation](docs/metadata.md).
+
+For the Rust producer API, process protocol, and runnable example, see [the producer SDK guide](docs/producer-sdk.md).

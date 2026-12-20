@@ -1,1 +1,177 @@
-//! TagWise phase 1 crate scaffold.
+//! Host interface for explicitly selected producer executables.
+mod process;
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::time::Duration;
+
+use rusqlite::Connection;
+use tagwise_core::{BatchStatus, OperationBatch};
+use tagwise_plugin_protocol::{
+    Arguments, DEFAULT_TIMEOUT, Diagnostic, FileSnapshot, LibrarySnapshot, ProducerMetadata,
+    ProposalTarget, Request, Response,
+};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Protocol(#[from] tagwise_plugin_protocol::Error),
+    #[error("producer process I/O: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("producer exceeded its {0:?} timeout")]
+    Timeout(Duration),
+    #[error("producer exited with {status}: {stderr}")]
+    Exit {
+        status: std::process::ExitStatus,
+        stderr: String,
+    },
+    #[error("producer reported: {0}")]
+    Producer(String),
+    #[error("producer returned {0} for the wrong request")]
+    UnexpectedResponse(&'static str),
+    #[error("could not load producer library snapshot: {0}")]
+    Database(#[from] tagwise_database::DatabaseError),
+    #[error("invalid producer proposal: {0}")]
+    Proposal(String),
+    #[error("invalid producer proposal {index}: {source}")]
+    Operation {
+        index: usize,
+        source: tagwise_operations::ExecuteError,
+    },
+}
+
+pub struct ProducerRun {
+    pub batch: OperationBatch,
+    pub diagnostics: Vec<Diagnostic>,
+    pub stderr: String,
+}
+
+pub struct ExecutableProducer {
+    executable: std::path::PathBuf,
+    timeout: Duration,
+    metadata: ProducerMetadata,
+}
+
+impl ExecutableProducer {
+    pub fn load(executable: &Path) -> Result<Self, Error> {
+        Self::load_with_timeout(executable, DEFAULT_TIMEOUT)
+    }
+
+    pub fn load_with_timeout(executable: &Path, timeout: Duration) -> Result<Self, Error> {
+        let executable = executable.canonicalize()?;
+        let (response, _) = process::exchange(&executable, timeout, &Request::Describe {})?;
+        let Response::Metadata { metadata } = response else {
+            return Err(Error::UnexpectedResponse("output"));
+        };
+        metadata.validate()?;
+        Ok(Self {
+            executable,
+            timeout,
+            metadata,
+        })
+    }
+
+    pub fn metadata(&self) -> &ProducerMetadata {
+        &self.metadata
+    }
+
+    /// Build a pending batch in memory. The caller supplies a unique batch ID
+    /// and controls review and persistence through the normal operation flow.
+    pub fn run(
+        &self,
+        conn: &mut Connection,
+        library_id: &str,
+        batch_id: &str,
+        arguments: Arguments,
+    ) -> Result<ProducerRun, Error> {
+        if batch_id.trim().is_empty() {
+            return Err(Error::Proposal("batch ID is empty".into()));
+        }
+        let arguments = self.metadata.resolve_arguments(arguments)?;
+        let library = tagwise_database::LibraryService::new(conn)
+            .get(library_id)?
+            .ok_or_else(|| Error::Proposal("library is not registered".into()))?;
+        let files = tagwise_database::indexed_files(conn, library_id)?;
+        let files: HashMap<_, _> = files
+            .iter()
+            .filter(|file| !file.missing)
+            .map(|file| (file.id.as_str(), file))
+            .collect();
+        let mut snapshots: Vec<_> = files
+            .values()
+            .map(|file| FileSnapshot {
+                id: file.id.clone(),
+                path: file.path.clone(),
+                tags: file.metadata.tags.clone(),
+            })
+            .collect();
+        snapshots.sort_by(|a, b| a.path.cmp(&b.path));
+        let directories: HashSet<_> = files
+            .values()
+            .flat_map(|file| Path::new(&file.path).ancestors().skip(1))
+            .filter(|path| !path.as_os_str().is_empty())
+            .collect();
+        let request = Request::Run {
+            library: LibrarySnapshot {
+                id: library.id,
+                name: library.name,
+                files: snapshots,
+            },
+            arguments,
+        };
+        let (response, stderr) = process::exchange(&self.executable, self.timeout, &request)?;
+        let Response::Output { output } = response else {
+            return Err(Error::UnexpectedResponse("metadata"));
+        };
+        let mut operations = Vec::with_capacity(output.proposals.len());
+        for (index, proposal) in output.proposals.into_iter().enumerate() {
+            let operation_id = format!("{batch_id}:{index}");
+            let result = match proposal.target {
+                ProposalTarget::File { id } => {
+                    let file = files.get(id.as_str()).ok_or_else(|| {
+                        Error::Proposal(format!(
+                            "proposal {index} references file {id:?} outside the snapshot"
+                        ))
+                    })?;
+                    tagwise_operations::validate_indexed_proposal(
+                        conn,
+                        file,
+                        &operation_id,
+                        &self.metadata.id,
+                        proposal.kind,
+                    )
+                }
+                ProposalTarget::Directory { path } => {
+                    if !directories.contains(Path::new(&path)) {
+                        return Err(Error::Proposal(format!(
+                            "proposal {index} references directory {path:?} outside the snapshot"
+                        )));
+                    }
+                    tagwise_operations::propose_directory(
+                        conn,
+                        library_id,
+                        &path,
+                        &operation_id,
+                        &self.metadata.id,
+                        proposal.kind,
+                    )
+                }
+            };
+            operations.push(result.map_err(|source| Error::Operation { index, source })?);
+        }
+        let batch = OperationBatch {
+            id: batch_id.into(),
+            library_id: library_id.into(),
+            status: BatchStatus::Prepared,
+            operations,
+        };
+        batch
+            .validate()
+            .map_err(|error| Error::Proposal(error.into()))?;
+        Ok(ProducerRun {
+            batch,
+            diagnostics: output.diagnostics,
+            stderr,
+        })
+    }
+}
