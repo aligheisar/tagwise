@@ -1,15 +1,17 @@
+mod plugins;
+
 use std::io;
 
 use anyhow::Result;
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEventKind},
+    event::{self, Event, KeyEventKind},
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 use ratatui::{
     Terminal,
     backend::CrosstermBackend,
-    widgets::{Block, Borders, Paragraph},
+    widgets::{Block, Borders, Paragraph, Wrap},
 };
 
 fn main() -> Result<()> {
@@ -28,26 +30,38 @@ fn main() -> Result<()> {
 }
 
 fn run() -> Result<()> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let mut plugins = plugins::Plugins::open()?;
+    match args.as_slice() {
+        [] => {}
+        [command, producer, library, batch] if command == "run-producer" => {
+            return plugins.prepare(producer, library, batch);
+        }
+        _ => anyhow::bail!("usage: tagwise [run-producer PRODUCER_ID LIBRARY_ID BATCH_ID]"),
+    }
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
     let result = (|| -> Result<()> {
+        terminal.draw(|frame| {
+            frame.render_widget(Paragraph::new("Discovering TagWise plugins…"), frame.area());
+        })?;
+        plugins.refresh();
         loop {
             terminal.draw(|frame| {
                 let area = frame.area();
                 frame.render_widget(
-                    Paragraph::new(
-                        "TagWise\n\nPhase 1 application shell\n\nPress q or Esc to exit",
-                    )
-                    .block(Block::default().title(" Welcome ").borders(Borders::ALL)),
+                    Paragraph::new(plugins.view())
+                        .wrap(Wrap { trim: false })
+                        .block(Block::default().borders(Borders::ALL)),
                     area,
                 );
             })?;
             if let Event::Key(key) = event::read()?
                 && key.kind == KeyEventKind::Press
-                && matches!(key.code, KeyCode::Char('q') | KeyCode::Esc)
+                && plugins.key(key.code)
             {
                 break;
             }

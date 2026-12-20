@@ -25,8 +25,43 @@ Use `load` with the path to the executable, `metadata` to read its argument
 schema, and `run` with a registered, synchronized library and a unique batch ID.
 `run` returns the pending batch, structured diagnostics, and captured stderr.
 The caller registers the producer ID for persistence and uses TagWise's
-normal review and execution flow. Automatic discovery, builds, and registration
-are Phase 10 work.
+normal review and execution flow when loading executables directly.
+
+## Install and manage producers
+
+Start TagWise with `cargo run -p tagwise-tui`. Press `i` and enter the path
+to a standalone Cargo project to copy it into the plugin directory. You can
+also place the project there manually. Each project needs a `Cargo.toml` and
+one binary, or a `package.default-run` when it has multiple binaries. After
+copying, any relative path dependencies must still resolve. Keep a
+`Cargo.lock` with the project to pin dependencies.
+
+TagWise discovers plugins on startup and when you press `r`. Select a producer
+and press Space to toggle it or `a` to edit its arguments. The argument editor
+uses the protocol's tagged JSON values, for example
+`{"artist":{"type":"string","value":"Example Artist"}}`. Select a plugin
+error and use Page Up or Page Down to inspect its diagnostics. Removing a
+project directory and refreshing takes it out of the registry. TagWise retains
+its saved configuration and operation history.
+
+The user plugin directory defaults to `~/.config/tagwise/plugins/`. TagWise
+honors `XDG_CONFIG_HOME` and accepts `TAGWISE_CONFIG_DIR` or
+`TAGWISE_PLUGIN_DIR` overrides. Built-in Cargo projects can ship in `plugins/`
+next to the TagWise executable or in `../share/tagwise/plugins/` relative to
+the executable directory. Add locations with `TAGWISE_BUILTIN_PLUGIN_DIRS`
+using the OS path-list separator. A user-installed producer takes precedence
+if a built-in reports the same ID.
+
+TagWise stores its SQLite database and compiled executables under
+`~/.local/share/tagwise/`, with `XDG_DATA_HOME` and `TAGWISE_DATA_DIR`
+overrides. Rust and Cargo must be available to inspect projects and build
+them. The build cache uses local sources, manifests, the resolved lockfile,
+the compiler, target, and protocol version. Cargo projects and their build
+scripts run as trusted local code.
+
+To run a registered producer against an existing synchronized library, use
+`tagwise run-producer PRODUCER_ID LIBRARY_ID BATCH_ID`. It uses the saved
+arguments and stores a pending batch for review.
 
 ## Snapshots and proposals
 

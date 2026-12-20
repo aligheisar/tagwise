@@ -1,8 +1,8 @@
 #![cfg(target_os = "linux")]
 
-use std::{fs, path::Path};
+use std::{fs, path::PathBuf};
 use tagwise_core::{BatchStatus, ReviewStatus};
-use tagwise_plugin_manager::{Error, ExecutableProducer};
+use tagwise_plugin_manager::{Error, PluginManager, ProducerConfig};
 use tagwise_sdk::{ArgumentValue, Arguments};
 
 #[test]
@@ -19,8 +19,43 @@ fn indexed_audio_flows_through_the_sdk_to_review_and_execution() {
         .unwrap();
     tagwise_database::synchronize(&mut conn, "lib", &tagwise_metadata::LoftyMetadata, |_| {})
         .unwrap();
-    let producer =
-        ExecutableProducer::load(Path::new(env!("CARGO_BIN_EXE_artist-tag-producer"))).unwrap();
+    let manager = PluginManager {
+        installed: dir.path().join("plugins"),
+        built_in: vec![],
+        builds: dir.path().join("builds"),
+        cargo: "cargo".into(),
+    };
+    let project = manager.installed.join("artist-tag");
+    fs::create_dir_all(project.join("src")).unwrap();
+    let sdk = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../crates/tagwise-sdk");
+    fs::write(
+        project.join("Cargo.toml"),
+        format!(
+            r#"
+[package]
+name = "artist-tag-example"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+tagwise-sdk = {{ path = {:?} }}
+"#,
+            sdk
+        ),
+    )
+    .unwrap();
+    fs::write(project.join("src/main.rs"), include_str!("../src/main.rs")).unwrap();
+    let registry = manager.refresh(&conn);
+    let id = "example.artist-tag";
+    let producer = registry.producers.get(id).unwrap_or_else(|| {
+        panic!(
+            "{:?}",
+            registry
+                .diagnostics
+                .iter()
+                .map(|d| &d.message)
+                .collect::<Vec<_>>()
+        )
+    });
     assert!(matches!(
         producer.run(&mut conn, "lib", "batch", Arguments::new()),
         Err(Error::Protocol(_))
@@ -30,23 +65,21 @@ fn indexed_audio_flows_through_the_sdk_to_review_and_execution() {
         ArgumentValue::String("Example Artist".into()),
     )]
     .into();
-    let mut batch = producer
-        .run(&mut conn, "lib", "batch", arguments.clone())
-        .unwrap()
-        .batch;
+    registry
+        .configure(
+            &mut conn,
+            id,
+            ProducerConfig {
+                enabled: true,
+                arguments,
+            },
+        )
+        .unwrap();
+    let mut batch = registry.run(&mut conn, id, "lib", "batch").unwrap().batch;
     assert_eq!(batch.operations.len(), 1);
     assert_eq!(batch.operations[0].target, "song.mp3");
     assert_eq!(batch.operations[0].review, ReviewStatus::Pending);
     assert_eq!(fs::read(&path).unwrap(), audio);
-    conn.execute(
-        "INSERT INTO producers(id,name,version) VALUES (?1,?2,?3)",
-        [
-            &producer.metadata().id,
-            &producer.metadata().name,
-            &producer.metadata().version,
-        ],
-    )
-    .unwrap();
     batch.operations[0].review = ReviewStatus::Accepted;
     tagwise_operations::execute_batch(&mut conn, &mut batch, "now").unwrap();
     assert_eq!(batch.status, BatchStatus::Applied);
@@ -55,11 +88,18 @@ fn indexed_audio_flows_through_the_sdk_to_review_and_execution() {
         ["Example Artist"]
     );
     assert!(
-        producer
-            .run(&mut conn, "lib", "next", arguments)
+        registry
+            .run(&mut conn, id, "lib", "next")
             .unwrap()
             .batch
             .operations
             .is_empty()
     );
+    fs::remove_dir_all(&project).unwrap();
+    assert!(!manager.refresh(&conn).producers.contains_key(id));
+    let history = tagwise_database::operation_store::load(&conn, "batch")
+        .unwrap()
+        .unwrap();
+    assert_eq!(history.status, BatchStatus::Applied);
+    assert_eq!(history.operations[0].producer_id, id);
 }
