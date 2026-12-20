@@ -38,6 +38,17 @@ pub fn normalize_root(path: &Path) -> io::Result<PathBuf> {
     Ok(root)
 }
 
+/// Marker for a path rejected because an existing component is a symlink.
+#[derive(Debug)]
+pub struct SymlinkPathError;
+
+impl std::fmt::Display for SymlinkPathError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("symlink in target path")
+    }
+}
+impl std::error::Error for SymlinkPathError {}
+
 /// Validate a relative path, rejecting symlinks in existing components.
 /// Callers performing writes must additionally guard against filesystem races.
 pub fn validate_target(root: &Path, relative: &Path) -> io::Result<PathBuf> {
@@ -59,7 +70,7 @@ pub fn validate_target(root: &Path, relative: &Path) -> io::Result<PathBuf> {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "symlink in target path",
+                    SymlinkPathError,
                 ));
             }
             Ok(_) => {}

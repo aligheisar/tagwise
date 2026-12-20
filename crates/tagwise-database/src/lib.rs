@@ -3,7 +3,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::path::Path;
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 5;
 
 #[derive(Debug, Error)]
 pub enum DatabaseError {
@@ -41,6 +41,8 @@ fn configure(conn: &Connection) -> Result<()> {
     if conn.path().is_some() {
         conn.pragma_update(None, "journal_mode", "WAL")?;
     }
+    // The applying marker must reach durable storage before a filesystem edit.
+    conn.pragma_update(None, "synchronous", "FULL")?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     Ok(())
 }
@@ -72,7 +74,72 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
         tx.pragma_update(None, "user_version", 3)?;
         tx.commit()?;
     }
+    if version < 4 {
+        let tx = conn.transaction()?;
+        tx.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS one_applying_batch_per_library ON operation_batches(library_id) WHERE state='applying';")?;
+        tx.pragma_update(None, "user_version", 4)?;
+        tx.commit()?;
+    }
+    if version < 5 {
+        let tx = conn.transaction()?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS library_root_identities (library_id TEXT PRIMARY KEY REFERENCES libraries(id) ON DELETE CASCADE, device TEXT NOT NULL, inode TEXT NOT NULL);")?;
+        let roots: Vec<(String, String)> = {
+            let mut statement = tx.prepare("SELECT id,root_path FROM libraries")?;
+            let rows = statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        for (id, root) in roots {
+            if let Ok(Some((device, inode))) = root_identity(Path::new(&root)) {
+                tx.execute("INSERT OR IGNORE INTO library_root_identities(library_id,device,inode) VALUES (?1,?2,?3)", params![id,device.to_string(),inode.to_string()])?;
+            }
+        }
+        tx.pragma_update(None, "user_version", 5)?;
+        tx.commit()?;
+    }
     Ok(())
+}
+
+/// Capture an existing canonical root's stable filesystem identity when the
+/// platform supports it. A missing or redirected legacy root is not bound.
+fn root_identity(path: &Path) -> std::io::Result<Option<(u64, u64)>> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_dir() || meta.file_type().is_symlink() || std::fs::canonicalize(path)? != path {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "library root is not a canonical directory",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(Some((meta.dev(), meta.ino())))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(None)
+    }
+}
+
+/// Return the root identity recorded at registration or migration.
+pub fn registered_root_identity(conn: &Connection, library_id: &str) -> Result<Option<(u64, u64)>> {
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT device,inode FROM library_root_identities WHERE library_id=?1",
+            [library_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    row.map(|(device, inode)| {
+        Ok((
+            device
+                .parse()
+                .map_err(|e: std::num::ParseIntError| DatabaseError::Invalid(e.to_string()))?,
+            inode
+                .parse()
+                .map_err(|e: std::num::ParseIntError| DatabaseError::Invalid(e.to_string()))?,
+        ))
+    })
+    .transpose()
 }
 
 fn create_schema(tx: &Transaction<'_>) -> Result<()> {
@@ -166,8 +233,9 @@ impl<'a> LibraryService<'a> {
         let root = root
             .to_str()
             .ok_or_else(|| DatabaseError::Invalid("library root must be UTF-8".into()))?;
-        let existing: Option<(String, bool)> = self
-            .conn
+        let identity = root_identity(Path::new(root))?;
+        let tx = self.conn.transaction()?;
+        let existing: Option<(String, bool)> = tx
             .query_row(
                 "SELECT id, active FROM libraries WHERE root_path=?1",
                 [root],
@@ -175,10 +243,28 @@ impl<'a> LibraryService<'a> {
             )
             .optional()?;
         match existing {
-            Some((old_id, false)) if old_id == id => { self.conn.execute("UPDATE libraries SET active=1, name=?1 WHERE id=?2", params![name, id])?; }
+            Some((old_id, false)) if old_id == id => { tx.execute("UPDATE libraries SET active=1, name=?1 WHERE id=?2", params![name, id])?; }
             Some(_) => return Err(DatabaseError::Invalid("library root is already registered or belongs to a removed library with a different ID".into())),
-            None => { self.conn.execute("INSERT INTO libraries(id,name,root_path,created_at) VALUES (?1,?2,?3,?4)", params![id,name,root,created_at])?; }
+            None => { tx.execute("INSERT INTO libraries(id,name,root_path,created_at) VALUES (?1,?2,?3,?4)", params![id,name,root,created_at])?; }
         }
+        if let Some((device, inode)) = identity {
+            let stored: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT device,inode FROM library_root_identities WHERE library_id=?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((old_device, old_inode)) = stored
+                && (old_device != device.to_string() || old_inode != inode.to_string())
+            {
+                return Err(DatabaseError::Invalid(
+                    "registered library root identity changed".into(),
+                ));
+            }
+            tx.execute("INSERT OR IGNORE INTO library_root_identities(library_id,device,inode) VALUES (?1,?2,?3)", params![id,device.to_string(),inode.to_string()])?;
+        }
+        tx.commit()?;
         self.get(id)?
             .ok_or_else(|| DatabaseError::Invalid("registered library disappeared".into()))
     }
@@ -243,6 +329,12 @@ impl<'a> LibraryService<'a> {
     /// Unregister without deleting the library, files, or history.
     pub fn remove(&mut self, id: &str) -> Result<bool> {
         let tx = self.conn.transaction()?;
+        let applying: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM operation_batches WHERE library_id=?1 AND state='applying')", [id], |r| r.get(0))?;
+        if applying {
+            return Err(DatabaseError::Invalid(
+                "cannot remove a library with an applying batch".into(),
+            ));
+        }
         let changed = tx.execute(
             "UPDATE libraries SET active=0 WHERE id=?1 AND active=1",
             [id],
@@ -551,32 +643,48 @@ pub fn indexed_files(
     conn: &Connection,
     library_id: &str,
 ) -> Result<Vec<tagwise_core::IndexedFile>> {
-    let active: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM libraries WHERE id=?1 AND active=1)",
-        [library_id],
-        |r| r.get(0),
+    // Read the guard and snapshots in one statement, so they share the same
+    // SQLite snapshot even when another connection starts a batch concurrently.
+    let mut stmt = conn.prepare(
+        "WITH state AS (
+            SELECT EXISTS(SELECT 1 FROM libraries WHERE id=?1 AND active=1) AS active,
+                   EXISTS(SELECT 1 FROM operation_batches WHERE library_id=?1 AND state='applying') AS applying
+         )
+         SELECT state.active,state.applying,f.id,f.path,f.size,f.modified_at,f.missing,m.snapshot_json,h.content_hash
+         FROM state
+         LEFT JOIN (files f JOIN file_metadata m ON m.file_id=f.id
+                    LEFT JOIN file_content_hashes h ON h.file_id=f.id)
+           ON f.library_id=?1
+         ORDER BY f.path"
     )?;
-    if !active {
-        return Err(DatabaseError::Invalid("library is not registered".into()));
-    }
-    let mut stmt = conn.prepare("SELECT f.id,f.path,f.size,f.modified_at,f.missing,m.snapshot_json,h.content_hash FROM files f JOIN file_metadata m ON m.file_id=f.id LEFT JOIN file_content_hashes h ON h.file_id=f.id WHERE f.library_id=?1 ORDER BY f.path")?;
     let mut rows = stmt.query([library_id])?;
     let mut result = Vec::new();
     while let Some(row) = rows.next()? {
-        let size: i64 = row.get(2)?;
-        let modified: String = row.get(3)?;
-        let snapshot: String = row.get(5)?;
+        if !row.get::<_, bool>(0)? {
+            return Err(DatabaseError::Invalid("library is not registered".into()));
+        }
+        if row.get::<_, bool>(1)? {
+            return Err(DatabaseError::Invalid(
+                "library index is unavailable while an operation requires completion or reconciliation".into(),
+            ));
+        }
+        let Some(id) = row.get::<_, Option<String>>(2)? else {
+            continue;
+        };
+        let size: i64 = row.get(4)?;
+        let modified: String = row.get(5)?;
+        let snapshot: String = row.get(7)?;
         result.push(tagwise_core::IndexedFile {
-            id: row.get(0)?,
+            id,
             library_id: library_id.to_owned(),
-            path: row.get(1)?,
-            missing: row.get(4)?,
+            path: row.get(3)?,
+            missing: row.get(6)?,
             state: tagwise_core::ExpectedFileState {
                 size: u64::try_from(size).map_err(|e| DatabaseError::Invalid(e.to_string()))?,
                 modified_unix_nanos: modified
                     .parse()
                     .map_err(|e: std::num::ParseIntError| DatabaseError::Invalid(e.to_string()))?,
-                content_hash: row.get(6)?,
+                content_hash: row.get(8)?,
             },
             metadata: serde_json::from_str(&snapshot)
                 .map_err(|e| DatabaseError::Invalid(e.to_string()))?,
@@ -592,4 +700,361 @@ fn unix_nanos(time: std::time::SystemTime) -> Result<i64> {
     }
     .map_err(|e| DatabaseError::Invalid(e.to_string()))?;
     i64::try_from(nanos).map_err(|e| DatabaseError::Invalid(e.to_string()))
+}
+
+/// Durable storage for operation proposals and their execution outcomes.
+/// Filesystem mutation and SQLite cannot share an atomic transaction. Callers
+/// must prepare a batch before changing files and persist each result only
+/// after verifying its effect; interrupted pending operations need recovery.
+pub mod operation_store {
+    use super::{DatabaseError, Result};
+    use rusqlite::{Connection, OptionalExtension, params};
+    use tagwise_core::{BatchStatus, ExecutionStatus, Operation, OperationBatch};
+
+    fn json<T: serde::Serialize>(value: &T) -> Result<String> {
+        serde_json::to_string(value).map_err(|e| DatabaseError::Invalid(e.to_string()))
+    }
+
+    fn status<T: serde::Serialize>(value: &T) -> Result<String> {
+        let encoded = json(value)?;
+        serde_json::from_str(&encoded).map_err(|e| DatabaseError::Invalid(e.to_string()))
+    }
+
+    /// Persist the complete initial proposal atomically. All operations must be
+    /// pending; subsequent calls cannot replace previously recorded outcomes.
+    pub fn prepare(conn: &mut Connection, batch: &OperationBatch, created_at: &str) -> Result<()> {
+        batch
+            .validate()
+            .map_err(|e| DatabaseError::Invalid(e.into()))?;
+        if batch.status != BatchStatus::Prepared
+            || created_at.trim().is_empty()
+            || batch.operations.iter().any(|op| {
+                op.execution != ExecutionStatus::Pending
+                    || op.backup_reference.is_some()
+                    || op.previous_tags.is_some()
+                    || op.conflict.is_some()
+            })
+        {
+            return Err(DatabaseError::Invalid(
+                "batch must contain untouched pending operations and a creation time".into(),
+            ));
+        }
+        let tx = conn.transaction()?;
+        let active: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM libraries WHERE id=?1 AND active=1)",
+            [&batch.library_id],
+            |r| r.get(0),
+        )?;
+        if !active {
+            return Err(DatabaseError::Invalid("library is not registered".into()));
+        }
+        tx.execute(
+            "INSERT INTO operation_batches(id,library_id,state,created_at) VALUES (?1,?2,?3,?4)",
+            params![
+                batch.id,
+                batch.library_id,
+                status(&batch.status)?,
+                created_at
+            ],
+        )?;
+        for op in &batch.operations {
+            if let Some(file_id) = &op.file_id {
+                let belongs: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM files WHERE id=?1 AND library_id=?2 AND path=?3 AND missing=0)", params![file_id,batch.library_id,op.target], |r| r.get(0))?;
+                if !belongs {
+                    return Err(DatabaseError::Invalid(
+                        "file reference does not match the operation target and library".into(),
+                    ));
+                }
+            }
+            tx.execute("INSERT INTO operations(id,batch_id,file_id,producer_id,operation_json,review_status,execution_status) VALUES (?1,?2,?3,?4,?5,?6,?7)", params![op.id,batch.id,op.file_id,op.producer_id,json(op)?,status(&op.review)?,status(&op.execution)?])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Load a complete batch in proposal order, checking that indexed status
+    /// columns agree with the serialized operations.
+    pub fn load(conn: &Connection, batch_id: &str) -> Result<Option<OperationBatch>> {
+        let header: Option<(String, String)> = conn
+            .query_row(
+                "SELECT library_id,state FROM operation_batches WHERE id=?1",
+                [batch_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((library_id, state)) = header else {
+            return Ok(None);
+        };
+        let batch_status: BatchStatus = serde_json::from_value(serde_json::Value::String(state))
+            .map_err(|e| DatabaseError::Invalid(e.to_string()))?;
+        let mut statement = conn.prepare("SELECT operation_json,review_status,execution_status FROM operations WHERE batch_id=?1 ORDER BY rowid")?;
+        let mut rows = statement.query([batch_id])?;
+        let mut operations = Vec::new();
+        while let Some(row) = rows.next()? {
+            let value: String = row.get(0)?;
+            let review: String = row.get(1)?;
+            let execution: String = row.get(2)?;
+            let operation: Operation =
+                serde_json::from_str(&value).map_err(|e| DatabaseError::Invalid(e.to_string()))?;
+            if status(&operation.review)? != review || status(&operation.execution)? != execution {
+                return Err(DatabaseError::Invalid(
+                    "operation status columns disagree with proposal".into(),
+                ));
+            }
+            operations.push(operation);
+        }
+        let batch = OperationBatch {
+            id: batch_id.to_owned(),
+            library_id,
+            status: batch_status,
+            operations,
+        };
+        batch
+            .validate()
+            .map_err(|e| DatabaseError::Invalid(e.into()))?;
+        Ok(Some(batch))
+    }
+
+    /// Persist intent before touching the filesystem. An applying operation
+    /// after restart must be reconciled, not automatically retried.
+    pub fn begin(conn: &mut Connection, batch_id: &str, operation: &Operation) -> Result<()> {
+        if operation.execution != ExecutionStatus::Pending
+            || operation.review != tagwise_core::ReviewStatus::Accepted
+        {
+            return Err(DatabaseError::Invalid(
+                "only accepted pending operations can start".into(),
+            ));
+        }
+        let tx = conn.transaction()?;
+        let prior: Option<String> = tx.query_row("SELECT o.operation_json FROM operations o JOIN operation_batches b ON b.id=o.batch_id WHERE o.id=?1 AND o.batch_id=?2 AND o.execution_status='pending' AND o.review_status='accepted' AND b.state IN ('prepared','applying') AND EXISTS(SELECT 1 FROM libraries l WHERE l.id=b.library_id AND l.active=1)", params![operation.id,batch_id], |r| r.get(0)).optional()?;
+        let original: Operation = serde_json::from_str(
+            &prior.ok_or_else(|| DatabaseError::Invalid("pending operation not found".into()))?,
+        )
+        .map_err(|e| DatabaseError::Invalid(e.to_string()))?;
+        if original != *operation {
+            return Err(DatabaseError::Invalid(
+                "operation differs from stored proposal".into(),
+            ));
+        }
+        let mut applying = operation.clone();
+        applying.execution = ExecutionStatus::Applying;
+        tx.execute("UPDATE operations SET execution_status='applying',operation_json=?1 WHERE id=?2 AND batch_id=?3 AND execution_status='pending'", params![json(&applying)?,operation.id,batch_id])?;
+        tx.execute(
+            "UPDATE operation_batches SET state='applying' WHERE id=?1 AND state='prepared'",
+            [batch_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Record the retained staging path and prior tags before an exchange.
+    /// While applying, that path may hold either the prepared edit or the
+    /// displaced original, and must be inspected before any recovery action.
+    pub fn record_stage(
+        conn: &mut Connection,
+        batch_id: &str,
+        operation: &Operation,
+    ) -> Result<()> {
+        if operation.execution != ExecutionStatus::Pending
+            || operation
+                .backup_reference
+                .as_deref()
+                .is_none_or(|p| p.trim().is_empty())
+            || operation.previous_tags.is_none()
+        {
+            return Err(DatabaseError::Invalid("invalid staged operation".into()));
+        }
+        let tx = conn.transaction()?;
+        let prior: Option<String> = tx.query_row("SELECT operation_json FROM operations WHERE id=?1 AND batch_id=?2 AND execution_status='applying'", params![operation.id,batch_id], |r| r.get(0)).optional()?;
+        let mut original: Operation = serde_json::from_str(
+            &prior.ok_or_else(|| DatabaseError::Invalid("applying operation not found".into()))?,
+        )
+        .map_err(|e| DatabaseError::Invalid(e.to_string()))?;
+        original.execution = ExecutionStatus::Pending;
+        original.previous_tags = operation.previous_tags.clone();
+        original.backup_reference = operation.backup_reference.clone();
+        if original != *operation {
+            return Err(DatabaseError::Invalid(
+                "staged operation changed the proposal".into(),
+            ));
+        }
+        let mut staged = operation.clone();
+        staged.execution = ExecutionStatus::Applying;
+        tx.execute("UPDATE operations SET operation_json=?1 WHERE id=?2 AND batch_id=?3 AND execution_status='applying'", params![json(&staged)?,operation.id,batch_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Record one terminal execution result and its diagnostic atomically.
+    /// A result can only transition from applying and cannot alter the proposal.
+    pub fn record_result(
+        conn: &mut Connection,
+        batch_id: &str,
+        operation: &Operation,
+        event_id: &str,
+        created_at: &str,
+        detail: &str,
+    ) -> Result<()> {
+        operation
+            .validate()
+            .map_err(|e| DatabaseError::Invalid(e.into()))?;
+        if !matches!(
+            operation.execution,
+            ExecutionStatus::Applied
+                | ExecutionStatus::Failed
+                | ExecutionStatus::Conflict
+                | ExecutionStatus::Uncertain
+        ) || operation.review != tagwise_core::ReviewStatus::Accepted
+            || event_id.trim().is_empty()
+            || created_at.trim().is_empty()
+            || (operation.execution != ExecutionStatus::Applied && detail.trim().is_empty())
+        {
+            return Err(DatabaseError::Invalid(
+                "invalid execution result or diagnostic".into(),
+            ));
+        }
+        let tx = conn.transaction()?;
+        let prior: Option<String> = tx.query_row("SELECT operation_json FROM operations WHERE id=?1 AND batch_id=?2 AND execution_status='applying'", params![operation.id,batch_id], |r| r.get(0)).optional()?;
+        let mut original: Operation = serde_json::from_str(
+            &prior.ok_or_else(|| DatabaseError::Invalid("applying operation not found".into()))?,
+        )
+        .map_err(|e| DatabaseError::Invalid(e.to_string()))?;
+        original.execution = operation.execution.clone();
+        original.conflict = operation.conflict.clone();
+        original.previous_tags = operation.previous_tags.clone();
+        original.backup_reference = operation.backup_reference.clone();
+        if original != *operation {
+            return Err(DatabaseError::Invalid(
+                "execution result changed the proposal".into(),
+            ));
+        }
+        // Preserve indexed identities on moves. Invalidate edited snapshots so
+        // the next synchronization must reread the actual file. These changes
+        // commit atomically with the operation result and history event.
+        if operation.execution == ExecutionStatus::Applied {
+            use tagwise_core::OperationKind;
+            match &operation.kind {
+                OperationKind::RenameFile { destination }
+                | OperationKind::MoveFile { destination } => {
+                    tx.execute(
+                        "UPDATE files SET path=?1 WHERE library_id=?2 AND path=?3",
+                        params![destination, operation.library_id, operation.target],
+                    )?;
+                }
+                OperationKind::RenameDirectory { destination }
+                | OperationKind::MoveDirectory { destination } => {
+                    tx.execute("UPDATE files SET path=?1 || substr(path,length(?2)+1) WHERE library_id=?3 AND substr(path,1,length(?2)+1)=?2 || '/'", params![destination,operation.target,operation.library_id])?;
+                    relocate_backup_references(
+                        &tx,
+                        &operation.library_id,
+                        &operation.target,
+                        destination,
+                    )?;
+                }
+                OperationKind::UpdateTags { .. }
+                | OperationKind::RemoveTags { .. }
+                | OperationKind::UpdateArtwork { .. }
+                | OperationKind::RemoveArtwork { .. } => {
+                    tx.execute("DELETE FROM file_metadata WHERE file_id IN (SELECT id FROM files WHERE library_id=?1 AND path=?2)", params![operation.library_id,operation.target])?;
+                    tx.execute("DELETE FROM file_content_hashes WHERE file_id IN (SELECT id FROM files WHERE library_id=?1 AND path=?2)", params![operation.library_id,operation.target])?;
+                }
+            }
+        }
+        let execution = status(&operation.execution)?;
+        tx.execute("UPDATE operations SET operation_json=?1,execution_status=?2 WHERE id=?3 AND batch_id=?4 AND execution_status='applying'", params![json(operation)?,execution,operation.id,batch_id])?;
+        let details = serde_json::json!({"message": detail, "conflict": operation.conflict});
+        tx.execute("INSERT INTO operation_history(id,operation_id,event,details_json,created_at) VALUES (?1,?2,?3,?4,?5)", params![event_id,operation.id,execution,details.to_string(),created_at])?;
+        tx.execute(
+            "UPDATE operation_batches SET state='applying' WHERE id=?1 AND state='prepared'",
+            [batch_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    // Originals are kept alongside their edited files. Move their durable
+    // references in the same transaction as the directory's operation result.
+    fn relocate_backup_references(
+        tx: &rusqlite::Transaction<'_>,
+        library_id: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<()> {
+        use std::path::Path;
+        let root: String = tx.query_row(
+            "SELECT root_path FROM libraries WHERE id=?1",
+            [library_id],
+            |r| r.get(0),
+        )?;
+        let source = Path::new(&root).join(from);
+        let destination = Path::new(&root).join(to);
+        let operations: Vec<(String, String)> = {
+            let mut statement = tx.prepare("SELECT o.id,o.operation_json FROM operations o JOIN operation_batches b ON b.id=o.batch_id WHERE b.library_id=?1")?;
+            let rows = statement.query_map([library_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        for (id, value) in operations {
+            let mut operation: Operation =
+                serde_json::from_str(&value).map_err(|e| DatabaseError::Invalid(e.to_string()))?;
+            if let Some(path) = &operation.backup_reference
+                && let Ok(suffix) = Path::new(path).strip_prefix(&source)
+            {
+                let updated = destination.join(suffix);
+                operation.backup_reference = Some(
+                    updated
+                        .to_str()
+                        .ok_or_else(|| DatabaseError::Invalid("backup path must be UTF-8".into()))?
+                        .to_owned(),
+                );
+                tx.execute(
+                    "UPDATE operations SET operation_json=?1 WHERE id=?2",
+                    params![json(&operation)?, id],
+                )?;
+            }
+        }
+        let backups: Vec<(String, String)> = {
+            let mut statement = tx.prepare("SELECT b.id,b.path FROM backups b JOIN operations o ON o.id=b.operation_id JOIN operation_batches batch ON batch.id=o.batch_id WHERE batch.library_id=?1")?;
+            let rows = statement.query_map([library_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        for (id, path) in backups {
+            if let Ok(suffix) = Path::new(&path).strip_prefix(&source) {
+                let updated = destination.join(suffix);
+                let updated = updated
+                    .to_str()
+                    .ok_or_else(|| DatabaseError::Invalid("backup path must be UTF-8".into()))?;
+                tx.execute(
+                    "UPDATE backups SET path=?1 WHERE id=?2",
+                    params![updated, id],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Derive the final batch status from recorded results. A batch with any
+    /// pending operation is left applying for explicit recovery or completion.
+    pub fn finish(conn: &mut Connection, batch_id: &str) -> Result<BatchStatus> {
+        let tx = conn.transaction()?;
+        let (total, pending, applied): (i64,i64,i64) = tx.query_row("SELECT count(*),coalesce(sum(execution_status IN ('pending','applying','uncertain')),0),coalesce(sum(execution_status='applied'),0) FROM operations WHERE batch_id=?1 AND review_status='accepted'", [batch_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM operation_batches WHERE id=?1 AND state IN ('prepared','applying'))", [batch_id], |r| r.get(0))?;
+        if !exists || total == 0 || pending != 0 {
+            return Err(DatabaseError::Invalid(
+                "batch is missing, already finished, or has pending operations".into(),
+            ));
+        }
+        let state = if applied == total {
+            BatchStatus::Applied
+        } else if applied == 0 {
+            BatchStatus::Failed
+        } else {
+            BatchStatus::PartiallyApplied
+        };
+        tx.execute(
+            "UPDATE operation_batches SET state=?1 WHERE id=?2",
+            params![status(&state)?, batch_id],
+        )?;
+        tx.commit()?;
+        Ok(state)
+    }
 }

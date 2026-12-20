@@ -469,3 +469,81 @@ fn malformed_id3v1_year_is_read_but_not_silently_rewritten() {
     ));
     assert!(!output.exists());
 }
+
+#[test]
+fn id3_url_frame_survives_unrelated_metadata_edit() {
+    use lofty::config::WriteOptions;
+    use lofty::file::TaggedFileExt;
+    use lofty::id3::v2::{Frame, FrameId, Id3v2Tag, UrlLinkFrame};
+    use lofty::tag::{ItemKey, ItemValue, TagExt};
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("source.mp3");
+    let output = dir.path().join("output.mp3");
+    fs::copy(fixture("mp3"), &input).unwrap();
+    let file = lofty::read_from_path(&input).unwrap();
+    let mut tag: Id3v2Tag = file.primary_tag().unwrap().clone().into();
+    tag.insert(Frame::Url(UrlLinkFrame::new(
+        FrameId::new("WOAR").unwrap(),
+        "https://example.com/artist",
+    )));
+    tag.save_to_path(&input, WriteOptions::default()).unwrap();
+    LoftyMetadata
+        .write_copy(
+            &input,
+            &output,
+            &MetadataEdit {
+                tags: vec![set("title", &["new"])],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let output = lofty::read_from_path(&output).unwrap();
+    let url = output
+        .primary_tag()
+        .unwrap()
+        .items()
+        .find(|item| item.key() == ItemKey::TrackArtistUrl)
+        .unwrap();
+    assert_eq!(
+        url.value(),
+        &ItemValue::Locator("https://example.com/artist".into())
+    );
+}
+
+#[test]
+fn id3_leading_zero_track_and_disc_numbers_survive_unrelated_edit() {
+    use lofty::config::WriteOptions;
+    use lofty::file::TaggedFileExt;
+    use lofty::id3::v2::{Frame, FrameId, Id3v2Tag, TextInformationFrame};
+    use lofty::tag::TagExt;
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("source.mp3");
+    let output = dir.path().join("output.mp3");
+    fs::copy(fixture("mp3"), &input).unwrap();
+    let file = lofty::read_from_path(&input).unwrap();
+    let mut tag: Id3v2Tag = file.primary_tag().unwrap().clone().into();
+    for (id, value) in [("TRCK", "01/012"), ("TPOS", "02/03")] {
+        tag.insert(Frame::Text(TextInformationFrame::new(
+            FrameId::new(id).unwrap(),
+            lofty::TextEncoding::UTF8,
+            value,
+        )));
+    }
+    tag.save_to_path(&input, WriteOptions::default()).unwrap();
+    let before = LoftyMetadata.read(&input).unwrap();
+    LoftyMetadata
+        .write_copy(
+            &input,
+            &output,
+            &MetadataEdit {
+                tags: vec![set("composer", &["TagWise E2E"])],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let after = LoftyMetadata.read(&output).unwrap();
+    for name in ["track", "track_total", "disc", "disc_total"] {
+        assert_eq!(after.tags.get(name), before.tags.get(name), "{name}");
+    }
+    assert_eq!(after.tags["composer"], ["TagWise E2E"]);
+}

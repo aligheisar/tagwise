@@ -372,8 +372,76 @@ impl MetadataStore for LoftyMetadata {
         opts.parsing_mode(ParsingMode::Strict);
         let mut write_options = WriteOptions::new();
         write_options.parse_options(opts);
-        tag.save_to(output.as_file_mut(), write_options)
-            .map_err(|e| MetadataError::Write(error_chain(&e)))?;
+        // Lofty 0.26 reads ID3 URL frames as Locator values but its generic
+        // ID3 writer accepts only Text values for those frames. Convert only
+        // the temporary write representation; verify against the original tag
+        // below, where the re-read values must still be Locators.
+        let mut write_tag = tag.clone();
+        if tag.tag_type() == lofty::tag::TagType::Id3v2 {
+            let url_items: Vec<_> = tag
+                .items()
+                .filter_map(|item| {
+                    let ItemValue::Locator(value) = item.value() else {
+                        return None;
+                    };
+                    let mapped = item.key().map_key(lofty::tag::TagType::Id3v2)?;
+                    if mapped.len() != 4 || !mapped.starts_with('W') {
+                        return None;
+                    }
+                    let mut converted = TagItem::new(item.key(), ItemValue::Text(value.clone()));
+                    converted.set_lang(*item.lang());
+                    converted.set_description(item.description().to_owned());
+                    Some(converted)
+                })
+                .collect();
+            write_tag.retain(|item| {
+                !(matches!(item.value(), ItemValue::Locator(_))
+                    && item
+                        .key()
+                        .map_key(lofty::tag::TagType::Id3v2)
+                        .is_some_and(|mapped| mapped.len() == 4 && mapped.starts_with('W')))
+            });
+            for item in url_items {
+                write_tag.push_unchecked(item);
+            }
+        }
+        if write_tag.tag_type() == lofty::tag::TagType::Id3v2 {
+            use lofty::id3::v2::{Frame, FrameId, Id3v2Tag, TextInformationFrame};
+            // Lofty's generic ID3 writer parses number pairs as integers,
+            // losing leading zeros. Preserve their textual representation.
+            let mut id3: Id3v2Tag = write_tag.clone().into();
+            for (id, number, total) in [
+                ("TRCK", ItemKey::TrackNumber, ItemKey::TrackTotal),
+                ("TPOS", ItemKey::DiscNumber, ItemKey::DiscTotal),
+            ] {
+                let numbers: Vec<_> = tag.get_strings(number).collect();
+                let totals: Vec<_> = tag.get_strings(total).collect();
+                if let ([number], totals) = (numbers.as_slice(), totals.as_slice()) {
+                    let value = match totals {
+                        [] if number.parse::<u32>().is_ok() => Some((*number).to_owned()),
+                        [total]
+                            if number.parse::<u32>().is_ok() && total.parse::<u32>().is_ok() =>
+                        {
+                            Some(format!("{number}/{total}"))
+                        }
+                        _ => None,
+                    };
+                    if let Some(value) = value {
+                        id3.insert(Frame::Text(TextInformationFrame::new(
+                            FrameId::new(id).expect("valid ID3 frame identifier"),
+                            lofty::TextEncoding::UTF8,
+                            value,
+                        )));
+                    }
+                }
+            }
+            id3.save_to(output.as_file_mut(), write_options)
+                .map_err(|e| MetadataError::Write(error_chain(&e)))?;
+        } else {
+            write_tag
+                .save_to(output.as_file_mut(), write_options)
+                .map_err(|e| MetadataError::Write(error_chain(&e)))?;
+        }
         let written = parse(output.as_file_mut())?;
         let actual = snapshot(written.primary_tag());
         if actual != expected {
