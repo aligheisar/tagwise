@@ -15,3 +15,33 @@ A supplied real MP3 exposed an ID3 URL preservation issue in Lofty’s generic w
 Metadata installation checks the open source file's identity, content and attributes immediately before exchange and verifies the displaced and installed files afterward. It does not use file leases or signal handlers. These checks do not guarantee isolation from concurrent external writers. An uncertain result is recorded as uncertain when possible, preserves its journaled staging path, and leaves the batch applying to block further batches for that library until reconciliation. If SQLite cannot record the result, the operation remains applying. Full reconciliation belongs to Phase 8.
 
 Phase 8 is responsible for reconciliation and inspection of interrupted or uncertain operations, backup management and retention, and undo and rollback. Do not delete retained files while their purpose remains unresolved. Producer integration and user-facing workflows belong to later phases. Power-loss durability across all filesystems and coordination across separate databases are outside the Phase 7 contract.
+
+## History, undo, and restart
+
+Use `operation_store::history` to read batch events in order.
+`rollback_batch` accepts the original batch ID, an optional operation ID,
+and a fresh ID for the undo attempt. A full rollback considers applied
+operations in reverse order. A conflict leaves the original operation
+applied and blocks dependent operations in the same attempt. Independent
+operations can still succeed. Successful undo records a linked history
+event and updates the original batch status in the same SQLite transaction
+as the inverse result.
+
+Tag rollback uses the recorded prior values. Artwork changes save a
+verified original under `~/.local/share/tagwise/backups/` and register its
+path and checksum in SQLite before touching the track. Artwork rollback
+verifies the copy against the original state before exchange. Keep the
+backup directory and SQLite database together when migrating application
+data. TagWise retains registered backups and displaced originals. There
+is no automated purge. Retain all referenced files and any staging data
+associated with unresolved batches.
+
+After restart, use `operation_store::interrupted_batches` to identify
+batches that require reconciliation. On Linux, `reconcile_batch` verifies
+a recorded move or metadata exchange and records the result without
+repeating the filesystem mutation. The same procedure covers interrupted
+undo batches. It cancels pending operations that never started after
+resolving preceding effects. If the evidence is missing or ambiguous,
+the batch stays blocked and the retained files are available for manual
+inspection. Metadata edits recorded before installed-state checkpoints
+were introduced cannot be automatically undone.

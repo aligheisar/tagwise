@@ -80,7 +80,18 @@ fn conflict_does_not_stop_independent_move_and_results_survive_reopen() {
     assert!(!root.join("b.mp3").exists());
     assert!(root.join("new-b.mp3").is_file());
     drop(conn);
-    let conn = tagwise_database::open(&db).unwrap();
+    let mut conn = tagwise_database::open(&db).unwrap();
+    let history = tagwise_database::operation_store::history(&conn, "batch").unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].operation_id, "first");
+    assert_eq!(history[0].event, "conflict");
+    assert_eq!(history[1].operation_id, "second");
+    assert_eq!(history[1].event, "applied");
+    assert!(
+        tagwise_database::operation_store::history(&conn, "other")
+            .unwrap()
+            .is_empty()
+    );
     let count: i64 = conn
         .query_row("SELECT count(*) FROM operation_history", [], |r| r.get(0))
         .unwrap();
@@ -93,6 +104,21 @@ fn conflict_does_not_stop_independent_move_and_results_survive_reopen() {
         )
         .unwrap();
     assert_eq!(state, "partially_applied");
+    let undo =
+        tagwise_operations::rollback_batch(&mut conn, "batch", None, "undo", "later").unwrap();
+    assert_eq!(undo.status, BatchStatus::Applied);
+    assert!(root.join("b.mp3").is_file());
+    assert!(!root.join("new-b.mp3").exists());
+    let historical = tagwise_database::operation_store::load(&conn, "batch")
+        .unwrap()
+        .unwrap();
+    assert_eq!(historical.status, BatchStatus::Reverted);
+    assert_eq!(
+        historical.operations[1].execution,
+        ExecutionStatus::Reverted
+    );
+    let history = tagwise_database::operation_store::history(&conn, "batch").unwrap();
+    assert_eq!(history.last().unwrap().event, "reverted");
 }
 
 #[test]
@@ -154,6 +180,21 @@ fn edits_real_tags_and_artwork_and_retains_originals() {
         assert!(
             std::path::Path::new(batch.operations[0].backup_reference.as_ref().unwrap()).is_file()
         );
+        if matches!(index, 1 | 3) {
+            let (path, checksum): (String, String) = conn
+                .query_row(
+                    "SELECT path,checksum FROM backups WHERE operation_id=?1",
+                    [&batch.operations[0].id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            let backup = capture_state(std::path::Path::new(&path), true).unwrap();
+            assert_eq!(backup.content_hash.as_deref(), Some(checksum.as_str()));
+            assert_eq!(
+                backup.content_hash,
+                batch.operations[0].expected.content_hash
+            );
+        }
         let snapshot = LoftyMetadata.read(&root.join("song.mp3")).unwrap();
         match index {
             0 => assert_eq!(snapshot.tags["title"], ["Example"]),
@@ -169,6 +210,54 @@ fn edits_real_tags_and_artwork_and_retains_originals() {
             _ => unreachable!(),
         }
     }
+    let backup_path: String = conn
+        .query_row(
+            "SELECT path FROM backups WHERE operation_id='op3'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let backup = fs::read(&backup_path).unwrap();
+    let without_art = fs::read(root.join("song.mp3")).unwrap();
+    fs::write(&backup_path, b"corrupted backup").unwrap();
+    let rejected = tagwise_operations::rollback_batch(
+        &mut conn,
+        "batch3",
+        Some("op3"),
+        "corrupt-artwork",
+        "later",
+    )
+    .unwrap();
+    assert_eq!(rejected.status, BatchStatus::Failed);
+    assert_eq!(fs::read(root.join("song.mp3")).unwrap(), without_art);
+    fs::write(backup_path, backup).unwrap();
+    let rollback = tagwise_operations::rollback_batch(
+        &mut conn,
+        "batch3",
+        Some("op3"),
+        "undo-artwork",
+        "later",
+    )
+    .unwrap();
+    assert_eq!(rollback.status, BatchStatus::Applied, "{rollback:?}");
+    assert_eq!(
+        LoftyMetadata.read(&root.join("song.mp3")).unwrap().artwork,
+        [artwork]
+    );
+    for index in (0..3).rev() {
+        let rollback = tagwise_operations::rollback_batch(
+            &mut conn,
+            &format!("batch{index}"),
+            None,
+            &format!("undo-{index}"),
+            "later",
+        )
+        .unwrap();
+        assert_eq!(rollback.status, BatchStatus::Applied, "{rollback:?}");
+    }
+    let restored = LoftyMetadata.read(&root.join("song.mp3")).unwrap();
+    assert!(!restored.tags.contains_key("title"));
+    assert!(restored.artwork.is_empty());
 }
 
 #[test]
@@ -633,7 +722,7 @@ fn metadata_journal_retains_original_when_result_recording_fails() {
     };
     assert!(execute_batch(&mut conn, &mut batch, "now").is_err());
     drop(conn);
-    let conn = tagwise_database::open(&db).unwrap();
+    let mut conn = tagwise_database::open(&db).unwrap();
     let json: String = conn
         .query_row(
             "SELECT operation_json FROM operations WHERE id='edit'",
@@ -648,6 +737,34 @@ fn metadata_journal_retains_original_when_result_recording_fails() {
         original
     );
     assert_ne!(fs::read(root.join("song.mp3")).unwrap(), original);
+    conn.execute_batch("DROP TRIGGER fail_history").unwrap();
+    let recovered = tagwise_operations::reconcile_batch(&mut conn, "batch", "later").unwrap();
+    assert_eq!(recovered.status, BatchStatus::Applied);
+    assert_eq!(recovered.operations[0].execution, ExecutionStatus::Applied);
+    assert_eq!(
+        tagwise_operations::reconcile_batch(&mut conn, "batch", "later").unwrap(),
+        recovered,
+    );
+    conn.execute_batch(
+        "CREATE TRIGGER fail_undo_history BEFORE INSERT ON operation_history
+        BEGIN SELECT RAISE(FAIL, 'interrupted undo'); END;",
+    )
+    .unwrap();
+    assert!(
+        tagwise_operations::rollback_batch(&mut conn, "batch", Some("edit"), "undo", "later",)
+            .is_err()
+    );
+    assert_eq!(fs::read(root.join("song.mp3")).unwrap(), original);
+    drop(conn);
+
+    let mut conn = tagwise_database::open(&db).unwrap();
+    conn.execute_batch("DROP TRIGGER fail_undo_history")
+        .unwrap();
+    let undo = tagwise_operations::reconcile_batch(&mut conn, "undo", "restart").unwrap();
+    assert_eq!(undo.status, BatchStatus::Applied);
+    let history = tagwise_database::operation_store::history(&conn, "batch").unwrap();
+    assert_eq!(history.last().unwrap().event, "reverted");
+    assert_eq!(fs::read(root.join("song.mp3")).unwrap(), original);
 }
 
 #[test]
@@ -1396,7 +1513,17 @@ fn real_library_file_copy_conflict_and_metadata_workflow() {
         ref status => panic!("unexpected metadata outcome {status:?}: {detail}"),
     }
     assert_eq!(batch.operations[2].execution, ExecutionStatus::Applied);
-    assert_eq!(fs::read(root.join(renamed)).unwrap(), input_bytes);
+    assert_eq!(fs::read(root.join(&renamed)).unwrap(), input_bytes);
+    assert_eq!(fs::read(input).unwrap(), input_bytes);
+    let undo =
+        tagwise_operations::rollback_batch(&mut conn, "batch", None, "undo", "later").unwrap();
+    assert_eq!(undo.status, BatchStatus::Applied, "{undo:?}");
+    assert_eq!(fs::read(root.join(&independent)).unwrap(), input_bytes);
+    assert!(!root.join(&renamed).exists());
+    assert_eq!(
+        LoftyMetadata.read(&root.join(&edited)).unwrap(),
+        LoftyMetadata.read(input).unwrap(),
+    );
     assert_eq!(fs::read(input).unwrap(), input_bytes);
 }
 
@@ -1868,4 +1995,150 @@ fn noncanonical_operation_paths_are_rejected_without_stale_index_entries() {
         assert_eq!(indexed_files(&conn, "lib").unwrap(), indexed);
         assert!(!root.join("album/moved.mp3").exists());
     }
+}
+
+#[test]
+fn interrupted_move_rollback_reconciles_after_reopening() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("music");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("before.mp3"), b"original").unwrap();
+    let database = tmp.path().join("state.sqlite");
+    let mut conn = tagwise_database::open(&database).unwrap();
+    tagwise_database::LibraryService::new(&mut conn)
+        .register("lib", "Library", &root, "now")
+        .unwrap();
+    conn.execute(
+        "INSERT INTO producers(id,name,version) VALUES ('producer','Producer','1')",
+        [],
+    )
+    .unwrap();
+    let mut batch = OperationBatch {
+        id: "batch".into(),
+        library_id: "lib".into(),
+        status: BatchStatus::Prepared,
+        operations: vec![proposal(
+            &root,
+            "move",
+            "before.mp3",
+            OperationKind::MoveFile {
+                destination: "after.mp3".into(),
+            },
+        )],
+    };
+    execute_batch(&mut conn, &mut batch, "now").unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER fail_history BEFORE INSERT ON operation_history
+        BEGIN SELECT RAISE(FAIL, 'interrupted undo'); END;",
+    )
+    .unwrap();
+    assert!(tagwise_operations::rollback_batch(&mut conn, "batch", None, "undo", "later").is_err());
+    assert_eq!(fs::read(root.join("before.mp3")).unwrap(), b"original");
+    assert!(!root.join("after.mp3").exists());
+    drop(conn);
+
+    let mut conn = tagwise_database::open(&database).unwrap();
+    conn.execute_batch("DROP TRIGGER fail_history").unwrap();
+    let recovered = tagwise_operations::reconcile_batch(&mut conn, "undo", "restart").unwrap();
+    assert_eq!(recovered.status, BatchStatus::Applied);
+    assert_eq!(
+        tagwise_operations::reconcile_batch(&mut conn, "undo", "restart").unwrap(),
+        recovered
+    );
+    let original = tagwise_database::operation_store::load(&conn, "batch")
+        .unwrap()
+        .unwrap();
+    assert_eq!(original.status, BatchStatus::Reverted);
+    assert_eq!(original.operations[0].execution, ExecutionStatus::Reverted);
+}
+
+#[test]
+fn rollback_preserves_external_changes_and_continues_independent_moves() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut conn = tagwise_database::open_in_memory().unwrap();
+    tagwise_database::LibraryService::new(&mut conn)
+        .register("lib", "Library", root, "now")
+        .unwrap();
+    conn.execute(
+        "INSERT INTO producers(id,name,version) VALUES ('producer','Producer','1')",
+        [],
+    )
+    .unwrap();
+    let operations = ["first", "second"]
+        .into_iter()
+        .map(|name| {
+            let target = format!("{name}.mp3");
+            fs::write(root.join(&target), name).unwrap();
+            proposal(
+                root,
+                name,
+                &target,
+                OperationKind::MoveFile {
+                    destination: format!("{name}-moved.mp3"),
+                },
+            )
+        })
+        .collect();
+    let mut batch = OperationBatch {
+        id: "moves".into(),
+        library_id: "lib".into(),
+        status: BatchStatus::Prepared,
+        operations,
+    };
+    execute_batch(&mut conn, &mut batch, "now").unwrap();
+    fs::write(root.join("second-moved.mp3"), b"external edit").unwrap();
+    let undo =
+        tagwise_operations::rollback_batch(&mut conn, "moves", None, "undo", "later").unwrap();
+    assert_eq!(undo.status, BatchStatus::PartiallyApplied);
+    assert_eq!(undo.operations[0].execution, ExecutionStatus::Conflict);
+    assert_eq!(undo.operations[1].execution, ExecutionStatus::Applied);
+    assert_eq!(
+        fs::read(root.join("second-moved.mp3")).unwrap(),
+        b"external edit"
+    );
+    assert!(!root.join("second.mp3").exists());
+    assert_eq!(fs::read(root.join("first.mp3")).unwrap(), b"first");
+    let original = tagwise_database::operation_store::load(&conn, "moves")
+        .unwrap()
+        .unwrap();
+    assert_eq!(original.status, BatchStatus::PartiallyReverted);
+}
+
+#[test]
+fn reconciliation_cancels_operations_interrupted_before_mutation() {
+    use tagwise_database::operation_store;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut conn = tagwise_database::open_in_memory().unwrap();
+    tagwise_database::LibraryService::new(&mut conn)
+        .register("lib", "Library", root, "now")
+        .unwrap();
+    conn.execute(
+        "INSERT INTO producers(id,name,version) VALUES ('producer','Producer','1')",
+        [],
+    )
+    .unwrap();
+    fs::write(root.join("before.mp3"), b"original").unwrap();
+    let operation = proposal(
+        root,
+        "move",
+        "before.mp3",
+        OperationKind::MoveFile {
+            destination: "after.mp3".into(),
+        },
+    );
+    let batch = OperationBatch {
+        id: "batch".into(),
+        library_id: "lib".into(),
+        status: BatchStatus::Prepared,
+        operations: vec![operation.clone()],
+    };
+    operation_store::prepare(&mut conn, &batch, "now").unwrap();
+    operation_store::begin(&mut conn, &batch.id, &operation).unwrap();
+    let recovered = tagwise_operations::reconcile_batch(&mut conn, &batch.id, "restart").unwrap();
+    assert_eq!(recovered.status, BatchStatus::Failed);
+    assert_eq!(fs::read(root.join("before.mp3")).unwrap(), b"original");
+    assert!(!root.join("after.mp3").exists());
+    assert_eq!(operation_store::history(&conn, &batch.id).unwrap().len(), 1);
 }

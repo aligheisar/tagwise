@@ -3,7 +3,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::path::Path;
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 9;
 
 #[derive(Debug, Error)]
 pub enum DatabaseError {
@@ -94,6 +94,50 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
             }
         }
         tx.pragma_update(None, "user_version", 5)?;
+        tx.commit()?;
+    }
+    if version < 6 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS operation_checkpoints (
+            operation_id TEXT PRIMARY KEY REFERENCES operations(id) ON DELETE CASCADE,
+            installed_state TEXT NOT NULL
+        );",
+        )?;
+        tx.pragma_update(None, "user_version", 6)?;
+        tx.commit()?;
+    }
+    if version < 7 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS operation_undos (
+            inverse_id TEXT PRIMARY KEY REFERENCES operations(id),
+            original_id TEXT NOT NULL REFERENCES operations(id),
+            CHECK (inverse_id <> original_id)
+        );",
+        )?;
+        tx.pragma_update(None, "user_version", 7)?;
+        tx.commit()?;
+    }
+    if version < 8 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS move_checkpoints (
+            operation_id TEXT PRIMARY KEY REFERENCES operations(id) ON DELETE CASCADE,
+            device TEXT NOT NULL, inode TEXT NOT NULL
+        );",
+        )?;
+        tx.pragma_update(None, "user_version", 8)?;
+        tx.commit()?;
+    }
+    if version < 9 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS recoverable_attempts (
+            operation_id TEXT PRIMARY KEY REFERENCES operations(id) ON DELETE CASCADE
+        );",
+        )?;
+        tx.pragma_update(None, "user_version", 9)?;
         tx.commit()?;
     }
     Ok(())
@@ -711,6 +755,60 @@ pub mod operation_store {
     use rusqlite::{Connection, OptionalExtension, params};
     use tagwise_core::{BatchStatus, ExecutionStatus, Operation, OperationBatch};
 
+    /// An immutable event in the persistent history of an operation.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct HistoryEvent {
+        pub id: String,
+        pub operation_id: String,
+        pub event: String,
+        pub details: serde_json::Value,
+        pub created_at: String,
+    }
+
+    /// Return a batch's events in insertion order, including events for
+    /// operations that did not succeed. An unknown batch has no events.
+    pub fn history(conn: &Connection, batch_id: &str) -> Result<Vec<HistoryEvent>> {
+        let mut statement = conn.prepare(
+            "SELECT h.id,h.operation_id,h.event,h.details_json,h.created_at \
+             FROM operation_history h JOIN operations o ON o.id=h.operation_id \
+             WHERE o.batch_id=?1 ORDER BY h.rowid",
+        )?;
+        let mut rows = statement.query([batch_id])?;
+        let mut events = Vec::new();
+        while let Some(row) = rows.next()? {
+            let details: String = row.get(3)?;
+            events.push(HistoryEvent {
+                id: row.get(0)?,
+                operation_id: row.get(1)?,
+                event: row.get(2)?,
+                details: serde_json::from_str(&details)
+                    .map_err(|error| DatabaseError::Invalid(error.to_string()))?,
+                created_at: row.get(4)?,
+            });
+        }
+        Ok(events)
+    }
+
+    /// Find batches that cannot safely be retried without reconciliation.
+    /// This query does not infer whether an interrupted filesystem effect took
+    /// place and does not change any operation or batch state.
+    pub fn interrupted_batches(conn: &Connection) -> Result<Vec<OperationBatch>> {
+        let ids = {
+            let mut statement = conn.prepare(
+                "SELECT id FROM operation_batches WHERE state='applying' ORDER BY rowid",
+            )?;
+            let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        ids.into_iter()
+            .map(|id| {
+                load(conn, &id)?.ok_or_else(|| {
+                    DatabaseError::Invalid("interrupted batch disappeared during inspection".into())
+                })
+            })
+            .collect()
+    }
+
     fn json<T: serde::Serialize>(value: &T) -> Result<String> {
         serde_json::to_string(value).map_err(|e| DatabaseError::Invalid(e.to_string()))
     }
@@ -723,6 +821,15 @@ pub mod operation_store {
     /// Persist the complete initial proposal atomically. All operations must be
     /// pending; subsequent calls cannot replace previously recorded outcomes.
     pub fn prepare(conn: &mut Connection, batch: &OperationBatch, created_at: &str) -> Result<()> {
+        prepare_linked(conn, batch, created_at, &[])
+    }
+
+    pub fn prepare_linked(
+        conn: &mut Connection,
+        batch: &OperationBatch,
+        created_at: &str,
+        undo_links: &[(String, String)],
+    ) -> Result<()> {
         batch
             .validate()
             .map_err(|e| DatabaseError::Invalid(e.into()))?;
@@ -767,6 +874,28 @@ pub mod operation_store {
                 }
             }
             tx.execute("INSERT INTO operations(id,batch_id,file_id,producer_id,operation_json,review_status,execution_status) VALUES (?1,?2,?3,?4,?5,?6,?7)", params![op.id,batch.id,op.file_id,op.producer_id,json(op)?,status(&op.review)?,status(&op.execution)?])?;
+        }
+        for (inverse, original) in undo_links {
+            let inserted = tx.execute(
+                "INSERT INTO operation_undos(inverse_id,original_id)
+                 SELECT inverse.id,original.id FROM operations inverse
+                 JOIN operations original ON original.id=?2
+                 JOIN operation_batches b ON b.id=original.batch_id
+                 WHERE inverse.id=?1 AND inverse.batch_id=?3 AND b.library_id=?4
+                   AND original.execution_status='applied' AND b.state!='applying'
+                   AND NOT EXISTS (SELECT 1 FROM operation_undos WHERE inverse_id=original.id)
+                   AND NOT EXISTS (
+                     SELECT 1 FROM operation_undos u JOIN operations o ON o.id=u.inverse_id
+                     WHERE u.original_id=original.id
+                       AND o.execution_status IN ('pending','applying','uncertain','applied')
+                   )",
+                params![inverse, original, batch.id, batch.library_id],
+            )?;
+            if inserted != 1 {
+                return Err(DatabaseError::Invalid(
+                    "operation already has an undo or cannot be undone".into(),
+                ));
+            }
         }
         tx.commit()?;
         Ok(())
@@ -843,8 +972,50 @@ pub mod operation_store {
             "UPDATE operation_batches SET state='applying' WHERE id=?1 AND state='prepared'",
             [batch_id],
         )?;
+        tx.execute(
+            "INSERT INTO recoverable_attempts(operation_id) VALUES (?1)",
+            [&operation.id],
+        )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Persist the predicted installed state before the filesystem exchange.
+    pub fn record_checkpoint(
+        conn: &Connection,
+        operation_id: &str,
+        installed: &tagwise_core::ExpectedFileState,
+    ) -> Result<()> {
+        let changed = conn.execute(
+            "INSERT INTO operation_checkpoints(operation_id,installed_state)
+             SELECT id,?2 FROM operations WHERE id=?1 AND execution_status='applying'",
+            params![operation_id, json(installed)?],
+        )?;
+        if changed != 1 {
+            return Err(DatabaseError::Invalid(
+                "applying operation not found".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn checkpoint(
+        conn: &Connection,
+        id: &str,
+    ) -> Result<Option<tagwise_core::ExpectedFileState>> {
+        let value: Option<String> = conn
+            .query_row(
+                "SELECT installed_state FROM operation_checkpoints WHERE operation_id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        value
+            .map(|value| {
+                serde_json::from_str(&value)
+                    .map_err(|error| DatabaseError::Invalid(error.to_string()))
+            })
+            .transpose()
     }
 
     /// Record the retained staging path and prior tags before an exchange.
@@ -914,11 +1085,18 @@ pub mod operation_store {
             ));
         }
         let tx = conn.transaction()?;
-        let prior: Option<String> = tx.query_row("SELECT operation_json FROM operations WHERE id=?1 AND batch_id=?2 AND execution_status='applying'", params![operation.id,batch_id], |r| r.get(0)).optional()?;
+        let prior: Option<String> = tx.query_row("SELECT operation_json FROM operations WHERE id=?1 AND batch_id=?2 AND execution_status IN ('applying','uncertain')", params![operation.id,batch_id], |r| r.get(0)).optional()?;
         let mut original: Operation = serde_json::from_str(
             &prior.ok_or_else(|| DatabaseError::Invalid("applying operation not found".into()))?,
         )
         .map_err(|e| DatabaseError::Invalid(e.to_string()))?;
+        if original.execution == ExecutionStatus::Uncertain
+            && operation.execution == ExecutionStatus::Uncertain
+        {
+            return Err(DatabaseError::Invalid(
+                "operation is already uncertain".into(),
+            ));
+        }
         original.execution = operation.execution.clone();
         original.conflict = operation.conflict.clone();
         original.previous_tags = operation.previous_tags.clone();
@@ -960,8 +1138,44 @@ pub mod operation_store {
                 }
             }
         }
+        if operation.execution == ExecutionStatus::Applied {
+            let linked: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT o.operation_json,o.batch_id FROM operation_undos u
+                 JOIN operations o ON o.id=u.original_id
+                 WHERE u.inverse_id=?1 AND o.execution_status='applied'",
+                    [&operation.id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((encoded, original_batch)) = linked {
+                let mut original: Operation = serde_json::from_str(&encoded)
+                    .map_err(|error| DatabaseError::Invalid(error.to_string()))?;
+                original.execution = ExecutionStatus::Reverted;
+                tx.execute(
+                    "UPDATE operations SET execution_status='reverted',operation_json=?1 WHERE id=?2",
+                    params![json(&original)?, original.id],
+                )?;
+                tx.execute(
+                    "UPDATE operation_batches SET state=CASE WHEN EXISTS(
+                        SELECT 1 FROM operations WHERE batch_id=?1 AND execution_status='applied'
+                     ) THEN 'partially_reverted' ELSE 'reverted' END WHERE id=?1",
+                    [&original_batch],
+                )?;
+                tx.execute(
+                    "INSERT INTO operation_history(id,operation_id,event,details_json,created_at)
+                     VALUES (?1,?2,'reverted',?3,?4)",
+                    params![
+                        format!("undo:{}:{}", event_id.len(), event_id),
+                        original.id,
+                        serde_json::json!({"inverse_operation": operation.id}).to_string(),
+                        created_at
+                    ],
+                )?;
+            }
+        }
         let execution = status(&operation.execution)?;
-        tx.execute("UPDATE operations SET operation_json=?1,execution_status=?2 WHERE id=?3 AND batch_id=?4 AND execution_status='applying'", params![json(operation)?,execution,operation.id,batch_id])?;
+        tx.execute("UPDATE operations SET operation_json=?1,execution_status=?2 WHERE id=?3 AND batch_id=?4 AND execution_status IN ('applying','uncertain')", params![json(operation)?,execution,operation.id,batch_id])?;
         let details = serde_json::json!({"message": detail, "conflict": operation.conflict});
         tx.execute("INSERT INTO operation_history(id,operation_id,event,details_json,created_at) VALUES (?1,?2,?3,?4,?5)", params![event_id,operation.id,execution,details.to_string(),created_at])?;
         tx.execute(
