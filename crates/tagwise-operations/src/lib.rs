@@ -595,6 +595,8 @@ pub fn execute_prepared_batch(
         ));
     }
     let root_guard = registered_guard(conn, &batch.library_id)?;
+    #[cfg(target_os = "linux")]
+    lock_library(&root_guard)?;
     let mut blocked_paths: Vec<PathBuf> = Vec::new();
     let mut blocked_files: Vec<(u64, u64)> = Vec::new();
     for op in &mut batch.operations {
@@ -760,7 +762,7 @@ fn execute_one(
         | OperationKind::RenameDirectory { .. }
         | OperationKind::MoveDirectory { .. } => {
             validate_index_destination(conn, op)?;
-            move_noclobber(root_guard, op, &paths)
+            move_noclobber(conn, root_guard, op, &paths)
         }
         _ => edit_metadata(conn, root_guard, batch_id, op),
     }
@@ -824,6 +826,7 @@ fn sync_after_mutation(
 
 #[cfg(target_os = "linux")]
 fn move_noclobber(
+    conn: &rusqlite::Connection,
     root_guard: &RootGuard,
     op: &Operation,
     paths: &ValidatedOperation,
@@ -882,6 +885,22 @@ fn move_noclobber(
     root_guard.check()?;
     check_parent_location(&source_parent, &source_parent_path)?;
     check_parent_location(&dest_parent, &dest_parent_path)?;
+    let identity = move_identity(&anchored)?;
+    conn.execute(
+        "INSERT INTO move_checkpoints(operation_id,device,inode) VALUES (?1,?2,?3)",
+        rusqlite::params![op.id, identity.0, identity.1],
+    )
+    .map_err(|error| ValidationError::Invalid(format!("could not journal move: {error}")))?;
+    if move_identity(&anchored)? != identity || capture_state(&anchored, true)? != op.expected {
+        return Err(ValidationError::Conflict(Conflict {
+            reason: "source changed before journaled move".into(),
+            expected: op.expected.clone(),
+            actual: None,
+        }));
+    }
+    root_guard.check()?;
+    check_parent_location(&source_parent, &source_parent_path)?;
+    check_parent_location(&dest_parent, &dest_parent_path)?;
     match renameat_with(
         &source_parent,
         source_name,
@@ -915,7 +934,7 @@ fn move_noclobber(
     let verified = capture_state(&moved, op.expected.content_hash.is_some()).map_err(|e| {
         ValidationError::Uncertain(format!("move completed but verification failed: {e}"))
     })?;
-    if verified != op.expected {
+    if verified != op.expected || move_identity(&moved).ok().as_ref() != Some(&identity) {
         // Never overwrite a newly created source while attempting recovery.
         if renameat_with(
             &dest_parent,
@@ -947,6 +966,7 @@ fn move_noclobber(
 
 #[cfg(not(target_os = "linux"))]
 fn move_noclobber(
+    _conn: &rusqlite::Connection,
     _root_guard: &RootGuard,
     _op: &Operation,
     _paths: &ValidatedOperation,
@@ -1178,6 +1198,32 @@ fn edit_metadata(
         OperationKind::RemoveArtwork {} => edit.artwork = ArtworkEdit::Remove,
         _ => return Err(ValidationError::Invalid("not a metadata operation".into())),
     }
+    let original = undo_original(conn, &op.id)?;
+    if let Some(original) = &original {
+        let fields: Vec<&String> = match &original.kind {
+            OperationKind::UpdateTags { tags } => tags.keys().collect(),
+            OperationKind::RemoveTags { fields } => fields.iter().collect(),
+            _ => Vec::new(),
+        };
+        if !fields.is_empty() {
+            let previous = original
+                .previous_tags
+                .as_ref()
+                .ok_or_else(|| ValidationError::Invalid("prior tag values are missing".into()))?;
+            edit.tags = fields
+                .into_iter()
+                .map(|field| match previous.get(field) {
+                    Some(values) => TagEdit::Set {
+                        field: field.clone(),
+                        values: values.clone(),
+                    },
+                    None => TagEdit::Remove {
+                        field: field.clone(),
+                    },
+                })
+                .collect();
+        }
+    }
     let relative = Path::new(&op.target);
     let root = registered_root(&root_guard.path)?;
     let mut parent = open(
@@ -1228,13 +1274,68 @@ fn edit_metadata(
         .prefix(".tagwise-")
         .tempdir_in(&parent_path)?;
     let staged = temporary.path().join("replacement");
-    LoftyMetadata
-        .write_copy(&source, &staged, &edit)
-        .map_err(|e| ValidationError::Invalid(e.to_string()))?;
+    if let Some(original) = original.as_ref().filter(|original| {
+        matches!(
+            original.kind,
+            OperationKind::UpdateArtwork { .. } | OperationKind::RemoveArtwork {}
+        )
+    }) {
+        stage_artwork_restore(conn, original, &staged)?;
+    } else {
+        LoftyMetadata
+            .write_copy(&source, &staged, &edit)
+            .map_err(|e| ValidationError::Invalid(e.to_string()))?;
+    }
+    if let Some(original) = &original
+        && matches!(
+            original.kind,
+            OperationKind::UpdateTags { .. } | OperationKind::RemoveTags { .. }
+        )
+        && capture_state(&staged, true)?.content_hash != original.expected.content_hash
+        && let Some(retained) = &original.backup_reference
+    {
+        // A metadata writer can reorder equivalent frames. Prefer the
+        // verified original when available so an earlier undo can still
+        // check its exact content checkpoint.
+        let mut prior = open_regular_nofollow(Path::new(retained))?;
+        if capture_open_file(&prior)? == original.expected {
+            use std::io::{Seek, SeekFrom};
+            prior.seek(SeekFrom::Start(0))?;
+            let mut output = File::options().write(true).truncate(true).open(&staged)?;
+            io::copy(&mut prior, &mut output)?;
+            output.sync_all()?;
+            if capture_state(&staged, true)?.content_hash != original.expected.content_hash {
+                return Err(ValidationError::Invalid(
+                    "retained original changed during undo staging".into(),
+                ));
+            }
+        }
+    }
     let attributes = preserve_file_attributes(&source, &staged).map_err(|error| {
         ValidationError::Invalid(format!("cannot preserve filesystem attributes: {error}"))
     })?;
+    if let Some(original) = &original {
+        let nanos = original.expected.modified_unix_nanos;
+        let delta = std::time::Duration::from_nanos(nanos.unsigned_abs());
+        let modified = if nanos < 0 {
+            UNIX_EPOCH.checked_sub(delta)
+        } else {
+            UNIX_EPOCH.checked_add(delta)
+        }
+        .ok_or_else(|| {
+            ValidationError::Invalid("prior modification time is out of range".into())
+        })?;
+        let file = open_regular_nofollow(&staged)?;
+        file.set_modified(modified)?;
+        file.sync_all()?;
+    }
     let written = capture_state(&staged, true)?;
+    if matches!(
+        op.kind,
+        OperationKind::UpdateArtwork { .. } | OperationKind::RemoveArtwork {}
+    ) {
+        save_artwork_backup(conn, batch_id, op, &source)?;
+    }
     let current = capture_state(&source, op.expected.content_hash.is_some())
         .map_err(|error| classify_source_error(error, op))?;
     if current != op.expected {
@@ -1271,6 +1372,14 @@ fn edit_metadata(
         op.previous_tags = None;
         return Err(ValidationError::Invalid(format!(
             "could not record metadata staging: {error}"
+        )));
+    }
+    if let Err(error) = tagwise_database::operation_store::record_checkpoint(conn, &op.id, &written)
+    {
+        op.backup_reference = None;
+        op.previous_tags = None;
+        return Err(ValidationError::Invalid(format!(
+            "could not record expected installed state: {error}"
         )));
     }
     if let Err(error) = root_guard
@@ -1741,4 +1850,389 @@ mod exchange_tests {
             before
         );
     }
+}
+
+/// Resolve a proven metadata exchange or cancel operations that never started.
+/// Ambiguous effects remain blocked for inspection. Recovery never edits tracks.
+#[cfg(target_os = "linux")]
+pub fn reconcile_batch(
+    conn: &mut rusqlite::Connection,
+    batch_id: &str,
+    timestamp: &str,
+) -> Result<tagwise_core::OperationBatch, ExecuteError> {
+    use tagwise_core::{BatchStatus, ExecutionStatus};
+    use tagwise_database::operation_store as store;
+
+    let initial = store::load(conn, batch_id)?
+        .ok_or_else(|| ExecuteError::Invalid("unknown batch".into()))?;
+    if initial.status != BatchStatus::Applying {
+        return Ok(initial);
+    }
+    let guard = registered_guard(conn, &initial.library_id)?;
+    lock_library(&guard)?;
+    let mut batch = store::load(conn, batch_id)?
+        .ok_or_else(|| ExecuteError::Invalid("unknown batch".into()))?;
+    if batch.status != BatchStatus::Applying {
+        return Ok(batch);
+    }
+    for op in &mut batch.operations {
+        if op.review != ReviewStatus::Accepted {
+            continue;
+        }
+        let (status, detail) = match op.execution {
+            ExecutionStatus::Pending => {
+                store::begin(conn, batch_id, op)?;
+                (ExecutionStatus::Failed, "cancelled after interruption")
+            }
+            ExecutionStatus::Applying | ExecutionStatus::Uncertain => {
+                let not_started: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM recoverable_attempts WHERE operation_id=?1)
+                     AND NOT EXISTS(SELECT 1 FROM operation_checkpoints WHERE operation_id=?1)
+                     AND NOT EXISTS(SELECT 1 FROM move_checkpoints WHERE operation_id=?1)",
+                        [&op.id],
+                        |row| row.get(0),
+                    )
+                    .map_err(tagwise_database::DatabaseError::from)?;
+                if not_started {
+                    op.execution = ExecutionStatus::Failed;
+                    let event_id = format!("reconcile:{}:{}", op.id.len(), op.id);
+                    store::record_result(
+                        conn,
+                        batch_id,
+                        op,
+                        &event_id,
+                        timestamp,
+                        "interrupted before the filesystem mutation checkpoint",
+                    )?;
+                    continue;
+                }
+                if let Some((status, detail)) = reconcile_move(conn, &guard, op)? {
+                    op.execution = status;
+                    let event_id = format!("reconcile:{}:{}", op.id.len(), op.id);
+                    store::record_result(conn, batch_id, op, &event_id, timestamp, detail)?;
+                    continue;
+                }
+                let staged = store::checkpoint(conn, &op.id)?;
+                let verified = (|| {
+                    guard.check().ok()?;
+                    let target =
+                        tagwise_filesystem::validate_target(&guard.path, Path::new(&op.target))
+                            .ok()?;
+                    let retained = Path::new(op.backup_reference.as_deref()?);
+                    let relative = retained.strip_prefix(&guard.path).ok()?;
+                    let retained =
+                        tagwise_filesystem::validate_target(&guard.path, relative).ok()?;
+                    let staged = staged.as_ref()?;
+                    let current = capture_state(&target, true).ok()?;
+                    let displaced = capture_state(&retained, true).ok()?;
+                    if current == *staged && displaced == op.expected && current != displaced {
+                        File::open(target.parent()?).ok()?.sync_all().ok()?;
+                        File::open(retained.parent()?).ok()?.sync_all().ok()?;
+                        guard.check().ok()?;
+                        Some((
+                            ExecutionStatus::Applied,
+                            "verified interrupted metadata exchange",
+                        ))
+                    } else if current == op.expected && displaced == *staged && current != displaced
+                    {
+                        Some((
+                            ExecutionStatus::Failed,
+                            "interrupted metadata exchange never took effect",
+                        ))
+                    } else {
+                        None
+                    }
+                })();
+                verified.ok_or_else(|| {
+                    ExecuteError::Uncertain(format!(
+                        "operation {} requires manual inspection",
+                        op.id
+                    ))
+                })?
+            }
+            _ => continue,
+        };
+        op.execution = status;
+        let event_id = format!("reconcile:{}:{}", op.id.len(), op.id);
+        store::record_result(conn, batch_id, op, &event_id, timestamp, detail)?;
+    }
+    batch.status = store::finish(conn, batch_id)?;
+    Ok(batch)
+}
+
+#[cfg(target_os = "linux")]
+fn lock_library(guard: &RootGuard) -> Result<(), ExecuteError> {
+    use rustix::fs::{FlockOperation, flock};
+    flock(&guard.handle, FlockOperation::NonBlockingLockExclusive)
+        .map_err(|error| ExecuteError::Invalid(format!("could not lock library: {error}")))
+}
+
+#[cfg(target_os = "linux")]
+fn save_artwork_backup(
+    conn: &rusqlite::Connection,
+    batch_id: &str,
+    op: &Operation,
+    source: &Path,
+) -> Result<(), ValidationError> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| ValidationError::Invalid("HOME must be an absolute path".into()))?;
+    let root = home.join(".local/share/tagwise/backups");
+    fs::create_dir_all(&root)?;
+    let root = registered_root(&root)?;
+    let batch_name = format!("batch-{:x}", Sha256::digest(batch_id.as_bytes()));
+    let batch_directory = root.join(batch_name);
+    match fs::create_dir(&batch_directory) {
+        Ok(()) => File::open(&root)?.sync_all()?,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    let batch_directory = registered_root(&batch_directory)?;
+    let directory = tempfile::Builder::new()
+        .prefix("operation-")
+        .tempdir_in(&batch_directory)?;
+    let path = directory.path().join("original");
+    let mut original = open_regular_nofollow(source)?;
+    let mut copy = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    io::copy(&mut original, &mut copy)?;
+    copy.sync_all()?;
+    let captured = capture_state(&path, true)?;
+    if captured.content_hash != op.expected.content_hash || captured.size != op.expected.size {
+        return Err(ValidationError::Invalid(
+            "backup does not match the reviewed original".into(),
+        ));
+    }
+    File::open(directory.path())?.sync_all()?;
+    File::open(&batch_directory)?.sync_all()?;
+    let path = path
+        .to_str()
+        .ok_or_else(|| ValidationError::Invalid("backup path must be UTF-8".into()))?;
+    let id = format!("artwork:{}:{}:{}", batch_id.len(), batch_id, op.id);
+    // Keep the durable copy even when the outcome of the database write is uncertain.
+    let path = path.to_owned();
+    let _ = directory.keep();
+    conn.execute(
+        "INSERT INTO backups(id,operation_id,path,checksum,created_at)
+         SELECT ?1,o.id,?2,?3,b.created_at FROM operations o
+         JOIN operation_batches b ON b.id=o.batch_id
+         WHERE o.id=?4 AND b.id=?5 AND o.execution_status='applying'",
+        rusqlite::params![id, path, captured.content_hash, op.id, batch_id],
+    )
+    .map_err(|error| ValidationError::Invalid(format!("could not register backup: {error}")))
+    .and_then(|changed| {
+        if changed == 1 {
+            Ok(())
+        } else {
+            Err(ValidationError::Invalid(
+                "applying operation missing when recording backup".into(),
+            ))
+        }
+    })
+}
+
+/// Undo a selected applied operation, or an entire batch when no operation
+/// is selected. An undo attempt has its own caller-supplied batch identifier.
+pub fn rollback_batch(
+    conn: &mut rusqlite::Connection,
+    batch_id: &str,
+    operation_id: Option<&str>,
+    undo_batch_id: &str,
+    timestamp: &str,
+) -> Result<tagwise_core::OperationBatch, ExecuteError> {
+    use tagwise_core::{BatchStatus, ExecutionStatus, OperationBatch};
+    use tagwise_database::operation_store as store;
+
+    let original = store::load(conn, batch_id)?
+        .ok_or_else(|| ExecuteError::Invalid("unknown batch".into()))?;
+    if original.status == BatchStatus::Applying {
+        return Err(ExecuteError::Invalid(
+            "batch requires reconciliation".into(),
+        ));
+    }
+    let mut undo = OperationBatch {
+        id: undo_batch_id.into(),
+        library_id: original.library_id,
+        status: BatchStatus::Prepared,
+        operations: Vec::new(),
+    };
+    let mut links = Vec::new();
+    for op in original.operations.into_iter().rev() {
+        if op.execution != ExecutionStatus::Applied || operation_id.is_some_and(|id| id != op.id) {
+            continue;
+        }
+        let mut expected = op.expected.clone();
+        let (target, kind) = match op.kind {
+            OperationKind::MoveFile { destination } | OperationKind::RenameFile { destination } => {
+                (
+                    destination,
+                    OperationKind::MoveFile {
+                        destination: op.target,
+                    },
+                )
+            }
+            OperationKind::MoveDirectory { destination }
+            | OperationKind::RenameDirectory { destination } => (
+                destination,
+                OperationKind::MoveDirectory {
+                    destination: op.target,
+                },
+            ),
+            kind => {
+                expected = store::checkpoint(conn, &op.id)?.ok_or_else(|| {
+                    ExecuteError::Invalid(format!(
+                        "operation {} lacks a verified installed state",
+                        op.id
+                    ))
+                })?;
+                (op.target, kind)
+            }
+        };
+        let id = format!("undo:{}:{}:{}", undo_batch_id.len(), undo_batch_id, op.id);
+        links.push((id.clone(), op.id.clone()));
+        undo.operations.push(Operation {
+            id,
+            target,
+            kind,
+            execution: ExecutionStatus::Pending,
+            previous_tags: None,
+            backup_reference: None,
+            conflict: None,
+            expected,
+            ..op
+        });
+    }
+    if undo.operations.is_empty() {
+        return Err(ExecuteError::Invalid(
+            "no selected applied operations to undo".into(),
+        ));
+    }
+    store::prepare_linked(conn, &undo, timestamp, &links)?;
+    execute_prepared_batch(conn, &mut undo, timestamp)?;
+    Ok(undo)
+}
+
+#[cfg(target_os = "linux")]
+fn undo_original(
+    conn: &rusqlite::Connection,
+    inverse_id: &str,
+) -> Result<Option<Operation>, ValidationError> {
+    use rusqlite::OptionalExtension;
+    let encoded: Option<String> = conn
+        .query_row(
+            "SELECT o.operation_json FROM operation_undos u JOIN operations o ON o.id=u.original_id
+         WHERE u.inverse_id=?1",
+            [inverse_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| ValidationError::Invalid(error.to_string()))?;
+    encoded
+        .map(|value| {
+            serde_json::from_str(&value)
+                .map_err(|error| ValidationError::Invalid(error.to_string()))
+        })
+        .transpose()
+}
+
+#[cfg(target_os = "linux")]
+fn stage_artwork_restore(
+    conn: &rusqlite::Connection,
+    original: &Operation,
+    staged: &Path,
+) -> Result<(), ValidationError> {
+    let (path, checksum): (String, String) = conn.query_row(
+        "SELECT path,checksum FROM backups WHERE operation_id=?1 AND retained=1 AND checksum IS NOT NULL",
+        [&original.id], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).map_err(|error| ValidationError::Invalid(format!("could not load artwork backup: {error}")))?;
+    let mut backup = open_regular_nofollow(Path::new(&path))?;
+    let mut staged_file = File::options().create_new(true).write(true).open(staged)?;
+    io::copy(&mut backup, &mut staged_file)?;
+    staged_file.sync_all()?;
+    let state = capture_state(staged, true)?;
+    if state.content_hash.as_deref() != Some(&checksum)
+        || state.content_hash != original.expected.content_hash
+        || state.size != original.expected.size
+    {
+        return Err(ValidationError::Invalid(
+            "artwork backup integrity check failed".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn move_identity(path: &Path) -> io::Result<(String, String)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = fs::symlink_metadata(path)?;
+    Ok((metadata.dev().to_string(), metadata.ino().to_string()))
+}
+
+#[cfg(target_os = "linux")]
+fn reconcile_move(
+    conn: &rusqlite::Connection,
+    guard: &RootGuard,
+    op: &Operation,
+) -> Result<Option<(tagwise_core::ExecutionStatus, &'static str)>, ExecuteError> {
+    use rusqlite::OptionalExtension;
+    use tagwise_core::ExecutionStatus;
+    let destination = match &op.kind {
+        OperationKind::MoveFile { destination }
+        | OperationKind::RenameFile { destination }
+        | OperationKind::MoveDirectory { destination }
+        | OperationKind::RenameDirectory { destination } => destination,
+        _ => return Ok(None),
+    };
+    let identity: Option<(String, String)> = conn
+        .query_row(
+            "SELECT device,inode FROM move_checkpoints WHERE operation_id=?1",
+            [&op.id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(tagwise_database::DatabaseError::from)?;
+    let inspect = || -> io::Result<Option<(ExecutionStatus, &'static str)>> {
+        guard.check()?;
+        let source = tagwise_filesystem::validate_target(&guard.path, Path::new(&op.target))?;
+        let destination = tagwise_filesystem::validate_target(&guard.path, Path::new(destination))?;
+        let matches = |path: &Path| {
+            identity
+                .as_ref()
+                .is_some_and(|identity| move_identity(path).ok().as_ref() == Some(identity))
+                && capture_state(path, true).is_ok_and(|state| state == op.expected)
+        };
+        let absent = |path: &Path| {
+            fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        };
+        if absent(&source) && matches(&destination) {
+            for path in [&source, &destination] {
+                File::open(
+                    path.parent()
+                        .ok_or_else(|| io::Error::other("missing parent"))?,
+                )?
+                .sync_all()?;
+            }
+            guard.check()?;
+            if absent(&source) && matches(&destination) {
+                return Ok(Some((
+                    ExecutionStatus::Applied,
+                    "verified interrupted move",
+                )));
+            }
+        }
+        if matches(&source) && absent(&destination) {
+            return Ok(Some((
+                ExecutionStatus::Failed,
+                "interrupted move never took effect",
+            )));
+        }
+        Ok(None)
+    };
+    inspect().ok().flatten().map(Some).ok_or_else(|| {
+        ExecuteError::Uncertain(format!("move {} requires manual inspection", op.id))
+    })
 }

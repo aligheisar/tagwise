@@ -183,7 +183,7 @@ fn version_three_migrates_with_applying_batch_guard() {
     let version: i64 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, 9);
     conn.execute("INSERT INTO libraries(id,name,root_path,created_at) VALUES ('lib','Library','/music','now')", []).unwrap();
     conn.execute("INSERT INTO operation_batches(id,library_id,state,created_at) VALUES ('a','lib','applying','now')", []).unwrap();
     assert!(conn.execute("INSERT INTO operation_batches(id,library_id,state,created_at) VALUES ('b','lib','applying','now')", []).is_err());
@@ -288,6 +288,10 @@ fn uncertain_result_survives_reopen_and_blocks_completion_and_index_reads() {
     let stored = operation_store::load(&conn, &batch.id).unwrap().unwrap();
     assert_eq!(stored.status, BatchStatus::Applying);
     assert_eq!(stored.operations[0].execution, ExecutionStatus::Uncertain);
+    assert_eq!(
+        operation_store::interrupted_batches(&conn).unwrap(),
+        vec![stored]
+    );
     let detail: String = conn
         .query_row(
             "SELECT details_json FROM operation_history WHERE id='uncertain-event'",
