@@ -10,6 +10,7 @@ thiserror.workspace = true
 tagwise-filesystem = { path = "../tagwise-filesystem" }
 tagwise-metadata = { path = "../tagwise-metadata" }
 serde_json = "1"
+serde = "1"
 sha2 = "0.10"
 tagwise-core = { path = "../tagwise-core" }
 

@@ -311,6 +311,11 @@ TagWise-owned abstraction.
 **Goal:** Implement the central mechanism through which every file
 modification must pass.
 
+Linux is the initial mutation target. Cross-filesystem moves and hard-linked
+metadata edits may be rejected safely. Validation is not atomic against
+external processes; uncertain or interrupted operations remain journaled for
+Phase 8 reconciliation. Backup retention and recovery are deferred to Phase 8.
+
 ### Work
 
 -   Implement validation and execution for every operation type.
@@ -559,6 +564,8 @@ Application-level progress and status messages.
 ### Work
 
 -   Run end-to-end workflows against real audio fixtures.
+-   Investigate safe editing of MP3s with blank or malformed ID3v1 year
+    fields, preserving existing metadata; see `docs/metadata.md`.
 -   Test multiple libraries.
 -   Test plugin discovery, compilation, execution, failure, and updates.
 -   Test operation application and rollback.

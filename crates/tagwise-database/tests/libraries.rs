@@ -55,7 +55,7 @@ fn libraries_persist_and_removal_preserves_files() {
 #[test]
 fn upgrades_version_one_database() {
     let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-    conn.execute_batch("CREATE TABLE libraries(id TEXT PRIMARY KEY, name TEXT NOT NULL, root_path TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL); INSERT INTO libraries VALUES('x','X','/x','now'); PRAGMA user_version=1;").unwrap();
+    conn.execute_batch("CREATE TABLE libraries(id TEXT PRIMARY KEY, name TEXT NOT NULL, root_path TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL); INSERT INTO libraries VALUES('x','X','/x','now'); CREATE TABLE operation_batches(id TEXT PRIMARY KEY, library_id TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL); PRAGMA user_version=1;").unwrap();
     tagwise_database::migrate(&mut conn).unwrap();
     let service = LibraryService::new(&mut conn);
     assert_eq!(service.list().unwrap()[0].id, "x");

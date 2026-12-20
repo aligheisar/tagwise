@@ -2,7 +2,7 @@
 
 `tagwise-metadata` provides the `MetadataStore` interface and `LoftyMetadata` implementation. It exposes TagWise-owned snapshots and errors; Lofty types do not appear in the interface or core domain. `read` reads the primary tag, falling back to the first tag when a primary tag is absent. It does not merge multiple tag formats. `read_artwork_details` additionally reports the ID3 picture type code, image dimensions when recognizable, MIME type, description and bytes. A container with no picture type reports 0 (other). The MIME type is `application/octet-stream` if absent.
 
-The supported text field names are `title`, `artist`, `album`, `album_artist`, `genre`, `date`, `track`, `track_total`, `disc`, `disc_total`, `composer`, `comment`, `lyrics`, and `copyright`. Values are ordered lists; setting a field replaces all its values and removing a field removes all of them. Empty lists, empty strings, embedded NULs, duplicate field edits and unknown names are rejected. ID3 lyrics map to unsynchronized lyrics. These are the fields exposed by the snapshot, not an exhaustive listing of all metadata stored in a file. Other fields and format-specific data remain in the file and are checked for preservation when writing.
+The supported text field names are `title`, `artist`, `album`, `album_artist`, `genre`, `date`, `track`, `track_total`, `disc`, `disc_total`, `composer`, `comment`, `lyrics`, and `copyright`. Values are ordered lists; setting a field replaces all its values and removing a field removes all of them. Empty lists, empty strings, embedded NULs, duplicate field edits and unknown names are rejected. ID3 lyrics map to unsynchronized lyrics. These are the fields exposed by the snapshot, not an exhaustive listing of all metadata stored in a file. Other fields and format-specific data remain in the file and are checked for preservation when writing. ID3 URL locator items are normalized only for Lofty’s write representation and checked again after reading the staged file.
 
 ## Formats verified with real files
 
@@ -16,7 +16,7 @@ Tests exercise each listed text field individually and track/disc numbers togeth
 
 ## Editing and safety
 
-`write_copy(source, destination, edit)` creates a separate file and never replaces an existing destination, including the source itself. It copies into a temporary file in the destination directory, edits only the primary tag, reads the result again, compares requested common fields, all exposed tag items and pictures, and format-specific remainders, then installs the output without clobbering. It preserves the source's permission bits. A failure removes the temporary file and leaves the source and any existing destination unchanged. It does not install an edit back over the source, make backups, validate library containment or protect against an external source change during copying: those responsibilities belong to the operation engine in later phases. The application must route modifications through that engine.
+`write_copy(source, destination, edit)` creates a separate file and never replaces an existing destination, including the source itself. It copies into a temporary file in the destination directory, edits only the primary tag, reads the result again, compares requested common fields, all exposed tag items and pictures, and format-specific remainders, then installs the output without clobbering. It preserves the source's permission bits. A failure removes the temporary file and leaves the source and any existing destination unchanged. It does not install an edit back over the source, make backups, validate library containment or protect against an external source change during copying: those responsibilities belong to the operation engine. The application must route modifications through that engine.
 
 If a field or artwork being changed also appears in a secondary tag (such as ID3v1 alongside ID3v2), the edit is rejected to avoid leaving a conflicting stale value. Secondary tags are otherwise retained and checked. Parsing uses Lofty's strict mode so malformed or nonconforming tags can be rejected, including some ID3v1 tags with blank years. Errors indicate parse, unsupported field/format, invalid request, write, or failed round-trip. Format-specific remainders are checked using Lofty's representation; data that Lofty itself cannot parse may be rejected before editing.
 
@@ -32,3 +32,9 @@ best-effort behavior for any other malformed data in the same file. Other
 strict parsing errors are reported normally. Metadata writes continue to use
 strict parsing and reject such files, protecting secondary tags from silent
 changes. Reading and indexing do not modify the source file.
+
+## Deferred compatibility work
+
+Some MP3s contain an ID3v1 tag whose four-byte year field is blank (for example, four NUL bytes) rather than four digits. Lofty's strict parser rejects these files for editing; the read-only best-attempt fallback can index them, but it does not prove that a write would preserve the secondary tag. In a read-only scan of a supplied 84-file library, seven files were safely rejected for this reason during edits to temporary copies.
+
+During Phase 13 real-library compatibility work, investigate supporting edits to these files while preserving the original ID3v1 bytes and other metadata. Use synthetic fixtures and temporary copies, and retain the current safe rejection unless preservation can be verified. Do not repair or remove a tag silently.
