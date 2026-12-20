@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     ffi::{OsStr, OsString},
     fs,
     io::{self, Write},
@@ -10,7 +10,7 @@ use std::{
 use rusqlite::{Connection, params};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use tagwise_plugin_protocol::{Arguments, VERSION};
+use tagwise_plugin_protocol::{Arguments, LibrarySnapshot, OperationKind, ProposalTarget, VERSION};
 
 use crate::{ExecutableProducer, ProducerRun};
 
@@ -103,6 +103,72 @@ impl Registry {
             return Err(anyhow!(format!("producer {id:?} is disabled")));
         }
         Ok(self.get(id)?.run(conn, library, batch, config.arguments)?)
+    }
+
+    /// Preview file metadata and path proposals in caller-supplied producer order.
+    pub fn preview_ordered(
+        &self,
+        conn: &mut Connection,
+        ids: &[String],
+        library_id: &str,
+    ) -> Result<LibrarySnapshot> {
+        let producers = ids
+            .iter()
+            .map(|id| {
+                let config = self.configuration(conn, id)?;
+                if !config.enabled {
+                    return Err(anyhow!("producer {id:?} is disabled"));
+                }
+                let producer = self.get(id)?;
+                let args = producer.metadata().resolve_arguments(config.arguments)?;
+                Ok((producer, args))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let library = tagwise_database::LibraryService::new(conn)
+            .get(library_id)?
+            .ok_or_else(|| anyhow!("library is not registered"))?;
+        let files = tagwise_database::indexed_files(conn, library_id)?;
+        let mut projection = crate::snapshot(library, &files);
+        let positions: HashMap<_, _> = projection
+            .files
+            .iter()
+            .enumerate()
+            .map(|(index, file)| (file.id.clone(), index))
+            .collect();
+        for (producer, args) in producers {
+            let (output, _) = producer.request(projection.clone(), args)?;
+            for proposal in output.proposals {
+                let ProposalTarget::File { id } = proposal.target else {
+                    return Err(anyhow!("ordered preview requires file targets"));
+                };
+                let index = positions.get(&id).ok_or_else(|| {
+                    anyhow!("proposal references file {id:?} outside the snapshot")
+                })?;
+                let file = &mut projection.files[*index];
+                match proposal.kind {
+                    OperationKind::UpdateTags { tags } => {
+                        for (field, values) in tags {
+                            if values.is_empty() {
+                                file.tags.remove(&field);
+                            } else {
+                                file.tags.insert(field, values);
+                            }
+                        }
+                    }
+                    OperationKind::RemoveTags { fields } => {
+                        for field in fields {
+                            file.tags.remove(&field);
+                        }
+                    }
+                    OperationKind::RenameFile { destination }
+                    | OperationKind::MoveFile { destination } => {
+                        file.path = destination;
+                    }
+                    _ => return Err(anyhow!("operation kind is unsupported in ordered preview")),
+                }
+            }
+        }
+        Ok(projection)
     }
 
     fn get(&self, id: &str) -> Result<&ExecutableProducer> {

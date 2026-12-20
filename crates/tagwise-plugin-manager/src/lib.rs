@@ -12,7 +12,7 @@ use rusqlite::Connection;
 use tagwise_core::{BatchStatus, OperationBatch};
 use tagwise_plugin_protocol::{
     Arguments, DEFAULT_TIMEOUT, Diagnostic, FileSnapshot, LibrarySnapshot, ProducerMetadata,
-    ProposalTarget, Request, Response,
+    ProducerOutput, ProposalTarget, Request, Response,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -78,6 +78,19 @@ impl ExecutableProducer {
         &self.metadata
     }
 
+    fn request(
+        &self,
+        library: LibrarySnapshot,
+        arguments: Arguments,
+    ) -> Result<(ProducerOutput, String), Error> {
+        let request = Request::Run { library, arguments };
+        let (response, stderr) = process::exchange(&self.executable, self.timeout, &request)?;
+        match response {
+            Response::Output { output } => Ok((output, stderr)),
+            _ => Err(Error::UnexpectedResponse("metadata")),
+        }
+    }
+
     /// Build a pending batch in memory. The caller supplies a unique batch ID
     /// and controls review and persistence through the normal operation flow.
     pub fn run(
@@ -100,32 +113,13 @@ impl ExecutableProducer {
             .filter(|file| !file.missing)
             .map(|file| (file.id.as_str(), file))
             .collect();
-        let mut snapshots: Vec<_> = files
-            .values()
-            .map(|file| FileSnapshot {
-                id: file.id.clone(),
-                path: file.path.clone(),
-                tags: file.metadata.tags.clone(),
-            })
-            .collect();
-        snapshots.sort_by(|a, b| a.path.cmp(&b.path));
         let directories: HashSet<_> = files
             .values()
             .flat_map(|file| Path::new(&file.path).ancestors().skip(1))
             .filter(|path| !path.as_os_str().is_empty())
             .collect();
-        let request = Request::Run {
-            library: LibrarySnapshot {
-                id: library.id,
-                name: library.name,
-                files: snapshots,
-            },
-            arguments,
-        };
-        let (response, stderr) = process::exchange(&self.executable, self.timeout, &request)?;
-        let Response::Output { output } = response else {
-            return Err(Error::UnexpectedResponse("metadata"));
-        };
+        let snapshot = snapshot(library, files.values().copied());
+        let (output, stderr) = self.request(snapshot, arguments)?;
         let mut operations = Vec::with_capacity(output.proposals.len());
         for (index, proposal) in output.proposals.into_iter().enumerate() {
             let operation_id = format!("{batch_id}:{index}");
@@ -176,5 +170,26 @@ impl ExecutableProducer {
             diagnostics: output.diagnostics,
             stderr,
         })
+    }
+}
+
+fn snapshot<'a>(
+    library: tagwise_database::RegisteredLibrary,
+    files: impl IntoIterator<Item = &'a tagwise_core::IndexedFile>,
+) -> LibrarySnapshot {
+    let mut files: Vec<_> = files
+        .into_iter()
+        .filter(|file| !file.missing)
+        .map(|file| FileSnapshot {
+            id: file.id.clone(),
+            path: file.path.clone(),
+            tags: file.metadata.tags.clone(),
+        })
+        .collect();
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    LibrarySnapshot {
+        id: library.id,
+        name: library.name,
+        files,
     }
 }

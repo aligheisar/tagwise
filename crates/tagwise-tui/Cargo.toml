@@ -22,3 +22,6 @@ tracing-subscriber.workspace = true
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"
 tempfile = "3"
+tagwise-core = { path = "../tagwise-core" }
+tagwise-metadata = { path = "../tagwise-metadata" }
+tagwise-operations = { path = "../tagwise-operations" }

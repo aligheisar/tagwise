@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/tagwise-core", "crates/tagwise-sdk", "crates/tagwise-plugin-manager", "crates/tagwise-plugin-protocol", "crates/tagwise-metadata", "crates/tagwise-database", "crates/tagwise-filesystem", "crates/tagwise-operations", "crates/tagwise-tui", "examples/artist-tag-producer"]
+members = ["crates/tagwise-builtins", "plugins/*", "crates/tagwise-core", "crates/tagwise-sdk", "crates/tagwise-plugin-manager", "crates/tagwise-plugin-protocol", "crates/tagwise-metadata", "crates/tagwise-database", "crates/tagwise-filesystem", "crates/tagwise-operations", "crates/tagwise-tui", "examples/artist-tag-producer"]
 resolver = "2"
 
 [workspace.package]

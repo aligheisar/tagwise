@@ -41,6 +41,8 @@ fn exits_cleanly(key: &[u8], data: &std::path::Path) -> Vec<u8> {
     let mut master = unsafe { File::from_raw_fd(master) };
     let slave = unsafe { File::from_raw_fd(slave) };
     let before = terminal_settings(slave.as_raw_fd());
+    let builtins = data.join("builtins");
+    std::fs::create_dir(&builtins).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_tagwise"))
         .stdin(Stdio::from(slave.try_clone().unwrap()))
         .stdout(Stdio::from(slave.try_clone().unwrap()))
@@ -48,7 +50,7 @@ fn exits_cleanly(key: &[u8], data: &std::path::Path) -> Vec<u8> {
         .env("TERM", "xterm-256color")
         .env("TAGWISE_DATA_DIR", data)
         .env("TAGWISE_PLUGIN_DIR", data.join("plugins"))
-        .env_remove("TAGWISE_BUILTIN_PLUGIN_DIRS")
+        .env("TAGWISE_BUILTIN_PLUGIN_DIRS", builtins)
         .spawn()
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);

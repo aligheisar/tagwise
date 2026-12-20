@@ -1,0 +1,10 @@
+[package]
+name = "combine-artist-tags"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+tagwise-builtins = { path = "../../crates/tagwise-builtins" }
+tagwise-sdk = { path = "../../crates/tagwise-sdk" }

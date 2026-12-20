@@ -49,6 +49,10 @@ impl Plugins {
         if let Some(paths) = env::var_os("TAGWISE_BUILTIN_PLUGIN_DIRS") {
             built_in.extend(env::split_paths(&paths));
         }
+        let source_plugins = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+        if !built_in.iter().any(|path| path.is_dir()) && source_plugins.is_dir() {
+            built_in.push(source_plugins);
+        }
         let manager = PluginManager {
             installed: env::var_os("TAGWISE_PLUGIN_DIR")
                 .map_or_else(|| config.join("plugins"), PathBuf::from),
@@ -89,6 +93,18 @@ impl Plugins {
             "Prepared batch {batch} with {} proposed operations",
             run.batch.operations.len()
         );
+        Ok(())
+    }
+
+    pub fn preview(&mut self, library: &str, ids: &[String]) -> Result<()> {
+        self.refresh();
+        for diagnostic in &self.registry.diagnostics {
+            eprintln!("{}: {}", diagnostic.path.display(), diagnostic.message);
+        }
+        let projection = self
+            .registry
+            .preview_ordered(&mut self.conn, ids, library)?;
+        println!("{}", serde_json::to_string_pretty(&projection)?);
         Ok(())
     }
 

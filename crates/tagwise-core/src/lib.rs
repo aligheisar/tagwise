@@ -157,13 +157,28 @@ impl ProducerArgument {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum OperationKind {
-    UpdateTags { tags: Tags },
-    RemoveTags { fields: Vec<String> },
-    RenameFile { destination: String },
-    MoveFile { destination: String },
-    RenameDirectory { destination: String },
-    MoveDirectory { destination: String },
-    UpdateArtwork { artwork: Artwork },
+    /// An empty value list clears that field as part of the same edit.
+    UpdateTags {
+        tags: Tags,
+    },
+    RemoveTags {
+        fields: Vec<String>,
+    },
+    RenameFile {
+        destination: String,
+    },
+    MoveFile {
+        destination: String,
+    },
+    RenameDirectory {
+        destination: String,
+    },
+    MoveDirectory {
+        destination: String,
+    },
+    UpdateArtwork {
+        artwork: Artwork,
+    },
     RemoveArtwork {},
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -236,10 +251,7 @@ impl Operation {
         }
         match &self.kind {
             OperationKind::UpdateTags { tags }
-                if tags.is_empty()
-                    || tags
-                        .iter()
-                        .any(|(k, v)| k.trim().is_empty() || v.is_empty()) =>
+                if tags.is_empty() || tags.keys().any(|key| key.trim().is_empty()) =>
             {
                 Err("invalid tag updates")
             }
