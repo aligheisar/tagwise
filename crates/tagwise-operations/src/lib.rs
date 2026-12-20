@@ -1231,9 +1231,17 @@ fn edit_metadata(
         OperationKind::UpdateTags { tags } => {
             edit.tags = tags
                 .iter()
-                .map(|(field, values)| TagEdit::Set {
-                    field: field.clone(),
-                    values: values.clone(),
+                .map(|(field, values)| {
+                    if values.is_empty() {
+                        TagEdit::Remove {
+                            field: field.clone(),
+                        }
+                    } else {
+                        TagEdit::Set {
+                            field: field.clone(),
+                            values: values.clone(),
+                        }
+                    }
                 })
                 .collect()
         }

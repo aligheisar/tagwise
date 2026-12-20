@@ -109,3 +109,36 @@ and producer release versions identify individual builds. Either can change
 independently of the wire version as long as the implementation preserves its
 wire contract. A producer built with a matching protocol can run without
 recompilation against a host that supports that protocol.
+
+## Built-in producers
+
+The five built-ins are Cargo projects under [plugins](../plugins). A build
+run from a TagWise source checkout discovers these projects when no configured
+built-in directory exists. A packaged installation can ship the same projects
+with their workspace manifest, lockfile, and local crate dependencies.
+
+| Producer ID | Categories | Behavior and arguments |
+| --- | --- | --- |
+| `split-artist-tags` | metadata, artist | Splits artist and album artist on commas in FLAC, M4A, and MP4, preserving order and duplicates. MP3 also splits on semicolons and sorts and deduplicates the result. All formats trim values and discard empty parts. |
+| `combine-artist-tags` | metadata, artist | Joins multiple artist or album artist values in FLAC, MP3, M4A, and MP4. The string argument `separator` defaults to comma followed by a space. An empty string joins directly. |
+| `remove-remix-tag` | metadata, title | Trims the first title value and removes one exact trailing ` (Remix)` when the remaining title is nonempty. |
+| `remix-tag` | metadata, title | Trims the first title value and appends ` (Remix)` when the title is nonempty and lacks that exact suffix. |
+| `renamer` | filesystem | Uses the first title value as the new filename stem, preserving the directory and original extension. Skips empty, reserved, and unchanged stems. Removes unsafe filename characters and bounds the complete filename to 255 UTF-8 bytes, including the extension. |
+
+Rust uses the common tag key `album_artist`. Splitting a field that contains
+only separators or whitespace clears that field. In an `update_tags`
+proposal, an empty value array clears the named tag, so one proposal can
+clear one artist field and update the other in the same file edit.
+
+To preview several producers, list their IDs in execution order.
+
+```sh
+tagwise preview-producers LIBRARY_ID split-artist-tags remix-tag renamer
+```
+
+The command prints the projected snapshot as JSON. Each producer sees earlier
+tag and path proposals, so running Renamer after Remix Tag uses the updated
+title. Ordered preview supports file tag and path changes. It creates no review
+batch and writes no media. Use `run-producer` to prepare a review batch for
+an individual producer. Destination conflicts and expected file state are
+checked through the regular proposal and operation flow.

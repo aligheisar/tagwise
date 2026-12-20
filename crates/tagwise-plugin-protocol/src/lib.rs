@@ -143,7 +143,7 @@ fn validate_argument(argument: &ProducerArgument) -> Result<(), Error> {
     })
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LibrarySnapshot {
     pub id: String,
@@ -151,7 +151,7 @@ pub struct LibrarySnapshot {
     pub files: Vec<FileSnapshot>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileSnapshot {
     pub id: String,

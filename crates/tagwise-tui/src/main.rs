@@ -37,7 +37,12 @@ fn run() -> Result<()> {
         [command, producer, library, batch] if command == "run-producer" => {
             return plugins.prepare(producer, library, batch);
         }
-        _ => anyhow::bail!("usage: tagwise [run-producer PRODUCER_ID LIBRARY_ID BATCH_ID]"),
+        [command, library, ids @ ..] if command == "preview-producers" && !ids.is_empty() => {
+            return plugins.preview(library, ids);
+        }
+        _ => anyhow::bail!(
+            "usage: tagwise [run-producer PRODUCER_ID LIBRARY_ID BATCH_ID | preview-producers LIBRARY_ID PRODUCER_ID...]"
+        ),
     }
     enable_raw_mode()?;
     let mut stdout = io::stdout();

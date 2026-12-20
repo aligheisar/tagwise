@@ -47,6 +47,12 @@ fn every_operation_round_trips_with_stable_discriminator() {
     let kinds = [
         ("update_tags", OperationKind::UpdateTags { tags }),
         (
+            "update_tags",
+            OperationKind::UpdateTags {
+                tags: BTreeMap::from([("artist".into(), vec![])]),
+            },
+        ),
+        (
             "remove_tags",
             OperationKind::RemoveTags {
                 fields: vec!["artist".into()],
@@ -96,9 +102,6 @@ fn malformed_operations_and_conflicts_are_rejected() {
     let invalid = [
         OperationKind::UpdateTags {
             tags: BTreeMap::new(),
-        },
-        OperationKind::UpdateTags {
-            tags: BTreeMap::from([("artist".into(), vec![])]),
         },
         OperationKind::RemoveTags {
             fields: vec![" ".into()],
