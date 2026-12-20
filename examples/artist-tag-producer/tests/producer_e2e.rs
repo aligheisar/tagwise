@@ -13,7 +13,7 @@ fn indexed_audio_flows_through_the_sdk_to_review_and_execution() {
     let path = root.join("song.mp3");
     let audio = include_bytes!("../../../crates/tagwise-metadata/tests/fixtures/silence.mp3");
     fs::write(&path, audio).unwrap();
-    let mut conn = tagwise_database::open(&dir.path().join("library.sqlite")).unwrap();
+    let mut conn = tagwise_database::open(dir.path().join("library.sqlite")).unwrap();
     tagwise_database::LibraryService::new(&mut conn)
         .register("lib", "Music", &root, "now")
         .unwrap();

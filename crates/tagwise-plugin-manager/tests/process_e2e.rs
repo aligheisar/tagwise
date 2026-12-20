@@ -65,7 +65,7 @@ fn unknown_targets_and_invalid_operations_fail_before_review() {
     let audio = include_bytes!("../../tagwise-metadata/tests/fixtures/silence.mp3");
     fs::write(root.join("song.mp3"), audio).unwrap();
     fs::write(root.join("other.mp3"), audio).unwrap();
-    let mut conn = tagwise_database::open(&dir.path().join("library.sqlite")).unwrap();
+    let mut conn = tagwise_database::open(dir.path().join("library.sqlite")).unwrap();
     tagwise_database::LibraryService::new(&mut conn)
         .register("lib", "Music", &root, "now")
         .unwrap();
