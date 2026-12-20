@@ -596,7 +596,7 @@ pub fn execute_prepared_batch(
     }
     let root_guard = registered_guard(conn, &batch.library_id)?;
     #[cfg(target_os = "linux")]
-    lock_library(&root_guard)?;
+    let _library_lock = lock_library(&root_guard)?;
     let mut blocked_paths: Vec<PathBuf> = Vec::new();
     let mut blocked_files: Vec<(u64, u64)> = Vec::new();
     for op in &mut batch.operations {
@@ -1869,7 +1869,7 @@ pub fn reconcile_batch(
         return Ok(initial);
     }
     let guard = registered_guard(conn, &initial.library_id)?;
-    lock_library(&guard)?;
+    let _library_lock = lock_library(&guard)?;
     let mut batch = store::load(conn, batch_id)?
         .ok_or_else(|| ExecuteError::Invalid("unknown batch".into()))?;
     if batch.status != BatchStatus::Applying {
@@ -1962,10 +1962,24 @@ pub fn reconcile_batch(
 }
 
 #[cfg(target_os = "linux")]
-fn lock_library(guard: &RootGuard) -> Result<(), ExecuteError> {
+struct LibraryLock<'a>(&'a File);
+
+#[cfg(target_os = "linux")]
+impl Drop for LibraryLock<'_> {
+    fn drop(&mut self) {
+        use rustix::fs::{FlockOperation, flock};
+        // A forked child can retain the open file description until exec.
+        // Explicit unlock releases it even while that descriptor exists.
+        while flock(self.0, FlockOperation::Unlock) == Err(rustix::io::Errno::INTR) {}
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn lock_library(guard: &RootGuard) -> Result<LibraryLock<'_>, ExecuteError> {
     use rustix::fs::{FlockOperation, flock};
     flock(&guard.handle, FlockOperation::NonBlockingLockExclusive)
-        .map_err(|error| ExecuteError::Invalid(format!("could not lock library: {error}")))
+        .map_err(|error| ExecuteError::Invalid(format!("could not lock library: {error}")))?;
+    Ok(LibraryLock(&guard.handle))
 }
 
 #[cfg(target_os = "linux")]
@@ -2235,4 +2249,25 @@ fn reconcile_move(
     inspect().ok().flatten().map(Some).ok_or_else(|| {
         ExecuteError::Uncertain(format!("move {} requires manual inspection", op.id))
     })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod library_lock_tests {
+    use super::*;
+
+    #[test]
+    fn library_lock_is_released_even_if_a_duplicate_descriptor_remains_open() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = RootGuard::new(directory.path()).unwrap();
+        let inherited_descriptor = root.handle.try_clone().unwrap();
+        {
+            let _lock = lock_library(&root).unwrap();
+            let concurrent = RootGuard::new(directory.path()).unwrap();
+            assert!(lock_library(&concurrent).is_err());
+        }
+        drop(root);
+        let next = RootGuard::new(directory.path()).unwrap();
+        assert!(lock_library(&next).is_ok());
+        drop(inherited_descriptor);
+    }
 }
