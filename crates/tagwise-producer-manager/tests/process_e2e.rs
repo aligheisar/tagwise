@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use tagwise_plugin_manager::{Error, ExecutableProducer};
+use tagwise_producer_manager::{Error, ExecutableProducer};
 use tagwise_plugin_protocol::{Arguments, Error as ProtocolError};
 
 fn script(dir: &Path, body: &str) -> PathBuf {

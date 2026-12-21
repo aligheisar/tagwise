@@ -435,7 +435,7 @@ contract for producers.
 
 ------------------------------------------------------------------------
 
-# Phase 10 --- Plugin manager and automatic compilation
+# Phase 10 --- Producer manager and automatic compilation
 
 **Goal:** Discover, build, register, and execute Rust plugins
 automatically.
@@ -530,7 +530,7 @@ Implement screens:
 6.  Operation review.
 7.  Apply progress.
 8.  Operation history.
-9.  Plugin management.
+9.  Producer management (integrated into producer selection).
 10. Settings.
 
 Implement: - Keyboard navigation and contextual shortcuts. - Vim

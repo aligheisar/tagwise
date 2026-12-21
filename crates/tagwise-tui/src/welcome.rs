@@ -7,7 +7,8 @@ use tagwise_database::{LibraryService, RegisteredLibrary};
 
 pub enum Action {
     Stay,
-    Plugins,
+    Producers,
+    Overview,
     Quit,
 }
 
@@ -71,6 +72,7 @@ impl Welcome {
                         Ok(()) => {
                             self.input = None;
                             self.message.clear();
+                            return Action::Overview;
                         }
                         Err(error) => self.message = format!("Could not open folder: {error}"),
                     }
@@ -82,7 +84,7 @@ impl Welcome {
 
         match key {
             KeyCode::Esc | KeyCode::Char('q') => return Action::Quit,
-            KeyCode::Char('p') => return Action::Plugins,
+            KeyCode::Char('p') => return Action::Producers,
             KeyCode::Tab | KeyCode::Char('a') => {
                 self.input = Some(String::new());
                 self.message.clear();
@@ -97,6 +99,7 @@ impl Welcome {
                         Ok(()) => {
                             self.selected = Some(library.id.clone());
                             self.message.clear();
+                            return Action::Overview;
                         }
                         Err(error) => self.message = format!("Could not select library: {error}"),
                     }
@@ -137,7 +140,7 @@ impl Welcome {
         if self.input.is_some() {
             "Enter Open folder  ·  Esc Cancel"
         } else {
-            "↑↓ j/k Move  ·  Enter Select  ·  a/Tab Add folder  ·  p Plugins  ·  q Quit"
+            "↑↓ j/k Move  ·  Enter Open  ·  a/Tab Add folder  ·  p Producers  ·  , Settings  ·  q Quit"
         }
     }
 

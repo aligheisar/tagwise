@@ -16,7 +16,8 @@ use crate::{ExecutableProducer, ProducerRun};
 
 use anyhow::{Result, anyhow};
 
-pub struct PluginManager {
+#[derive(Clone)]
+pub struct ProducerManager {
     pub installed: PathBuf,
     pub built_in: Vec<PathBuf>,
     pub builds: PathBuf,
@@ -42,6 +43,44 @@ pub struct ProducerConfig {
 }
 
 impl Registry {
+    pub fn ordered_ids(&self, conn: &Connection) -> Result<Vec<String>> {
+        Ok(stored_order(conn)?
+            .into_iter()
+            .filter(|id| self.producers.contains_key(id))
+            .collect())
+    }
+
+    /// Save a permutation of the available producers, preserving unavailable entries.
+    pub fn save_order(&self, conn: &mut Connection, ids: &[String]) -> Result<()> {
+        let unique: std::collections::BTreeSet<_> = ids.iter().collect();
+        if !unique.into_iter().eq(self.producers.keys()) || ids.len() != self.producers.len() {
+            return Err(anyhow!("order must include each available producer once"));
+        }
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut order = stored_order(&tx)?;
+        let mut reordered = ids.iter();
+        for id in &mut order {
+            if self.producers.contains_key(id) {
+                *id = reordered.next().expect("available producer count").clone();
+            }
+        }
+        if reordered.next().is_some() {
+            return Err(anyhow!(
+                "producer registry changed; reopen producer selection"
+            ));
+        }
+        tx.execute("DELETE FROM producer_order", [])?;
+        {
+            let mut insert =
+                tx.prepare("INSERT INTO producer_order (producer_id, position) VALUES (?1, ?2)")?;
+            for (position, id) in order.iter().enumerate() {
+                insert.execute(params![id, position])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn configuration(&self, conn: &Connection, id: &str) -> Result<ProducerConfig> {
         self.get(id)?;
         let enabled =
@@ -178,7 +217,17 @@ impl Registry {
     }
 }
 
-impl PluginManager {
+fn stored_order(conn: &Connection) -> Result<Vec<String>> {
+    let mut statement = conn.prepare(
+        "SELECT p.id FROM producers p LEFT JOIN producer_order o ON o.producer_id=p.id
+         ORDER BY o.position IS NULL, o.position, p.id",
+    )?;
+    Ok(statement
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+impl ProducerManager {
     pub fn refresh(&self, conn: &Connection) -> Registry {
         let mut registry = Registry::default();
         for root in std::iter::once(&self.installed).chain(&self.built_in) {

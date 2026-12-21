@@ -20,7 +20,7 @@ printf '%s' '{"protocol_version":1,"payload":{"type":"describe"}}' |
   target/debug/artist-tag-producer
 ```
 
-The application-side API is `tagwise_plugin_manager::ExecutableProducer`.
+The application-side API is `tagwise_producer_manager::ExecutableProducer`.
 Use `load` with the path to the executable, `metadata` to read its argument
 schema, and `run` with a registered, synchronized library and a unique batch ID.
 `run` returns the pending batch, structured diagnostics, and captured stderr.

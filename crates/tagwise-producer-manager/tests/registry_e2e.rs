@@ -1,6 +1,6 @@
 use std::{fs, path::Path};
 
-use tagwise_plugin_manager::{PluginManager, ProducerConfig};
+use tagwise_producer_manager::{ProducerManager, ProducerConfig};
 use tagwise_plugin_protocol::ArgumentValue;
 
 fn project(path: &Path) {
@@ -35,7 +35,7 @@ fn cargo_discovery_cache_execution_and_removal() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let builtin = root.join("builtin");
-    let mut manager = PluginManager {
+    let mut manager = ProducerManager {
         installed: root.join("plugins"),
         built_in: vec![builtin.clone()],
         builds: root.join("builds"),

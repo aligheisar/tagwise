@@ -640,22 +640,33 @@ pub fn execute_prepared_batch(
     batch: &mut tagwise_core::OperationBatch,
     created_at: &str,
 ) -> Result<(), ExecuteError> {
+    execute_prepared_batch_with_progress(conn, batch, created_at, |_| {})
+}
+
+/// Apply notifications follow the durable intent and result records.
+pub enum ApplyEvent<'a> {
+    Started(&'a Operation),
+    Recorded {
+        operation: &'a Operation,
+        detail: &'a str,
+    },
+}
+
+pub fn execute_prepared_batch_with_progress(
+    conn: &mut rusqlite::Connection,
+    batch: &mut tagwise_core::OperationBatch,
+    created_at: &str,
+    mut progress: impl FnMut(ApplyEvent<'_>),
+) -> Result<(), ExecuteError> {
     use tagwise_core::{BatchStatus, ExecutionStatus};
-    if created_at.trim().is_empty()
-        || batch.status != BatchStatus::Prepared
-        || !batch
-            .operations
-            .iter()
-            .any(|op| op.review == ReviewStatus::Accepted)
-        || tagwise_database::operation_store::load(conn, &batch.id)?.as_ref() != Some(batch)
-    {
-        return Err(ExecuteError::Invalid(
-            "batch must match a persisted, untouched prepared batch".into(),
-        ));
+    if created_at.trim().is_empty() {
+        return Err(ExecuteError::Invalid("execution time is empty".into()));
     }
     let root_guard = registered_guard(conn, &batch.library_id)?;
     #[cfg(target_os = "linux")]
     let _library_lock = lock_library(&root_guard)?;
+    tagwise_database::operation_store::claim_prepared(conn, batch)?;
+    batch.status = BatchStatus::Applying;
     let mut blocked_paths: Vec<PathBuf> = Vec::new();
     let mut blocked_files = std::collections::HashSet::new();
     for op in &mut batch.operations {
@@ -663,7 +674,7 @@ pub fn execute_prepared_batch(
             continue;
         }
         tagwise_database::operation_store::begin(conn, &batch.id, op)?;
-        batch.status = BatchStatus::Applying;
+        progress(ApplyEvent::Started(op));
         let paths = operation_paths(op);
         let identities = operation_file_identities(&root_guard.path, &paths);
         let blocked = paths_overlap(&paths, &blocked_paths)
@@ -699,6 +710,10 @@ pub fn execute_prepared_batch(
                         "{message}; could not persist uncertain result: {error}"
                     )));
                 }
+                progress(ApplyEvent::Recorded {
+                    operation: op,
+                    detail: &message,
+                });
                 return Err(ExecuteError::Uncertain(message));
             }
             Err(error) => {
@@ -725,12 +740,21 @@ pub fn execute_prepared_batch(
                 .is_err()
                 {
                     op.execution = ExecutionStatus::Applying;
+                } else {
+                    progress(ApplyEvent::Recorded {
+                        operation: op,
+                        detail: &message,
+                    });
                 }
                 return Err(ExecuteError::Uncertain(message));
             }
             op.execution = ExecutionStatus::Applying;
             return Err(error.into());
         }
+        progress(ApplyEvent::Recorded {
+            operation: op,
+            detail: &detail,
+        });
     }
     batch.status = tagwise_database::operation_store::finish(conn, &batch.id)?;
     Ok(())
@@ -763,6 +787,20 @@ fn registered_guard(
         }
     }
     Ok(guard)
+}
+
+/// Check the exact proposal under review without refreshing its expected state.
+pub fn validate_review(
+    conn: &mut rusqlite::Connection,
+    operation: &Operation,
+) -> Result<(), ValidationError> {
+    let guard = registered_guard(conn, &operation.library_id)
+        .map_err(|error| ValidationError::Invalid(error.to_string()))?;
+    let mut candidate = operation.clone();
+    candidate.review = ReviewStatus::Accepted;
+    validate(&guard.path, &operation.library_id, &candidate)?;
+    guard.check()?;
+    Ok(())
 }
 
 fn paths_overlap(paths: &[PathBuf], blocked: &[PathBuf]) -> bool {

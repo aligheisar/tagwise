@@ -9,7 +9,7 @@ publish = false
 tagwise-sdk = { path = "../../crates/tagwise-sdk" }
 
 [dev-dependencies]
-tagwise-plugin-manager = { path = "../../crates/tagwise-plugin-manager" }
+tagwise-producer-manager = { path = "../../crates/tagwise-producer-manager" }
 tagwise-database = { path = "../../crates/tagwise-database" }
 tagwise-operations = { path = "../../crates/tagwise-operations" }
 tagwise-core = { path = "../../crates/tagwise-core" }

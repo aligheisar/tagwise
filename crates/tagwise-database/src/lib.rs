@@ -808,6 +808,21 @@ pub mod operation_store {
         pub created_at: String,
     }
 
+    pub fn recorded_batches(
+        conn: &Connection,
+        library_id: &str,
+    ) -> Result<Vec<(String, String, String)>> {
+        let mut statement = conn.prepare(
+            "SELECT id,state,created_at FROM operation_batches WHERE library_id=?1
+             AND state!='prepared' ORDER BY rowid DESC",
+        )?;
+        Ok(statement
+            .query_map([library_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Return a batch's events in insertion order, including events for
     /// operations that did not succeed. An unknown batch has no events.
     pub fn history(conn: &Connection, batch_id: &str) -> Result<Vec<HistoryEvent>> {
@@ -985,6 +1000,82 @@ pub mod operation_store {
             .validate()
             .map_err(|e| DatabaseError::Invalid(e.into()))?;
         Ok(Some(batch))
+    }
+
+    pub fn prepared_batches(conn: &Connection, library_id: &str) -> Result<Vec<String>> {
+        let mut statement = conn.prepare(
+            "SELECT id FROM operation_batches WHERE library_id=?1 AND state='prepared' ORDER BY rowid DESC",
+        )?;
+        Ok(statement
+            .query_map([library_id], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Save a review decision or edit only if the stored proposal is still the one reviewed.
+    pub fn save_review(
+        conn: &Connection,
+        batch_id: &str,
+        original: &Operation,
+        kind: tagwise_core::OperationKind,
+        review: tagwise_core::ReviewStatus,
+    ) -> Result<Operation> {
+        if original.execution != ExecutionStatus::Pending {
+            return Err(DatabaseError::Invalid(
+                "operation is no longer pending".into(),
+            ));
+        }
+        let mut updated = original.clone();
+        updated.kind = kind;
+        updated.review = review;
+        updated
+            .validate()
+            .map_err(|error| DatabaseError::Invalid(error.into()))?;
+        let changed = conn.execute(
+            "UPDATE operations SET operation_json=?1, review_status=?2
+             WHERE id=?3 AND batch_id=?4 AND json(operation_json)=json(?5) AND execution_status='pending'
+               AND EXISTS (SELECT 1 FROM operation_batches b JOIN libraries l ON l.id=b.library_id
+                           WHERE b.id=?4 AND b.state='prepared' AND l.active=1)
+               AND (?6 OR NOT EXISTS (SELECT 1 FROM operation_undos WHERE inverse_id=?3))",
+            params![json(&updated)?, status(&updated.review)?, original.id, batch_id,
+                    json(original)?, original.kind == updated.kind],
+        )?;
+        if changed != 1 {
+            return Err(DatabaseError::Invalid(
+                "operation changed or cannot be edited; reopen review".into(),
+            ));
+        }
+        Ok(updated)
+    }
+
+    /// Freeze the reviewed batch before any operation starts. Review writers
+    /// and competing executors cannot change the confirmed selection afterward.
+    pub fn claim_prepared(conn: &mut Connection, batch: &OperationBatch) -> Result<()> {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if batch.status != BatchStatus::Prepared
+            || !batch
+                .operations
+                .iter()
+                .any(|op| op.review == tagwise_core::ReviewStatus::Accepted)
+            || batch
+                .operations
+                .iter()
+                .any(|op| op.execution != ExecutionStatus::Pending)
+            || load(&tx, &batch.id)?.as_ref() != Some(batch)
+        {
+            return Err(DatabaseError::Invalid(
+                "batch changed after review or is no longer prepared".into(),
+            ));
+        }
+        let changed = tx.execute(
+            "UPDATE operation_batches SET state='applying' WHERE id=?1
+             AND EXISTS (SELECT 1 FROM libraries WHERE id=?2 AND active=1)",
+            params![batch.id, batch.library_id],
+        )?;
+        if changed != 1 {
+            return Err(DatabaseError::Invalid("library is not registered".into()));
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Persist intent before touching the filesystem. An applying operation
