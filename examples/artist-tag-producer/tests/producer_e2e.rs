@@ -2,7 +2,7 @@
 
 use std::{fs, path::PathBuf};
 use tagwise_core::{BatchStatus, ReviewStatus};
-use tagwise_producer_manager::{Error, ProducerManager, ProducerConfig};
+use tagwise_producer_manager::{Error, ProducerConfig, ProducerManager};
 use tagwise_sdk::{ArgumentValue, Arguments};
 
 #[test]

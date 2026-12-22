@@ -337,8 +337,9 @@ fn review_edits_reject_stale_snapshots_and_started_batches() {
         operation_store::load(&conn, "batch")
             .unwrap()
             .unwrap()
-            .operations,
-        [accepted.clone()]
+            .operations
+            .as_slice(),
+        std::slice::from_ref(&accepted)
     );
     assert!(
         operation_store::save_review(&conn, "batch", &op, op.kind.clone(), ReviewStatus::Rejected)

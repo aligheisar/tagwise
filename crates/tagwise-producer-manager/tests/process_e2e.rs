@@ -6,8 +6,8 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use tagwise_producer_manager::{Error, ExecutableProducer};
 use tagwise_plugin_protocol::{Arguments, Error as ProtocolError};
+use tagwise_producer_manager::{Error, ExecutableProducer};
 
 fn script(dir: &Path, body: &str) -> PathBuf {
     let file = tempfile::NamedTempFile::new_in(dir).unwrap();
