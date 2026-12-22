@@ -36,44 +36,59 @@ combining it and then splitting can turn that one value into multiple values.
 ## Rust welcome screen
 
 Run `cargo run -p tagwise-tui --bin tagwise` to open the library picker,
-or append `-- ~/Music` to register and select that folder at startup.
+or append `-- ~/Music` to register, select, and scan that folder at startup.
 Tagwise remembers the selected library across launches.
 
 | Key | Action |
 | --- | --- |
 | Tab or a | Enter a library folder path |
 | ↑ / ↓ or k / j | Move through registered libraries |
-| Enter | Open the library overview for the typed folder or highlighted library |
+| Tab while typing | Complete the folder path |
+| Enter | Scan the typed folder or open the highlighted library |
+| Delete | Remove the highlighted library from the picker |
+| m | Import Bun library roots and refresh their indexes from disk |
+| ? | Show keyboard shortcuts |
 | p | Open producer selection |
 | Esc | Cancel folder entry, return from producer selection, or exit from the welcome screen |
 | q | Exit when no text field is active |
 
-The library overview lists indexed files and flags missing entries. Move with
-`↑`/`↓` or `j`/`k` to see file metadata in the inspector. Press `Esc` or
-`b` to return to the picker.
+The library overview displays indexed files in a folder tree and flags missing
+entries. Move with `↑`/`↓` or `j`/`k`. Use `h`/`l` or `←`/`→` to collapse
+and expand folders, or `Enter` to toggle a folder. Select a file to see its
+metadata in the inspector. Press `Esc` or `b` to return to the picker.
 
 Press `s` in the overview to scan the active library. The scan screen shows
-indexing activity and the result. Press `Enter` or `Esc` after the scan to
+indexing activity and the result. Press `Esc` during a scan to cancel it.
+Press `Enter` or `Esc` after the scan to
 return to the refreshed overview.
 
 Press `p` in the overview to open producer selection. Use `↑`/`↓` or
 `j`/`k` to browse, `Space` to toggle a producer, and uppercase `J`/`K`
 to move it down or up in the run order. Tagwise saves the enabled state
 and run order across launches. Use `i` to install a local Cargo project,
-`a` or `Enter` to configure the highlighted producer, or `r` to refresh discovery.
+`a` or `Enter` to configure the highlighted producer, `Delete` to remove an
+installed producer, or `r` to refresh discovery.
 Press `Esc` or `b` to go back.
 
 In producer configuration, use `Enter` or `Space` to edit a field and
 `←`/`→` to cycle a toggle or choice. Press `d` to restore a field's default
-or unset it if it has no default. Press `s` to validate and save the form,
-or `Esc` to discard the draft.
+or unset it if it has no default. Confirmed changes save immediately.
+Press `Esc` to cancel the current text or choice edit, or to go back.
 
-In Producers, press `g` to generate a review batch from the highlighted
-producer for the active library. Press `v` in the library overview to reopen
-prepared batches, and use `[` and `]` to switch between them.
+In Producers, press `x` to run enabled producers in their saved order. Each
+producer sees the tags and paths projected by the preceding producers. Use
+`X` to run the highlighted producer, including producers that propose
+directory changes. **Set Album Artist** takes the first artist using its
+selected separator characters, which default to comma and semicolon. Press `v` in the library overview to reopen
+prepared batches, and use `[` and `]` to switch between saved proposal batches for that library.
+Use `g`/`G` to jump to the first or last item in a list.
 
-In review, use `Space` to accept a proposal or return it to pending, `r` to
-reject it, and `e` to edit its destination or metadata JSON. A successful edit
+Review displays folders, files, and their proposals in an expandable tree.
+Use `h`/`l` to collapse and expand branches. Use `Space` to accept or reset
+the selected branch or proposal, `r` to reject it, and `A`/`R` to accept or
+reject the selected folder or the focused item’s containing folder. Use `J`/`K` on a file to
+reorder it among its siblings. Use `e` on a proposal to edit its destination
+or edit tag fields and values individually. A successful edit
 returns the proposal to pending for another review. The inspector shows the
 proposed changes, with `PgUp`/`PgDn` to scroll. Decisions and edits are saved
 as you make them. Audio files are only changed by the apply workflow.
@@ -83,7 +98,7 @@ The apply screen shows recorded progress, conflicts, and failures. Conflicting
 files are skipped. When the run finishes, press `Enter` or `Esc` to return to
 the refreshed library overview.
 
-Press `h` in the library overview to browse recorded batches for that library.
+Press `H` in the library overview to browse recorded batches for that library.
 Press `Enter` to see a batch's operations and their recorded outcomes. In batch
 details, press `u` to undo the highlighted operation or `U` to undo the batch's
 remaining applied operations. Both actions require confirmation and record a new
@@ -91,8 +106,12 @@ batch. Rollback checks for conflicts before changing files.
 
 Press `,` from the library picker or overview to open Settings. Choose Fast or
 Verify content scan mode, and turn the workspace inspector on or off. Press
-`s` to save, `d` to restore defaults in the form, or `Esc` to leave without
-saving pending edits.
+`d` to restore defaults or `Esc` to go back. Changes save immediately.
+
+Rust also discovers Bun producer modules in the Bun configuration directory
+when Bun is installed. These modules run with Bun and can propose tag edits
+or file renames. The TUI writes its log to
+`${XDG_CACHE_HOME:-~/.cache}/tagwise/logs/tagwise.log`.
 
 ## Configuration
 
@@ -102,9 +121,9 @@ All settings are optional and can be set as environment variables:
 | --- | --- | --- |
 | `XDG_CACHE_HOME` | `~/.cache` | Base directory for cached library scans. Tagwise stores its data in `tagwise/libraries` beneath this path. |
 | `XDG_CONFIG_HOME` | `~/.config` | Base directory for user configuration. User producers are loaded from `tagwise/producers` beneath this path. |
-| `TAGWISE_FILESYSTEM_CONCURRENCY` | `32` | Maximum filesystem entries checked concurrently while looking for library changes (1–256). |
-| `TAGWISE_TAG_WRITE_CONCURRENCY` | `8` | Maximum parallel tag writes within a batch (1–256). |
-| `TAGWISE_TAG_WRITE_BATCH_SIZE` | `128` | Number of tag updates submitted in one batch (1–4096). |
+| `TAGWISE_FILESYSTEM_CONCURRENCY` | `32` | Maximum concurrent file checks in Bun or metadata reads during Rust scans (1–256). |
+| `TAGWISE_TAG_WRITE_CONCURRENCY` | `8` | Maximum parallel tag writes within a batch (1–256). Rust runs independent tag writes concurrently. |
+| `TAGWISE_TAG_WRITE_BATCH_SIZE` | `128` | Maximum size of a tag write batch (1–4096). |
 
 Cache files are written atomically with owner-only permissions. Remove an
 individual cache with `bun run src/main.ts cache purge <folder>`, or clear all

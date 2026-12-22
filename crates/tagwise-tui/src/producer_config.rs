@@ -12,6 +12,7 @@ pub struct Config {
     pub values: BTreeMap<String, ArgumentValue>,
     cursor: usize,
     input: Option<String>,
+    choices: Option<(usize, Vec<String>)>,
     pub error: Option<String>,
 }
 
@@ -30,12 +31,13 @@ impl Config {
             values,
             cursor: 0,
             input: None,
+            choices: None,
             error: None,
         }
     }
 
     pub fn editing(&self) -> bool {
-        self.input.is_some()
+        self.input.is_some() || self.choices.is_some()
     }
 
     fn value<'a>(&'a self, field: &'a ProducerArgument) -> Option<&'a ArgumentValue> {
@@ -43,14 +45,50 @@ impl Config {
     }
 
     pub fn shortcuts(&self) -> &'static str {
-        if self.editing() {
+        if self.choices.is_some() {
+            "↑↓ j/k Move  ·  Space Toggle  ·  Enter Confirm  ·  Esc Cancel edit"
+        } else if self.editing() {
             "Enter Set value  ·  Delete Clear text  ·  Esc Cancel edit"
         } else {
-            "↑↓ j/k Move  ·  Enter/Space Edit  ·  ←/→ Cycle  ·  d Reset  ·  s Save  ·  Esc Cancel"
+            "↑↓ j/k Move  ·  Enter/Space Edit  ·  ←/→ Cycle  ·  d Reset  ·  Esc Back"
         }
     }
 
     pub fn key(&mut self, key: KeyCode) {
+        if let Some((cursor, values)) = &mut self.choices {
+            let field = &self.fields[self.cursor];
+            let ArgumentKind::MultiSelect { choices } = &field.kind else {
+                unreachable!()
+            };
+            if let Some(position) = crate::list::edge(key, choices.len()) {
+                *cursor = position;
+                return;
+            }
+            match key {
+                KeyCode::Up | KeyCode::Char('k') => *cursor = cursor.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => {
+                    *cursor = (*cursor + 1).min(choices.len() - 1)
+                }
+                KeyCode::Char(' ') => {
+                    let choice = &choices[*cursor];
+                    if let Some(index) = values.iter().position(|value| value == choice) {
+                        values.remove(index);
+                    } else {
+                        values.push(choice.clone());
+                    }
+                }
+                KeyCode::Enter => {
+                    self.values.insert(
+                        field.name.clone(),
+                        ArgumentValue::MultiSelect(values.clone()),
+                    );
+                    self.choices = None;
+                }
+                KeyCode::Esc => self.choices = None,
+                _ => {}
+            }
+            return;
+        }
         if let Some(input) = &mut self.input {
             match key {
                 KeyCode::Esc => {
@@ -72,12 +110,29 @@ impl Config {
                         Err(error) => self.error = Some(error.to_string()),
                     }
                 }
-                KeyCode::Char(character) => input.push(character),
+                KeyCode::Char(character)
+                    if match self.fields[self.cursor].kind {
+                        ArgumentKind::Integer { .. } => {
+                            character.is_ascii_digit() || (character == '-' && input.is_empty())
+                        }
+                        ArgumentKind::Number => {
+                            character.is_ascii_digit()
+                                || matches!(character, '.' | '-' | '+' | 'e' | 'E')
+                        }
+                        _ => true,
+                    } =>
+                {
+                    input.push(character)
+                }
                 _ => {}
             }
             return;
         }
 
+        if let Some(position) = crate::list::edge(key, self.fields.len()) {
+            self.cursor = position;
+            return;
+        }
         match key {
             KeyCode::Up | KeyCode::Char('k') => self.cursor = self.cursor.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') => {
@@ -116,6 +171,17 @@ impl Config {
                         };
                         ArgumentValue::String(choices[index].clone())
                     }
+                    ArgumentKind::MultiSelect { .. } => {
+                        if matches!(key, KeyCode::Enter | KeyCode::Char(' ')) {
+                            let values = match current {
+                                Some(ArgumentValue::MultiSelect(values)) => values.clone(),
+                                _ => Vec::new(),
+                            };
+                            self.choices = Some((0, values));
+                            self.error = None;
+                        }
+                        return;
+                    }
                     _ => {
                         if matches!(key, KeyCode::Enter | KeyCode::Char(' ')) {
                             self.input = Some(current.map(display_value).unwrap_or_default());
@@ -135,6 +201,20 @@ impl Config {
         let mut lines = vec![self.title.escape_debug().to_string()];
         if let Some(error) = &self.error {
             lines.push(error.escape_debug().to_string());
+        }
+        if let Some((cursor, values)) = &self.choices {
+            let field = &self.fields[self.cursor];
+            let ArgumentKind::MultiSelect { choices } = &field.kind else {
+                unreachable!()
+            };
+            let count = usize::from(height).saturating_sub(lines.len()).max(1);
+            let start = (cursor + 1).saturating_sub(count);
+            for (index, choice) in choices.iter().enumerate().skip(start).take(count) {
+                let marker = if index == *cursor { ">" } else { " " };
+                let checked = if values.contains(choice) { "x" } else { " " };
+                lines.push(format!("{marker} [{checked}] {}", choice.escape_debug()));
+            }
+            return Text::from(lines.join("\n"));
         }
         if let Some(input) = &self.input {
             let field = &self.fields[self.cursor];
@@ -170,6 +250,7 @@ impl Config {
             return Text::default();
         };
         let kind = match &field.kind {
+            ArgumentKind::Number => "Number".into(),
             ArgumentKind::Boolean => "Boolean · toggle with Space".into(),
             ArgumentKind::Integer { min, max } => {
                 let min = min.map_or_else(|| "none".into(), |value| value.to_string());
@@ -180,6 +261,7 @@ impl Config {
                 choices: Some(choices),
             } => format!("Choices: {}", choices.join(", ").escape_debug()),
             ArgumentKind::String { choices: None } => "Text".into(),
+            ArgumentKind::MultiSelect { .. } => "Multiple choices".into(),
         };
         let required = if field.required {
             "Required"
@@ -197,13 +279,18 @@ impl Config {
 fn display_value(value: &ArgumentValue) -> String {
     match value {
         ArgumentValue::Boolean(value) => value.to_string(),
+        ArgumentValue::Number(value) => value.to_string(),
         ArgumentValue::Integer(value) => value.to_string(),
         ArgumentValue::String(value) => value.clone(),
+        ArgumentValue::MultiSelect(values) => format!("{values:?}"),
     }
 }
 
 fn parse(field: &ProducerArgument, input: &str) -> Result<ArgumentValue> {
     let value = match field.kind {
+        ArgumentKind::Number => {
+            ArgumentValue::Number(serde_json::from_str(input.trim()).context("Enter a number")?)
+        }
         ArgumentKind::Integer { .. } => {
             ArgumentValue::Integer(input.trim().parse().context("Enter a whole number")?)
         }

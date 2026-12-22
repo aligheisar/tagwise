@@ -1,0 +1,107 @@
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
+
+#[derive(Default)]
+pub struct Tree<T> {
+    nodes: Vec<Node<T>>,
+    folders: HashMap<String, usize>,
+    roots: Vec<usize>,
+}
+
+enum Node<T> {
+    Folder { path: String, children: Vec<usize> },
+    File(T),
+}
+
+pub enum Entry<'a, T> {
+    Folder(&'a str),
+    File(&'a T),
+}
+
+impl<T> Tree<T> {
+    pub fn push(&mut self, path: &str, file: T) {
+        let directory = Path::new(path)
+            .parent()
+            .and_then(Path::to_str)
+            .unwrap_or_default();
+        let parent = self.folder(directory);
+        let index = self.nodes.len();
+        self.nodes.push(Node::File(file));
+        self.attach(parent, index);
+    }
+
+    fn folder(&mut self, path: &str) -> Option<usize> {
+        if path.is_empty() {
+            return None;
+        }
+        if let Some(&index) = self.folders.get(path) {
+            return Some(index);
+        }
+        let parent = self.folder(
+            Path::new(path)
+                .parent()
+                .and_then(Path::to_str)
+                .unwrap_or_default(),
+        );
+        let index = self.nodes.len();
+        self.nodes.push(Node::Folder {
+            path: path.into(),
+            children: Vec::new(),
+        });
+        self.folders.insert(path.into(), index);
+        self.attach(parent, index);
+        Some(index)
+    }
+
+    fn attach(&mut self, parent: Option<usize>, child: usize) {
+        if let Some(parent) = parent {
+            let Node::Folder { children, .. } = &mut self.nodes[parent] else {
+                unreachable!()
+            };
+            children.push(child);
+        } else {
+            self.roots.push(child);
+        }
+    }
+
+    pub fn visit<'a>(
+        &'a self,
+        collapsed: &HashSet<String>,
+        mut visit: impl FnMut(usize, Entry<'a, T>),
+    ) {
+        let mut stack: Vec<_> = self.roots.iter().rev().map(|&index| (index, 0)).collect();
+        while let Some((index, depth)) = stack.pop() {
+            match &self.nodes[index] {
+                Node::Folder { path, children } => {
+                    visit(depth, Entry::Folder(path));
+                    if !collapsed.contains(path) {
+                        stack.extend(children.iter().rev().map(|&child| (child, depth + 1)));
+                    }
+                }
+                Node::File(file) => visit(depth, Entry::File(file)),
+            }
+        }
+    }
+}
+
+pub fn navigation_key(key: crossterm::event::KeyCode) -> crossterm::event::KeyCode {
+    use crossterm::event::KeyCode;
+    match key {
+        KeyCode::Char('h') => KeyCode::Left,
+        KeyCode::Char('l') => KeyCode::Right,
+        key => key,
+    }
+}
+
+pub fn name(path: &str) -> &str {
+    Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(path)
+}
+
+pub fn branch(collapsed: bool) -> char {
+    if collapsed { '▸' } else { '▾' }
+}

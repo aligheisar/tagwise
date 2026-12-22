@@ -13,6 +13,8 @@ pub enum DatabaseError {
     NewerSchema { found: i64, supported: i64 },
     #[error("filesystem error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("scan cancelled")]
+    ScanCancelled,
     #[error("{0}")]
     Invalid(String),
 }
@@ -248,6 +250,23 @@ pub struct RegisteredLibrary {
     pub created_at: String,
 }
 
+pub fn active_library(conn: &Connection, id: &str) -> Result<Option<RegisteredLibrary>> {
+    Ok(conn
+        .query_row(
+            "SELECT id,name,root_path,created_at FROM libraries WHERE id=?1 AND active=1",
+            [id],
+            |r| {
+                Ok(RegisteredLibrary {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    root: r.get(2)?,
+                    created_at: r.get(3)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
 /// Application service for registration, selection and filesystem discovery.
 pub struct LibraryService<'a> {
     conn: &'a mut Connection,
@@ -315,6 +334,13 @@ impl<'a> LibraryService<'a> {
 
     /// Open an existing directory, registering or restoring it when needed.
     pub fn open_folder(&mut self, path: &Path) -> Result<RegisteredLibrary> {
+        let library = self.register_folder(path)?;
+        self.select(&library.id)?;
+        Ok(library)
+    }
+
+    /// Register a folder without changing the user’s selected library.
+    pub fn register_folder(&mut self, path: &Path) -> Result<RegisteredLibrary> {
         let root = tagwise_filesystem::normalize_root(path)?;
         let root_text = root
             .to_str()
@@ -330,7 +356,6 @@ impl<'a> LibraryService<'a> {
         let (id, name) = match existing {
             Some((id, name)) => {
                 if let Some(library) = self.get(&id)? {
-                    self.select(&id)?;
                     return Ok(library);
                 }
                 (id, name)
@@ -351,9 +376,7 @@ impl<'a> LibraryService<'a> {
                 .query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", [], |row| {
                     row.get(0)
                 })?;
-        let library = self.register(&id, &name, &root, &timestamp)?;
-        self.select(&id)?;
-        Ok(library)
+        self.register(&id, &name, &root, &timestamp)
     }
 
     pub fn list(&self) -> Result<Vec<RegisteredLibrary>> {
@@ -372,21 +395,7 @@ impl<'a> LibraryService<'a> {
     }
 
     pub fn get(&self, id: &str) -> Result<Option<RegisteredLibrary>> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT id,name,root_path,created_at FROM libraries WHERE id=?1 AND active=1",
-                [id],
-                |r| {
-                    Ok(RegisteredLibrary {
-                        id: r.get(0)?,
-                        name: r.get(1)?,
-                        root: r.get(2)?,
-                        created_at: r.get(3)?,
-                    })
-                },
-            )
-            .optional()?)
+        active_library(self.conn, id)
     }
 
     /// Select an active library and persist the choice across restarts.
@@ -560,10 +569,10 @@ pub enum SyncEvent {
 pub fn synchronize(
     conn: &mut Connection,
     library_id: &str,
-    metadata: &impl tagwise_metadata::MetadataStore,
-    mut event: impl FnMut(SyncEvent),
+    metadata: &(impl tagwise_metadata::MetadataStore + Sync),
+    event: impl FnMut(SyncEvent),
 ) -> Result<()> {
-    synchronize_with_mode(conn, library_id, metadata, SyncMode::Fast, &mut event)
+    synchronize_with_mode(conn, library_id, metadata, SyncMode::Fast, event)
 }
 
 /// Select whether unchanged attributes are trusted or content is rehashed.
@@ -573,33 +582,140 @@ pub enum SyncMode {
     VerifyContent,
 }
 
-/// Synchronize with optional full content verification.
 pub fn synchronize_with_mode(
     conn: &mut Connection,
     library_id: &str,
-    metadata: &impl tagwise_metadata::MetadataStore,
+    metadata: &(impl tagwise_metadata::MetadataStore + Sync),
     mode: SyncMode,
+    event: impl FnMut(SyncEvent),
+) -> Result<()> {
+    synchronize_cancellable(conn, library_id, metadata, mode, 1, || false, event)
+}
+
+pub fn synchronize_cancellable(
+    conn: &mut Connection,
+    library_id: &str,
+    metadata: &(impl tagwise_metadata::MetadataStore + Sync),
+    mode: SyncMode,
+    concurrency: usize,
+    cancelled: impl Fn() -> bool + Sync,
     mut event: impl FnMut(SyncEvent),
 ) -> Result<()> {
-    let result = synchronize_inner(conn, library_id, metadata, mode, &mut event);
+    let result = synchronize_inner(
+        conn,
+        library_id,
+        metadata,
+        mode,
+        concurrency,
+        &cancelled,
+        &mut event,
+    );
     if let Err(error) = &result {
         event(SyncEvent::Error(error.to_string()));
     }
     result
 }
 
+struct ScanInput<'a> {
+    file: &'a tagwise_filesystem::DiscoveredFile,
+    path: &'a str,
+    id: Option<String>,
+    size: i64,
+    modified: String,
+    current_hash: Option<String>,
+}
+
+fn scan_input<'a>(
+    tx: &Transaction<'_>,
+    root: &Path,
+    library_id: &str,
+    file: &'a tagwise_filesystem::DiscoveredFile,
+) -> Result<ScanInput<'a>> {
+    let path = file
+        .path
+        .strip_prefix(root)
+        .ok()
+        .and_then(Path::to_str)
+        .ok_or_else(|| DatabaseError::Invalid("file path must be relative and UTF-8".into()))?;
+    let size = i64::try_from(file.size)
+        .map_err(|_| DatabaseError::Invalid("file size exceeds SQLite integer range".into()))?;
+    let modified = unix_nanos(file.modified)?.to_string();
+    tx.execute("INSERT INTO sync_seen(path) VALUES (?1)", [path])?;
+    let current: Option<(String, Option<String>)> = tx.query_row(
+        "SELECT f.id, CASE WHEN f.size=?3 AND f.modified_at=?4 AND m.file_id IS NOT NULL THEN h.content_hash END
+         FROM files f LEFT JOIN file_metadata m ON m.file_id=f.id
+         LEFT JOIN file_content_hashes h ON h.file_id=f.id WHERE f.library_id=?1 AND f.path=?2",
+        params![library_id,path,size,modified], |r| Ok((r.get(0)?,r.get(1)?)),
+    ).optional()?;
+    let (id, current_hash) = match current {
+        Some((id, hash)) => (Some(id), hash),
+        None => (None, None),
+    };
+    Ok(ScanInput {
+        file,
+        path,
+        id,
+        size,
+        modified,
+        current_hash,
+    })
+}
+
+fn read_scan_input(
+    input: &ScanInput<'_>,
+    metadata: &impl tagwise_metadata::MetadataStore,
+    mode: SyncMode,
+    cancelled: &impl Fn() -> bool,
+) -> Result<Option<(String, String)>> {
+    if cancelled() {
+        return Err(DatabaseError::ScanCancelled);
+    }
+    let file = input.file;
+    if input.current_hash.is_some() && mode == SyncMode::Fast {
+        ensure_unchanged(file, &std::fs::symlink_metadata(&file.path)?)?;
+        return Ok(None);
+    }
+    let before = hash_file(&file.path)?;
+    if input.current_hash.as_ref() == Some(&before) {
+        ensure_unchanged(file, &std::fs::symlink_metadata(&file.path)?)?;
+        return Ok(None);
+    }
+    if cancelled() {
+        return Err(DatabaseError::ScanCancelled);
+    }
+    let snapshot = metadata.read(&file.path).map_err(|e| {
+        DatabaseError::Invalid(format!(
+            "metadata read failed at {}: {e}",
+            file.path.display()
+        ))
+    })?;
+    let after = hash_file(&file.path)?;
+    ensure_unchanged(file, &std::fs::symlink_metadata(&file.path)?)?;
+    if before != after {
+        return Err(DatabaseError::Invalid(format!(
+            "file changed during scan: {}",
+            file.path.display()
+        )));
+    }
+    let json =
+        serde_json::to_string(&snapshot).map_err(|e| DatabaseError::Invalid(e.to_string()))?;
+    Ok(Some((json, after)))
+}
+
 fn synchronize_inner(
     conn: &mut Connection,
     library_id: &str,
-    metadata: &impl tagwise_metadata::MetadataStore,
+    metadata: &(impl tagwise_metadata::MetadataStore + Sync),
     mode: SyncMode,
+    concurrency: usize,
+    cancelled: &(impl Fn() -> bool + Sync),
     event: &mut impl FnMut(SyncEvent),
 ) -> Result<()> {
-    let library = LibraryService::new(conn)
-        .get(library_id)?
+    let library = active_library(conn, library_id)?
         .ok_or_else(|| DatabaseError::Invalid("library is not registered".into()))?;
     let root = Path::new(&library.root);
-    let scan = tagwise_filesystem::scan(root)?;
+    let scan = tagwise_filesystem::scan_cancellable(root, cancelled)?
+        .ok_or(DatabaseError::ScanCancelled)?;
     if let Some(error) = scan.errors.first() {
         return Err(DatabaseError::Invalid(format!(
             "scan failed at {}: {}",
@@ -608,81 +724,73 @@ fn synchronize_inner(
         )));
     }
     event(SyncEvent::Discovered(scan.files.len()));
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     tx.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS sync_seen(path TEXT PRIMARY KEY); DELETE FROM sync_seen;",
     )?;
     let mut indexed = 0;
     let mut unchanged = 0;
-    for file in scan.files {
-        let relative = file
-            .path
-            .strip_prefix(root)
-            .map_err(|e| DatabaseError::Invalid(e.to_string()))?;
-        let path = relative
-            .to_str()
-            .ok_or_else(|| DatabaseError::Invalid("file path must be UTF-8".into()))?;
-        let size = i64::try_from(file.size)
-            .map_err(|_| DatabaseError::Invalid("file size exceeds SQLite integer range".into()))?;
-        let modified = unix_nanos(file.modified)?.to_string();
-        tx.execute("INSERT INTO sync_seen(path) VALUES (?1)", [path])?;
-        type ExistingFile = (String, i64, Option<String>, bool, Option<String>);
-        let existing: Option<ExistingFile> = tx.query_row(
-            "SELECT f.id,f.size,f.modified_at, EXISTS(SELECT 1 FROM file_metadata m WHERE m.file_id=f.id), (SELECT content_hash FROM file_content_hashes h WHERE h.file_id=f.id) FROM files f WHERE f.library_id=?1 AND f.path=?2",
-            params![library_id,path], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
-        let mut verified_hash = None;
-        if let Some((id, old_size, old_modified, true, Some(old_hash))) = &existing
-            && *old_size == size
-            && old_modified.as_deref() == Some(modified.as_str())
-        {
-            let matches = if mode == SyncMode::Fast {
-                true
-            } else {
-                let hash = hash_file(&file.path)?;
-                let same = &hash == old_hash;
-                verified_hash = Some(hash);
-                same
-            };
-            if matches {
-                let after = std::fs::symlink_metadata(&file.path)?;
-                ensure_unchanged(&file, &after)?;
+    for files in scan.files.chunks(concurrency.clamp(1, 256)) {
+        if cancelled() {
+            return Err(DatabaseError::ScanCancelled);
+        }
+        let inputs = files
+            .iter()
+            .map(|file| scan_input(&tx, root, library_id, file))
+            .collect::<Result<Vec<_>>>()?;
+        for input in &inputs {
+            if mode == SyncMode::VerifyContent || input.current_hash.is_none() {
+                event(SyncEvent::Reading(input.file.path.clone()));
+            }
+        }
+        let results = if let [input] = inputs.as_slice() {
+            vec![read_scan_input(input, metadata, mode, cancelled)?]
+        } else {
+            std::thread::scope(|scope| {
+                let jobs = inputs
+                    .iter()
+                    .map(|input| {
+                        std::thread::Builder::new().spawn_scoped(scope, move || {
+                            read_scan_input(input, metadata, mode, cancelled)
+                        })
+                    })
+                    .collect::<std::io::Result<Vec<_>>>()?;
+                jobs.into_iter()
+                    .map(|job| {
+                        job.join().map_err(|_| {
+                            DatabaseError::Invalid("scan reader stopped unexpectedly".into())
+                        })?
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })?
+        };
+        for (input, result) in inputs.into_iter().zip(results) {
+            let ScanInput {
+                path,
+                id,
+                size,
+                modified,
+                ..
+            } = input;
+            let Some((json, hash)) = result else {
                 tx.execute("UPDATE files SET missing=0 WHERE id=?1", [id])?;
                 unchanged += 1;
                 continue;
-            }
+            };
+            let id = match id {
+                Some(id) => id,
+                None => tx.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?,
+            };
+            tx.execute("INSERT INTO files(id,library_id,path,size,modified_at,missing) VALUES (?1,?2,?3,?4,?5,0) ON CONFLICT(id) DO UPDATE SET size=excluded.size,modified_at=excluded.modified_at,missing=0", params![id,library_id,path,size,modified])?;
+            tx.execute("INSERT INTO file_metadata(file_id,snapshot_json,captured_at) VALUES (?1,?2,datetime('now')) ON CONFLICT(file_id) DO UPDATE SET snapshot_json=excluded.snapshot_json,captured_at=excluded.captured_at", params![id,json])?;
+            tx.execute("INSERT INTO file_content_hashes(file_id,content_hash) VALUES (?1,?2) ON CONFLICT(file_id) DO UPDATE SET content_hash=excluded.content_hash", params![id,hash])?;
+            indexed += 1;
         }
-        let before_hash = match verified_hash {
-            Some(hash) => hash,
-            None => hash_file(&file.path)?,
-        };
-        event(SyncEvent::Reading(file.path.clone()));
-        let snapshot = metadata.read(&file.path).map_err(|e| {
-            DatabaseError::Invalid(format!(
-                "metadata read failed at {}: {e}",
-                file.path.display()
-            ))
-        })?;
-        let after_hash = hash_file(&file.path)?;
-        let after = std::fs::symlink_metadata(&file.path)?;
-        ensure_unchanged(&file, &after)?;
-        if before_hash != after_hash {
-            return Err(DatabaseError::Invalid(format!(
-                "file changed during scan: {}",
-                file.path.display()
-            )));
-        }
-        let json =
-            serde_json::to_string(&snapshot).map_err(|e| DatabaseError::Invalid(e.to_string()))?;
-        let id = match existing {
-            Some((id, _, _, _, _)) => id,
-            None => tx.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?,
-        };
-        tx.execute("INSERT INTO files(id,library_id,path,size,modified_at,missing) VALUES (?1,?2,?3,?4,?5,0) ON CONFLICT(id) DO UPDATE SET size=excluded.size,modified_at=excluded.modified_at,missing=0", params![id,library_id,path,size,modified])?;
-        tx.execute("INSERT INTO file_metadata(file_id,snapshot_json,captured_at) VALUES (?1,?2,datetime('now')) ON CONFLICT(file_id) DO UPDATE SET snapshot_json=excluded.snapshot_json,captured_at=excluded.captured_at", params![id,json])?;
-        tx.execute("INSERT INTO file_content_hashes(file_id,content_hash) VALUES (?1,?2) ON CONFLICT(file_id) DO UPDATE SET content_hash=excluded.content_hash", params![id,after_hash])?;
-        indexed += 1;
     }
     let missing = tx.execute("UPDATE files SET missing=1 WHERE library_id=?1 AND missing=0 AND path NOT IN (SELECT path FROM sync_seen)", [library_id])?;
+    if cancelled() {
+        return Err(DatabaseError::ScanCancelled);
+    }
     tx.commit()?;
     event(SyncEvent::Finished {
         indexed,
@@ -922,13 +1030,41 @@ pub mod operation_store {
                 created_at
             ],
         )?;
+        let linked: std::collections::HashSet<_> = undo_links
+            .iter()
+            .map(|(inverse, _)| inverse.as_str())
+            .collect();
+        let mut inverse_paths = std::collections::HashMap::<&str, &str>::new();
         for op in &batch.operations {
             if let Some(file_id) = &op.file_id {
-                let belongs: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM files WHERE id=?1 AND library_id=?2 AND path=?3 AND missing=0)", params![file_id,batch.library_id,op.target], |r| r.get(0))?;
-                if !belongs {
+                let current: Option<String> = tx
+                    .query_row(
+                        "SELECT path FROM files WHERE id=?1 AND library_id=?2 AND missing=0",
+                        params![file_id, batch.library_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let is_inverse = linked.contains(op.id.as_str());
+                let expected_path = if is_inverse {
+                    inverse_paths
+                        .get(file_id.as_str())
+                        .copied()
+                        .or(current.as_deref())
+                } else {
+                    current.as_deref()
+                };
+                if expected_path != Some(op.target.as_str()) {
                     return Err(DatabaseError::Invalid(
                         "file reference does not match the operation target and library".into(),
                     ));
+                }
+                // A later inverse may target the path restored by this inverse.
+                if is_inverse
+                    && op.review == tagwise_core::ReviewStatus::Accepted
+                    && let tagwise_core::OperationKind::RenameFile { destination }
+                    | tagwise_core::OperationKind::MoveFile { destination } = &op.kind
+                {
+                    inverse_paths.insert(file_id, destination);
                 }
             }
             tx.execute("INSERT INTO operations(id,batch_id,file_id,producer_id,operation_json,review_status,execution_status) VALUES (?1,?2,?3,?4,?5,?6,?7)", params![op.id,batch.id,op.file_id,op.producer_id,json(op)?,status(&op.review)?,status(&op.execution)?])?;
@@ -1047,6 +1183,39 @@ pub mod operation_store {
         Ok(updated)
     }
 
+    /// Reorder a prepared batch after checking that its contents still match.
+    pub fn reorder_review(
+        conn: &mut Connection,
+        batch: &OperationBatch,
+        order: &[usize],
+    ) -> Result<()> {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if batch.status != BatchStatus::Prepared || load(&tx, &batch.id)?.as_ref() != Some(batch) {
+            return Err(DatabaseError::Invalid(
+                "batch changed; reopen review".into(),
+            ));
+        }
+        let unique: std::collections::BTreeSet<_> = order.iter().copied().collect();
+        if order.len() != batch.operations.len() || !unique.into_iter().eq(0..order.len()) {
+            return Err(DatabaseError::Invalid("invalid review order".into()));
+        }
+        let end: i64 =
+            tx.query_row("SELECT coalesce(max(rowid),0) FROM operations", [], |row| {
+                row.get(0)
+            })?;
+        for (offset, index) in order.iter().enumerate() {
+            let rowid = end.checked_add(offset as i64 + 1).ok_or_else(|| {
+                DatabaseError::Invalid("review order exceeds database limits".into())
+            })?;
+            tx.execute(
+                "UPDATE operations SET rowid=?1 WHERE id=?2 AND batch_id=?3",
+                params![rowid, batch.operations[*index].id, batch.id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Freeze the reviewed batch before any operation starts. Review writers
     /// and competing executors cannot change the confirmed selection afterward.
     pub fn claim_prepared(conn: &mut Connection, batch: &OperationBatch) -> Result<()> {
@@ -1081,6 +1250,24 @@ pub mod operation_store {
     /// Persist intent before touching the filesystem. An applying operation
     /// after restart must be reconciled, not automatically retried.
     pub fn begin(conn: &mut Connection, batch_id: &str, operation: &Operation) -> Result<()> {
+        begin_with_source(conn, batch_id, operation, operation)
+    }
+
+    /// Journal the effective source after an earlier operation in this batch.
+    pub fn begin_with_source(
+        conn: &mut Connection,
+        batch_id: &str,
+        original_proposal: &Operation,
+        operation: &Operation,
+    ) -> Result<()> {
+        let mut comparable = operation.clone();
+        comparable.target.clone_from(&original_proposal.target);
+        comparable.expected.clone_from(&original_proposal.expected);
+        if &comparable != original_proposal {
+            return Err(DatabaseError::Invalid(
+                "operation changed beyond its source".into(),
+            ));
+        }
         if operation.execution != ExecutionStatus::Pending
             || operation.review != tagwise_core::ReviewStatus::Accepted
         {
@@ -1094,7 +1281,7 @@ pub mod operation_store {
             &prior.ok_or_else(|| DatabaseError::Invalid("pending operation not found".into()))?,
         )
         .map_err(|e| DatabaseError::Invalid(e.to_string()))?;
-        if original != *operation {
+        if &original != original_proposal {
             return Err(DatabaseError::Invalid(
                 "operation differs from stored proposal".into(),
             ));
@@ -1170,7 +1357,7 @@ pub mod operation_store {
         {
             return Err(DatabaseError::Invalid("invalid staged operation".into()));
         }
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let prior: Option<String> = tx.query_row("SELECT operation_json FROM operations WHERE id=?1 AND batch_id=?2 AND execution_status='applying'", params![operation.id,batch_id], |r| r.get(0)).optional()?;
         let mut original: Operation = serde_json::from_str(
             &prior.ok_or_else(|| DatabaseError::Invalid("applying operation not found".into()))?,

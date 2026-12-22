@@ -5,6 +5,17 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tagwise_database::SyncMode;
 
+pub fn read_limit(name: &str, default: usize, maximum: usize) -> Result<usize> {
+    let Some(value) = std::env::var_os(name) else {
+        return Ok(default);
+    };
+    value
+        .to_str()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| (1..=maximum).contains(value))
+        .ok_or_else(|| anyhow::anyhow!("{name} must be an integer between 1 and {maximum}"))
+}
+
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Debug)]
 #[serde(default)]
 pub struct Preferences {
@@ -56,7 +67,7 @@ impl Preferences {
 }
 
 pub struct Settings {
-    draft: Preferences,
+    current: Preferences,
     cursor: usize,
     message: Option<String>,
 }
@@ -64,46 +75,54 @@ pub struct Settings {
 impl Settings {
     pub fn new(preferences: Preferences, message: Option<String>) -> Self {
         Self {
-            draft: preferences,
+            current: preferences,
             cursor: 0,
             message,
         }
     }
 
     pub fn key(&mut self, key: KeyCode, conn: &Connection, preferences: &mut Preferences) {
+        if let Some(position) = crate::list::edge(key, 2) {
+            self.cursor = position;
+            return;
+        }
+        let mut next = self.current;
         match key {
-            KeyCode::Up | KeyCode::Char('k') => self.cursor = 0,
-            KeyCode::Down | KeyCode::Char('j') => self.cursor = 1,
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.cursor = 0;
+                return;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.cursor = 1;
+                return;
+            }
             KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right => {
                 if self.cursor == 0 {
-                    self.draft.verify_content = !self.draft.verify_content;
+                    next.verify_content = !next.verify_content;
                 } else {
-                    self.draft.show_inspector = !self.draft.show_inspector;
+                    next.show_inspector = !next.show_inspector;
                 }
-                self.message = None;
             }
-            KeyCode::Char('d') => {
-                self.draft = Preferences::default();
-                self.message = None;
+            KeyCode::Char('d') => next = Preferences::default(),
+            _ => return,
+        }
+        match next.save(conn) {
+            Ok(()) => {
+                self.current = next;
+                *preferences = next;
+                self.message = Some("Preferences saved".into());
             }
-            KeyCode::Char('s') => match self.draft.save(conn) {
-                Ok(()) => {
-                    *preferences = self.draft;
-                    self.message = Some("Preferences saved".into());
-                }
-                Err(error) => self.message = Some(format!("Could not save preferences: {error}")),
-            },
-            _ => {}
+            Err(error) => self.message = Some(format!("Could not save preferences: {error}")),
         }
     }
 
     pub fn view(&self) -> Text<'static> {
-        let scan = if self.draft.verify_content {
+        let scan = if self.current.verify_content {
             "Verify content"
         } else {
             "Fast"
         };
-        let inspector = if self.draft.show_inspector {
+        let inspector = if self.current.show_inspector {
             "On"
         } else {
             "Off"
@@ -133,7 +152,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn changes_take_effect_only_on_save_and_defaults_can_be_restored() {
+    fn changes_take_effect_immediately_and_defaults_can_be_restored() {
         let conn = tagwise_database::open_in_memory().unwrap();
         let mut preferences = Preferences::load(&conn).unwrap();
         assert_eq!(preferences, Preferences::default());
@@ -141,13 +160,11 @@ mod tests {
         screen.key(KeyCode::Enter, &conn, &mut preferences);
         screen.key(KeyCode::Down, &conn, &mut preferences);
         screen.key(KeyCode::Enter, &conn, &mut preferences);
-        assert_eq!(Preferences::load(&conn).unwrap(), Preferences::default());
-        screen.key(KeyCode::Char('s'), &conn, &mut preferences);
+
         assert_eq!(preferences.scan_mode(), SyncMode::VerifyContent);
         assert!(!preferences.show_inspector);
         assert_eq!(Preferences::load(&conn).unwrap(), preferences);
         screen.key(KeyCode::Char('d'), &conn, &mut preferences);
-        screen.key(KeyCode::Char('s'), &conn, &mut preferences);
         assert_eq!(Preferences::load(&conn).unwrap(), Preferences::default());
     }
 }

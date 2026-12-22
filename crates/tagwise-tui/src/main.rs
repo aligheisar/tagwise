@@ -1,5 +1,9 @@
 mod apply;
 mod history;
+mod legacy;
+mod list;
+mod logging;
+mod metadata_editor;
 mod overview;
 mod plugins;
 mod producer_config;
@@ -7,6 +11,8 @@ mod producers;
 mod review;
 mod scan;
 mod settings;
+mod theme;
+mod tree;
 mod welcome;
 mod workspace;
 
@@ -21,13 +27,8 @@ use crossterm::{
 use ratatui::{Terminal, backend::CrosstermBackend};
 
 fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "tagwise=info".into()),
-        )
-        .with_writer(io::stderr)
-        .init();
+    logging::init(std::env::args_os().len() <= 2);
+    tracing::info!("TagWise started");
     if let Err(error) = run() {
         tracing::error!(%error, "application stopped with an error");
         return Err(error);
@@ -68,14 +69,25 @@ fn run() -> Result<()> {
         let mut stdout = io::stdout();
         execute!(stdout, EnterAlternateScreen)?;
         let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
+        let theme = theme::Theme::default();
         let mut overview = None;
-        let mut scan: Option<scan::Scan> = None;
+        let mut scan = welcome
+            .startup_library()
+            .map(|id| scan::Scan::start(plugins.database.clone(), id, preferences.scan_mode()));
+        let mut help = false;
+        let mut import = None::<legacy::Import>;
         let mut producers: Option<producers::Producers> = None;
         let mut review: Option<review::Review> = None;
         let mut apply: Option<apply::Apply> = None;
         let mut history: Option<history::History> = None;
         let mut settings: Option<settings::Settings> = None;
         loop {
+            if let Some(worker) = &mut import
+                && let Some(result) = worker.update()
+            {
+                import = None;
+                welcome.imported(&mut plugins.conn, result);
+            }
             if let Some(history) = &mut history {
                 history.update(&plugins.conn);
             }
@@ -94,19 +106,25 @@ fn run() -> Result<()> {
             terminal.draw(|frame| {
                 workspace::draw(
                     frame,
-                    &welcome,
-                    &plugins,
-                    overview.as_ref(),
-                    scan.as_ref(),
-                    producers.as_ref(),
-                    review.as_ref(),
-                    apply.as_ref(),
-                    history.as_ref(),
-                    settings.as_ref(),
-                    preferences.show_inspector,
+                    workspace::Workspace {
+                        theme: &theme,
+                        welcome: &welcome,
+                        plugins: &plugins,
+                        overview: overview.as_ref(),
+                        scan: scan.as_ref(),
+                        producers: producers.as_ref(),
+                        review: review.as_ref(),
+                        apply: apply.as_ref(),
+                        history: history.as_ref(),
+                        settings: settings.as_ref(),
+                        show_inspector: preferences.show_inspector,
+                        help,
+                        importing: import.is_some(),
+                    },
                 )
             })?;
-            if (history.as_ref().is_some_and(history::History::running)
+            if (import.is_some()
+                || history.as_ref().is_some_and(history::History::running)
                 || apply.as_ref().is_some_and(apply::Apply::running)
                 || review.as_ref().is_some_and(review::Review::running)
                 || scan.as_ref().is_some_and(scan::Scan::running)
@@ -121,6 +139,25 @@ fn run() -> Result<()> {
                 continue;
             };
             if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+                continue;
+            }
+            if import.is_some() {
+                continue;
+            }
+            if help {
+                if matches!(key.code, KeyCode::Esc | KeyCode::Char('?')) {
+                    help = false;
+                }
+                continue;
+            }
+            if key.code == KeyCode::Char('?')
+                && !welcome.editing()
+                && !review.as_ref().is_some_and(review::Review::editing)
+                && !producers
+                    .as_ref()
+                    .is_some_and(producers::Producers::editing)
+            {
+                help = true;
                 continue;
             }
             if let Some(screen) = &mut settings {
@@ -161,6 +198,9 @@ fn run() -> Result<()> {
                 } else if !screen.running() {
                     match key.code {
                         KeyCode::Char('q') => break,
+                        KeyCode::Char('g' | 'G') | KeyCode::Home | KeyCode::End => {
+                            screen.jump(key.code)
+                        }
                         KeyCode::Up | KeyCode::Char('k') => screen.scroll(false),
                         KeyCode::Down | KeyCode::Char('j') => screen.scroll(true),
                         KeyCode::Enter | KeyCode::Esc => {
@@ -187,7 +227,11 @@ fn run() -> Result<()> {
                     }
                 }
             } else if let Some(progress) = &scan {
-                if !progress.running() {
+                if progress.running() {
+                    if key.code == KeyCode::Esc {
+                        progress.cancel();
+                    }
+                } else {
                     match key.code {
                         KeyCode::Char('q') => break,
                         KeyCode::Enter | KeyCode::Esc => {
@@ -206,30 +250,30 @@ fn run() -> Result<()> {
                         KeyCode::Char('q') => break,
                         KeyCode::Esc | KeyCode::Char('b') => producers = None,
                         KeyCode::Char('i') => screen.begin_install(),
-                        KeyCode::Char('g') => {
-                            match (welcome.active_library(), screen.proposal_source()) {
-                                (Some(library), Some((registry, id))) => {
+                        KeyCode::Delete => screen.begin_remove(),
+                        KeyCode::Char('x' | 'X') => {
+                            match (
+                                welcome.active_library(),
+                                screen
+                                    .proposal_source(&plugins.conn, key.code == KeyCode::Char('X')),
+                            ) {
+                                (Some(library), Ok((registry, ids))) => {
                                     review = Some(review::Review::generate(
                                         plugins.database.clone(),
                                         library.id.clone(),
                                         registry,
-                                        id,
+                                        ids,
                                     ));
                                 }
                                 (None, _) => screen
                                     .show_message("Open a library before generating proposals"),
-                                (_, None) => screen.show_message("Select a producer first"),
+                                (_, Err(error)) => screen.show_message(&error.to_string()),
                             }
                         }
                         KeyCode::Enter | KeyCode::Char('a') => {
                             screen.begin_arguments(&plugins.conn)
                         }
-                        KeyCode::Char('r') => {
-                            *screen = producers::Producers::start(
-                                plugins.manager.clone(),
-                                plugins.database.clone(),
-                            )
-                        }
+                        KeyCode::Char('r') => screen.refresh(&plugins),
                         _ => screen.key(key.code, &mut plugins.conn),
                     }
                 }
@@ -241,9 +285,10 @@ fn run() -> Result<()> {
                         producers = Some(producers::Producers::start(
                             plugins.manager.clone(),
                             plugins.database.clone(),
+                            plugins.legacy.clone(),
                         ));
                     }
-                    KeyCode::Char('h') => {
+                    KeyCode::Char('H') => {
                         if let Some(library) = welcome.active_library() {
                             history =
                                 Some(history::History::open(&plugins.conn, library.id.clone()));
@@ -272,11 +317,27 @@ fn run() -> Result<()> {
                         producers = Some(producers::Producers::start(
                             plugins.manager.clone(),
                             plugins.database.clone(),
+                            plugins.legacy.clone(),
                         ));
                     }
                     welcome::Action::Overview => {
                         if let Some(library) = welcome.active_library() {
                             overview = Some(overview::Overview::load(&plugins.conn, library));
+                        }
+                    }
+                    welcome::Action::Scan => {
+                        if let Some(library) = welcome.active_library() {
+                            scan = Some(scan::Scan::start(
+                                plugins.database.clone(),
+                                library.id.clone(),
+                                preferences.scan_mode(),
+                            ));
+                        }
+                    }
+                    welcome::Action::Import => {
+                        match legacy::Import::start(plugins.database.clone()) {
+                            Ok(worker) => import = Some(worker),
+                            Err(error) => welcome.imported(&mut plugins.conn, Err(error)),
                         }
                     }
                     welcome::Action::Stay => {}

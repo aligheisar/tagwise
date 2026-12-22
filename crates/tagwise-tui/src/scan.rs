@@ -1,6 +1,9 @@
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::{self, JoinHandle},
 };
 
@@ -35,25 +38,39 @@ pub struct Scan {
     progress: Arc<Mutex<Progress>>,
     worker: Option<JoinHandle<tagwise_database::Result<()>>>,
     error: Option<String>,
+    cancel: Arc<AtomicBool>,
+    cancelled: bool,
 }
 
 impl Scan {
     pub fn start(database: PathBuf, library: String, mode: SyncMode) -> Self {
         let progress = Arc::new(Mutex::new(Progress::default()));
         let shared = Arc::clone(&progress);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let requested = Arc::clone(&cancel);
         let spawn = thread::Builder::new()
             .name("tagwise-scan".into())
             .spawn(move || {
                 let mut conn = tagwise_database::open(database)?;
-                tagwise_database::synchronize_with_mode(
+                let concurrency =
+                    crate::settings::read_limit("TAGWISE_FILESYSTEM_CONCURRENCY", 32, 256)
+                        .map_err(|error| {
+                            tagwise_database::DatabaseError::Invalid(error.to_string())
+                        })?;
+                tracing::info!(%library, concurrency, "scan started");
+                let result = tagwise_database::synchronize_cancellable(
                     &mut conn,
                     &library,
                     &tagwise_metadata::LoftyMetadata,
                     mode,
+                    concurrency,
+                    || requested.load(Ordering::Relaxed),
                     &mut |event| {
                         shared.lock().unwrap().record(event);
                     },
-                )
+                );
+                tracing::info!(%library, ?result, "scan finished");
+                result
             });
         let (worker, error) = match spawn {
             Ok(worker) => (Some(worker), None),
@@ -63,6 +80,8 @@ impl Scan {
             progress,
             worker,
             error,
+            cancel,
+            cancelled: false,
         }
     }
 
@@ -73,10 +92,18 @@ impl Scan {
             .is_some_and(|worker| worker.is_finished())
         {
             self.error = match self.worker.take().unwrap().join() {
+                Ok(Err(tagwise_database::DatabaseError::ScanCancelled)) => {
+                    self.cancelled = true;
+                    None
+                }
                 Ok(result) => result.err().map(|error| error.to_string()),
                 Err(_) => Some("Scan worker stopped unexpectedly".into()),
             };
         }
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
     }
 
     pub fn running(&self) -> bool {
@@ -85,7 +112,13 @@ impl Scan {
 
     pub fn status(&self) -> &'static str {
         if self.running() {
-            "Scanning"
+            if self.cancel.load(Ordering::Relaxed) {
+                "Cancelling scan"
+            } else {
+                "Scanning"
+            }
+        } else if self.cancelled {
+            "Scan cancelled"
         } else if self.error.is_some() {
             "Scan failed"
         } else {
@@ -94,6 +127,9 @@ impl Scan {
     }
 
     pub fn view(&self) -> Text<'static> {
+        if self.cancelled {
+            return Text::from("Scan cancelled");
+        }
         if let Some(error) = &self.error {
             return Text::from(format!("Scan failed\n\n{error}"));
         }

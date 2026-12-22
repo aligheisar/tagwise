@@ -11,6 +11,7 @@ pub struct Plugins {
     pub(crate) manager: ProducerManager,
     pub(crate) conn: Connection,
     pub(crate) database: PathBuf,
+    pub(crate) legacy: PathBuf,
 }
 
 impl Plugins {
@@ -53,6 +54,7 @@ impl Plugins {
             manager,
             conn: tagwise_database::open(&database)?,
             database,
+            legacy: config.join("producers"),
         })
     }
 

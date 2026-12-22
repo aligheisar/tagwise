@@ -77,8 +77,10 @@ pub struct ProducerArgument {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ArgumentKind {
     Boolean,
+    Number,
     Integer { min: Option<i64>, max: Option<i64> },
     String { choices: Option<Vec<String>> },
+    MultiSelect { choices: Vec<String> },
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -89,8 +91,10 @@ pub enum ArgumentKind {
 )]
 pub enum ArgumentValue {
     Boolean(bool),
+    Number(serde_json::Number),
     Integer(i64),
     String(String),
+    MultiSelect(Vec<String>),
 }
 impl Producer {
     /// Validate producer identity and all argument definitions and values.
@@ -131,14 +135,18 @@ impl ProducerArgument {
         {
             return Err("invalid integer range");
         }
-        if let ArgumentKind::String { choices: Some(c) } = &self.kind
-            && (c.is_empty() || c.iter().any(|s| s.trim().is_empty()))
+        if let ArgumentKind::String { choices: Some(c) } | ArgumentKind::MultiSelect { choices: c } =
+            &self.kind
+            && (c.is_empty()
+                || c.iter().any(|s| s.trim().is_empty())
+                || c.iter().collect::<std::collections::HashSet<_>>().len() != c.len())
         {
             return Err("invalid choices");
         }
         match (&self.kind, &self.value) {
             (_, None) if self.required => Err("required argument is missing"),
             (_, None) => Ok(()),
+            (ArgumentKind::Number, Some(ArgumentValue::Number(_))) => Ok(()),
             (ArgumentKind::Boolean, Some(ArgumentValue::Boolean(_))) => Ok(()),
             (ArgumentKind::Integer { min, max }, Some(ArgumentValue::Integer(v)))
                 if min.is_none_or(|m| *v >= m) && max.is_none_or(|m| *v <= m) =>
@@ -147,6 +155,16 @@ impl ProducerArgument {
             }
             (ArgumentKind::String { choices }, Some(ArgumentValue::String(v)))
                 if choices.as_ref().is_none_or(|c| c.contains(v)) =>
+            {
+                Ok(())
+            }
+            (ArgumentKind::MultiSelect { choices }, Some(ArgumentValue::MultiSelect(values)))
+                if values.iter().all(|value| choices.contains(value))
+                    && values
+                        .iter()
+                        .collect::<std::collections::HashSet<_>>()
+                        .len()
+                        == values.len() =>
             {
                 Ok(())
             }

@@ -6,19 +6,21 @@ use std::{
 
 use anyhow::Result;
 use crossterm::event::KeyCode;
-use ratatui::text::Text;
+use ratatui::text::{Line, Span, Text};
 use rusqlite::Connection;
-use tagwise_producer_manager::{ProducerManager, ProducerConfig, Registry};
+use tagwise_producer_manager::{ProducerManager, Registry};
 
 use crate::{plugins::Plugins, producer_config::Config};
 
 pub struct Producers {
     input: Option<String>,
     config: Option<Config>,
+    removing: Option<String>,
     worker: Option<JoinHandle<Result<Registry>>>,
     registry: Arc<Registry>,
     ids: Vec<String>,
     cursor: usize,
+    focused_id: Option<String>,
     message: Option<String>,
 }
 
@@ -26,17 +28,17 @@ fn destination(cursor: usize, len: usize, key: KeyCode) -> usize {
     match key {
         KeyCode::Up | KeyCode::Char('k' | 'K') => cursor.saturating_sub(1),
         KeyCode::Down | KeyCode::Char('j' | 'J') => (cursor + 1).min(len.saturating_sub(1)),
-        _ => cursor,
+        _ => crate::list::edge(key, len).unwrap_or(cursor),
     }
 }
 
 impl Producers {
-    pub fn start(manager: ProducerManager, database: PathBuf) -> Self {
+    pub fn start(manager: ProducerManager, database: PathBuf, legacy: PathBuf) -> Self {
         let spawn = thread::Builder::new()
             .name("tagwise-producers".into())
             .spawn(move || {
                 let conn = tagwise_database::open(database)?;
-                Ok(manager.refresh(&conn))
+                Ok(manager.refresh_with_legacy(&conn, Some(&legacy)))
             });
         let (worker, message) = match spawn {
             Ok(worker) => (Some(worker), None),
@@ -45,21 +47,33 @@ impl Producers {
         Self {
             input: None,
             config: None,
+            removing: None,
             worker,
             registry: Arc::new(Registry::default()),
             ids: Vec::new(),
             cursor: 0,
+            focused_id: None,
             message,
         }
     }
 
     pub fn editing(&self) -> bool {
-        self.input.is_some() || self.config.is_some()
+        self.input.is_some() || self.config.is_some() || self.removing.is_some()
     }
 
     pub fn begin_install(&mut self) {
         self.input = Some(String::new());
         self.message = None;
+    }
+
+    pub fn begin_remove(&mut self) {
+        if let Some(id) = self.ids.get(self.cursor) {
+            if self.registry.removable(id) {
+                self.removing = Some(id.clone());
+            } else {
+                self.show_message("Built-in producers cannot be removed");
+            }
+        }
     }
 
     pub fn begin_arguments(&mut self, conn: &Connection) {
@@ -85,41 +99,57 @@ impl Producers {
     }
 
     pub fn edit_shortcuts(&self) -> &'static str {
+        if self.removing.is_some() {
+            return "Enter Remove producer  ·  Esc Cancel";
+        }
         self.config
             .as_ref()
             .map_or("Enter Install  ·  Esc Cancel", Config::shortcuts)
     }
 
     pub fn edit(&mut self, key: KeyCode, plugins: &mut Plugins) {
-        if let Some(config) = &mut self.config {
-            if config.editing() {
-                config.key(key);
-            } else {
-                match key {
-                    KeyCode::Esc => self.config = None,
-                    KeyCode::Char('s') => {
-                        let result = self
-                            .registry
-                            .configuration(&plugins.conn, &config.id)
-                            .and_then(|current| {
-                                self.registry.configure(
-                                    &mut plugins.conn,
-                                    &config.id,
-                                    ProducerConfig {
-                                        enabled: current.enabled,
-                                        arguments: config.values.clone(),
-                                    },
-                                )
-                            });
-                        match result {
-                            Ok(()) => {
-                                self.config = None;
-                                self.message = Some("Saved arguments".into());
-                            }
-                            Err(error) => config.error = Some(error.to_string()),
-                        }
+        if let Some(id) = &self.removing {
+            match key {
+                KeyCode::Esc => self.removing = None,
+                KeyCode::Enter => match self.registry.uninstall(id) {
+                    Ok(()) => {
+                        *self = Self::start(
+                            plugins.manager.clone(),
+                            plugins.database.clone(),
+                            plugins.legacy.clone(),
+                        )
                     }
-                    _ => config.key(key),
+                    Err(error) => {
+                        self.removing = None;
+                        self.message = Some(error.to_string());
+                    }
+                },
+                _ => {}
+            }
+            return;
+        }
+        if let Some(config) = &mut self.config {
+            if key == KeyCode::Esc && !config.editing() {
+                self.config = None;
+                return;
+            }
+            let previous = config.values.clone();
+            config.key(key);
+            if let Some(name) = previous
+                .keys()
+                .chain(config.values.keys())
+                .find(|&name| previous.get(name) != config.values.get(name))
+            {
+                if let Err(error) = self.registry.set_argument(
+                    &plugins.conn,
+                    &config.id,
+                    name,
+                    config.values.get(name),
+                ) {
+                    config.values = previous;
+                    config.error = Some(format!("Could not save argument: {error}"));
+                } else {
+                    config.error = None;
                 }
             }
             return;
@@ -135,21 +165,47 @@ impl Producers {
             }
             KeyCode::Char(character) => value.push(character),
             KeyCode::Enter => match plugins.manager.install(Path::new(value.trim())) {
-                Ok(()) => *self = Self::start(plugins.manager.clone(), plugins.database.clone()),
+                Ok(()) => {
+                    *self = Self::start(
+                        plugins.manager.clone(),
+                        plugins.database.clone(),
+                        plugins.legacy.clone(),
+                    )
+                }
                 Err(error) => self.message = Some(error.to_string()),
             },
             _ => {}
         }
     }
 
-    pub fn proposal_source(&self) -> Option<(Arc<Registry>, String)> {
-        self.ids
-            .get(self.cursor)
-            .map(|id| (Arc::clone(&self.registry), id.clone()))
+    pub fn proposal_source(
+        &self,
+        conn: &Connection,
+        selected: bool,
+    ) -> Result<(Arc<Registry>, Vec<String>)> {
+        let ids = if selected {
+            self.ids.get(self.cursor).cloned().into_iter().collect()
+        } else {
+            self.registry.enabled_ids(conn)?
+        };
+        if ids.is_empty() {
+            anyhow::bail!("Enable a producer before generating proposals");
+        }
+        Ok((Arc::clone(&self.registry), ids))
     }
 
     pub fn show_message(&mut self, message: &str) {
         self.message = Some(message.into());
+    }
+
+    pub fn refresh(&mut self, plugins: &Plugins) {
+        let focused_id = self.ids.get(self.cursor).cloned();
+        *self = Self::start(
+            plugins.manager.clone(),
+            plugins.database.clone(),
+            plugins.legacy.clone(),
+        );
+        self.focused_id = focused_id;
     }
 
     pub fn loading(&self) -> bool {
@@ -165,7 +221,14 @@ impl Producers {
             match self.worker.take().unwrap().join() {
                 Ok(Ok(registry)) => {
                     match registry.ordered_ids(conn) {
-                        Ok(ids) => self.ids = ids,
+                        Ok(ids) => {
+                            self.cursor = self
+                                .focused_id
+                                .take()
+                                .and_then(|id| ids.iter().position(|candidate| candidate == &id))
+                                .unwrap_or_default();
+                            self.ids = ids;
+                        }
                         Err(error) => self.message = Some(error.to_string()),
                     }
                     self.registry = Arc::new(registry);
@@ -205,7 +268,12 @@ impl Producers {
         self.message = result.err().map(|error| error.to_string());
     }
 
-    pub fn view(&self, conn: &Connection, height: u16) -> Text<'static> {
+    pub fn view(
+        &self,
+        conn: &Connection,
+        height: u16,
+        theme: &crate::theme::Theme,
+    ) -> Text<'static> {
         if self.loading() {
             return Text::from("Discovering producers…");
         }
@@ -215,6 +283,9 @@ impl Producers {
         }
         if let Some(config) = &self.config {
             return config.view(height);
+        }
+        if let Some(id) = &self.removing {
+            return Text::from(format!("Remove {}?", id.escape_debug()));
         }
         if let Some(value) = &self.input {
             lines.extend([
@@ -230,23 +301,31 @@ impl Producers {
         if self.ids.is_empty() {
             lines.push("No producers available".into());
         }
+        let mut lines: Vec<Line> = lines.into_iter().map(Line::raw).collect();
         let count = usize::from(height).saturating_sub(lines.len());
         let start = (self.cursor + 1).saturating_sub(count);
         for (index, id) in self.ids.iter().enumerate().skip(start).take(count) {
             let producer = &self.registry.producers[id];
-            let marker = if index == self.cursor { ">" } else { " " };
+
             let state = match self.registry.configuration(conn, id) {
-                Ok(config) if config.enabled => "Enabled",
-                Ok(_) => "Disabled",
-                Err(_) => "Configuration error",
+                Ok(config) if config.enabled => ("Enabled", theme.success),
+                Ok(_) => ("Disabled", theme.muted),
+                Err(_) => ("Configuration error", theme.danger),
             };
-            lines.push(format!(
-                "{marker} {:>2}. {} · {state}",
-                index + 1,
-                producer.metadata().title.escape_debug()
+            lines.push(theme.list_row(
+                0,
+                index == self.cursor,
+                [
+                    Span::raw(format!(
+                        "{:>2}. {} · ",
+                        index + 1,
+                        producer.metadata().title.escape_debug()
+                    )),
+                    Span::styled(state.0, state.1),
+                ],
             ));
         }
-        Text::from(lines.join("\n"))
+        Text::from(lines)
     }
 
     pub fn inspector(&self) -> Text<'static> {

@@ -24,6 +24,25 @@ fn run_terminal(key: &[u8], data: &std::path::Path, folder: Option<&std::path::P
     run_terminal_steps(data, folder, &[("\x1b[?25l", key)])
 }
 
+fn run_from_overview(
+    data: &std::path::Path,
+    folder: &std::path::Path,
+    steps: &[(&str, &[u8])],
+) -> Vec<u8> {
+    let mut startup: Vec<(&str, &[u8])> = vec![("complete", b"\r")];
+    startup.extend(steps.iter().map(|(marker, key)| {
+        (
+            if *marker == "\x1b[?25l" {
+                "Browse"
+            } else {
+                *marker
+            },
+            *key,
+        )
+    }));
+    run_terminal_steps(data, Some(folder), &startup)
+}
+
 fn run_terminal_steps(
     data: &std::path::Path,
     folder: Option<&std::path::Path>,
@@ -62,6 +81,8 @@ fn run_terminal_steps(
         .stderr(Stdio::from(slave.try_clone().unwrap()))
         .env("TERM", "xterm-256color")
         .env("TAGWISE_DATA_DIR", data)
+        .env("TAGWISE_CONFIG_DIR", data.join("config"))
+        .env("XDG_CACHE_HOME", data.join("cache"))
         .env("TAGWISE_PLUGIN_DIR", data.join("plugins"))
         .env("TAGWISE_BUILTIN_PLUGIN_DIRS", builtins)
         .spawn()
@@ -186,7 +207,7 @@ fn installs_a_project_and_shows_its_manifest_error() {
         None,
         &[
             ("\x1b[?25l", b"p"),
-            ("available", keys.as_bytes()),
+            ("x Run enabled", keys.as_bytes()),
             ("Cargo.toml:1", b"q"),
         ],
     );
@@ -204,21 +225,25 @@ fn adds_switches_and_remembers_libraries() {
     std::fs::create_dir(&albums).unwrap();
     std::fs::create_dir(&records).unwrap();
 
-    let keys = format!("a{}\rq", albums.display());
-    let output = exits_cleanly(keys.as_bytes(), data);
+    let keys = format!("a{}/albu\r", data.display());
+    let output = run_terminal_steps(
+        data,
+        None,
+        &[("\x1b[?25l", keys.as_bytes()), ("complete", b"q")],
+    );
     assert!(String::from_utf8_lossy(&output).contains("Welcome"));
     assert_eq!(selected_name(data), "Albums");
 
-    let output = run_terminal(b"q", data, Some(&records));
+    let output = run_terminal_steps(data, Some(&records), &[("complete", b"q")]);
     let screen = String::from_utf8_lossy(&output);
     assert!(screen.contains("Navigate"), "{screen}");
-    assert!(screen.contains("Inspector"), "{screen}");
+    assert!(screen.contains("Scan progress"), "{screen}");
     assert_eq!(selected_name(data), "Records");
     let output = exits_cleanly(b"k\rq", data);
     assert!(String::from_utf8_lossy(&output).contains("Records"));
     assert_eq!(selected_name(data), "Albums");
 
-    run_terminal(b"q", data, Some(&albums));
+    run_terminal_steps(data, Some(&albums), &[("complete", b"q")]);
     let mut conn = tagwise_database::open(data.join("tagwise.sqlite3")).unwrap();
     assert_eq!(
         tagwise_database::LibraryService::new(&mut conn)
@@ -242,10 +267,11 @@ fn selected_name(data: &std::path::Path) -> String {
 fn opens_indexed_library_browses_files_and_returns_to_picker() {
     let data = tempfile::tempdir().unwrap();
     let root = data.path().join("Music");
-    std::fs::create_dir(&root).unwrap();
+    let album = root.join("Album");
+    std::fs::create_dir_all(&album).unwrap();
     let audio = include_bytes!("../../tagwise-metadata/tests/fixtures/silence.mp3");
     for name in ["first.mp3", "second.mp3"] {
-        std::fs::write(root.join(name), audio).unwrap();
+        std::fs::write(album.join(name), audio).unwrap();
     }
     let mut conn = tagwise_database::open(data.path().join("tagwise.sqlite3")).unwrap();
     tagwise_database::LibraryService::new(&mut conn)
@@ -253,12 +279,21 @@ fn opens_indexed_library_browses_files_and_returns_to_picker() {
         .unwrap();
     tagwise_database::synchronize(&mut conn, "music", &tagwise_metadata::LoftyMetadata, |_| {})
         .unwrap();
-    std::fs::remove_file(root.join("second.mp3")).unwrap();
+    std::fs::remove_file(album.join("second.mp3")).unwrap();
     tagwise_database::synchronize(&mut conn, "music", &tagwise_metadata::LoftyMetadata, |_| {})
         .unwrap();
     drop(conn);
 
-    let output = exits_cleanly(b"\rjbq", data.path());
+    let output = run_terminal_steps(
+        data.path(),
+        None,
+        &[
+            ("\x1b[?25l", b"\r"),
+            ("Browse", b"h"),
+            ("▸", b"l"),
+            ("second.mp3", b"jjkbq"),
+        ],
+    );
     let screen = String::from_utf8_lossy(&output);
     for expected in [
         "overview",
@@ -289,14 +324,10 @@ fn scans_audio_and_refreshes_the_overview() {
     let output = run_terminal_steps(
         data.path(),
         Some(&root),
-        &[
-            ("\x1b[?25l", b"\rs"),
-            ("complete", b"\r"),
-            ("scanned.mp3", b"q"),
-        ],
+        &[("complete", b"\r"), ("scanned.mp3", b"q")],
     );
     let screen = String::from_utf8_lossy(&output);
-    assert!(screen.contains("unchanged"), "{screen}");
+    assert!(screen.contains("indexed"), "{screen}");
     let mut conn = tagwise_database::open(data.path().join("tagwise.sqlite3")).unwrap();
     let library = tagwise_database::LibraryService::new(&mut conn)
         .selected()
@@ -339,9 +370,9 @@ fn selects_and_reorders_producers_across_launches() {
     for (id, title) in [("alpha", "Alpha Producer"), ("beta", "Beta Producer")] {
         producer_project(data.path(), id, title, serde_json::json!([]));
     }
-    run_terminal_steps(
+    run_from_overview(
         data.path(),
-        Some(&root),
+        &root,
         &[("\x1b[?25l", b"\rp"), ("Beta", b" Jbq")],
     );
     let conn = tagwise_database::open(data.path().join("tagwise.sqlite3")).unwrap();
@@ -360,9 +391,9 @@ fn selects_and_reorders_producers_across_launches() {
     assert!(!enabled);
     drop(conn);
 
-    let output = run_terminal_steps(
+    let output = run_from_overview(
         data.path(),
-        Some(&root),
+        &root,
         &[("\x1b[?25l", b"\rp"), ("Disabled", b"q")],
     );
     let screen = String::from_utf8_lossy(&output);
@@ -398,7 +429,7 @@ fn producer_project(data: &std::path::Path, id: &str, title: &str, arguments: se
 }
 
 #[test]
-fn configures_typed_producer_arguments_and_discards_unsaved_changes() {
+fn persists_confirmed_producer_arguments_without_a_save_key() {
     let data = tempfile::tempdir().unwrap();
     producer_project(
         data.path(),
@@ -416,10 +447,10 @@ fn configures_typed_producer_arguments_and_discards_unsaved_changes() {
         None,
         &[
             ("\x1b[?25l", b"p"),
-            ("Typed", b"a s"),
-            ("required", b"j\r9\r"),
-            ("constraints", b"\x7f3\rj j\rMix\rs"),
-            ("Saved", b"a \x1b"),
+            ("Typed", b"a j\r9\r"),
+            ("constraints", b"\x7f3\rj j\rMix\r"),
+            ("Mix", b"\rextra\x1b"),
+            ("d Reset", b"\x1b"),
             ("Status", b"q"),
         ],
     );
@@ -512,14 +543,17 @@ fn main() {{
     );
     std::fs::write(source, describe + &runner).unwrap();
 
-    run_terminal_steps(
+    run_from_overview(
         data.path(),
-        Some(&root),
+        &root,
         &[
             ("\x1b[?25l", b"\rp"),
-            ("Reviewer", b"g"),
+            ("Reviewer", b"x"),
+            ("Pending", b"h"),
+            ("▸", b"l"),
+            ("Pending", b"jj"),
             ("proposed.mp3", b"e\x1b[3~second.mp3\r"),
-            ("exists", b"\x1b[3~edited.mp3\r jr"),
+            ("exists", b"\x1b[3~edited.mp3\r jjrK"),
             ("Title", b"q"),
         ],
     );
@@ -528,22 +562,26 @@ fn main() {{
     assert_eq!(ids.len(), 1);
     let batch = operation_store::load(&conn, &ids[0]).unwrap().unwrap();
     assert_eq!(
-        batch.operations[0].kind,
+        batch.operations[1].kind,
         OperationKind::RenameFile {
             destination: "edited.mp3".into()
         }
     );
-    assert_eq!(batch.operations[0].review, ReviewStatus::Accepted);
-    assert_eq!(batch.operations[1].review, ReviewStatus::Rejected);
+    assert_eq!(batch.operations[1].review, ReviewStatus::Accepted);
+    assert_eq!(batch.operations[0].review, ReviewStatus::Rejected);
     assert_eq!(std::fs::read(root.join("first.mp3")).unwrap(), audio);
     assert_eq!(std::fs::read(root.join("second.mp3")).unwrap(), audio);
     assert!(!root.join("edited.mp3").exists());
     drop(conn);
 
-    let output = run_terminal_steps(
+    let output = run_from_overview(
         data.path(),
-        Some(&root),
-        &[("\x1b[?25l", b"\rv"), ("Rejected", b"q")],
+        &root,
+        &[
+            ("\x1b[?25l", b"\rv"),
+            ("Rejected", b"jjjj"),
+            ("edited.mp3", b"q"),
+        ],
     );
     let screen = String::from_utf8_lossy(&output);
     assert!(screen.contains("edited.mp3"), "{screen}");
@@ -606,11 +644,11 @@ fn confirms_and_applies_only_accepted_operations_and_reports_conflict() {
     };
     operation_store::prepare(&mut conn, &batch, "now").unwrap();
     drop(conn);
-    std::fs::write(root.join("occupied.mp3"), b"keep existing destination").unwrap();
+    std::fs::write(root.join("occupied.mp3"), audio).unwrap();
 
-    run_terminal_steps(
+    run_from_overview(
         data.path(),
-        Some(&root),
+        &root,
         &[
             ("\x1b[?25l", b"\rva"),
             ("Confirm apply", b"\x1b"),
@@ -625,14 +663,14 @@ fn confirms_and_applies_only_accepted_operations_and_reports_conflict() {
     assert!(root.join("apply.mp3").exists());
     drop(conn);
 
-    let output = run_terminal_steps(
+    let output = run_from_overview(
         data.path(),
-        Some(&root),
+        &root,
         &[
             ("\x1b[?25l", b"\rva"),
             ("Confirm apply", b"\r"),
             ("issues", b"\r"),
-            ("applied.mp3", b"h\rj"),
+            ("applied.mp3", b"H\rj"),
             ("exists", b"q"),
         ],
     );
@@ -663,10 +701,7 @@ fn confirms_and_applies_only_accepted_operations_and_reports_conflict() {
     );
     assert!(!root.join("apply.mp3").exists());
     assert_eq!(std::fs::read(root.join("applied.mp3")).unwrap(), audio);
-    assert_eq!(
-        std::fs::read(root.join("occupied.mp3")).unwrap(),
-        b"keep existing destination"
-    );
+    assert_eq!(std::fs::read(root.join("occupied.mp3")).unwrap(), audio);
     for name in ["conflict.mp3", "pending.mp3", "rejected.mp3"] {
         assert_eq!(std::fs::read(root.join(name)).unwrap(), audio);
     }
@@ -724,11 +759,11 @@ fn browses_history_and_rolls_back_one_operation_then_the_batch() {
     tagwise_operations::execute_batch(&mut conn, &mut batch, "2026-01-01").unwrap();
     drop(conn);
 
-    run_terminal_steps(
+    run_from_overview(
         data.path(),
-        Some(&root),
+        &root,
         &[
-            ("\x1b[?25l", b"\rh\ru"),
+            ("\x1b[?25l", b"\rH\ru"),
             ("rollback", b"\r"),
             ("new-first.mp3", b"q"),
         ],
@@ -736,11 +771,11 @@ fn browses_history_and_rolls_back_one_operation_then_the_batch() {
     assert_eq!(std::fs::read(root.join("first.mp3")).unwrap(), audio);
     assert!(root.join("new-second.mp3").exists());
 
-    run_terminal_steps(
+    run_from_overview(
         data.path(),
-        Some(&root),
+        &root,
         &[
-            ("\x1b[?25l", b"\rhj\rU"),
+            ("\x1b[?25l", b"\rHj\rU"),
             ("rollback", b"\r"),
             ("new-second.mp3", b"q"),
         ],
@@ -786,10 +821,10 @@ fn saves_preferences_and_uses_them_after_restart() {
     let before = indexed_files(&conn, "music").unwrap().remove(0).state;
     drop(conn);
 
-    run_terminal_steps(
+    run_from_overview(
         data.path(),
-        Some(&root),
-        &[("\x1b[?25l", b", j s"), ("saved", b"q")],
+        &root,
+        &[("\x1b[?25l", b", j "), ("saved", b"q")],
     );
     let mtime = std::fs::metadata(&audio).unwrap().modified().unwrap();
     *bytes.last_mut().unwrap() ^= 1;
@@ -801,11 +836,7 @@ fn saves_preferences_and_uses_them_after_restart() {
         .set_times(FileTimes::new().set_modified(mtime))
         .unwrap();
 
-    let output = run_terminal_steps(
-        data.path(),
-        Some(&root),
-        &[("\x1b[?25l", b"\rs"), ("complete", b"q")],
-    );
+    let output = run_terminal_steps(data.path(), Some(&root), &[("complete", b"q")]);
     let screen = String::from_utf8_lossy(&output);
     assert!(!screen.contains("Inspector"), "{screen}");
     let conn = tagwise_database::open(database).unwrap();

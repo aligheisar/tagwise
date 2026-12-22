@@ -1,13 +1,13 @@
 use std::{
-    collections::HashMap,
-    path::PathBuf,
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
     sync::Arc,
     thread::{self, JoinHandle},
 };
 
 use anyhow::{Result, anyhow};
 use crossterm::event::KeyCode;
-use ratatui::text::Text;
+use ratatui::text::{Line, Span, Text};
 use rusqlite::Connection;
 use tagwise_core::{
     ExpectedFileState, Operation, OperationBatch, OperationKind, ReviewStatus, Tags,
@@ -15,15 +15,40 @@ use tagwise_core::{
 use tagwise_database::{indexed_files, operation_store};
 use tagwise_producer_manager::Registry;
 
+use crate::{
+    theme::Theme,
+    tree::{self, Entry, Tree},
+};
+
+#[derive(PartialEq, Eq)]
+enum Row {
+    Folder(String),
+    File(String),
+    Operation(usize),
+}
+
+fn folder(target: &str) -> &str {
+    Path::new(target)
+        .parent()
+        .and_then(Path::to_str)
+        .unwrap_or_default()
+}
+
+type GeneratedBatch = (String, Vec<String>);
+
 pub struct Review {
     library: String,
-    generation: Option<JoinHandle<Result<(String, Vec<String>)>>>,
+    generation: Option<JoinHandle<Result<GeneratedBatch>>>,
     batches: Vec<String>,
     batch: Option<OperationBatch>,
     tags: HashMap<String, (ExpectedFileState, Tags)>,
+    rows: Vec<(usize, Row)>,
+    collapsed_folders: HashSet<String>,
+    collapsed_files: HashSet<String>,
     cursor: usize,
     details_scroll: usize,
     input: Option<String>,
+    metadata_editor: Option<crate::metadata_editor::MetadataEditor>,
     message: Option<String>,
 }
 
@@ -35,9 +60,13 @@ impl Review {
             batches: Vec::new(),
             batch: None,
             tags: HashMap::new(),
+            rows: Vec::new(),
+            collapsed_folders: HashSet::new(),
+            collapsed_files: HashSet::new(),
             cursor: 0,
             details_scroll: 0,
             input: None,
+            metadata_editor: None,
             message: None,
         }
     }
@@ -52,7 +81,7 @@ impl Review {
         database: PathBuf,
         library: String,
         registry: Arc<Registry>,
-        id: String,
+        ids: Vec<String>,
     ) -> Self {
         let mut screen = Self::new(library.clone());
         let spawn = thread::Builder::new()
@@ -64,7 +93,7 @@ impl Review {
                     [],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )?;
-                let run = registry.run(&mut conn, &id, &library, &batch_id)?;
+                let run = registry.run_ordered(&mut conn, &ids, &library, &batch_id)?;
                 operation_store::prepare(&mut conn, &run.batch, &timestamp)?;
                 let diagnostics = run
                     .diagnostics
@@ -85,7 +114,7 @@ impl Review {
         self.generation.is_some()
     }
     pub fn editing(&self) -> bool {
-        self.input.is_some()
+        self.input.is_some() || self.metadata_editor.is_some()
     }
 
     pub fn update(&mut self, conn: &Connection) {
@@ -126,6 +155,7 @@ impl Review {
             }
             Ok(())
         })();
+        self.rebuild_rows();
         self.cursor = 0;
         self.details_scroll = 0;
         self.message = result.err().map(|error| error.to_string());
@@ -147,14 +177,35 @@ impl Review {
     pub fn shortcuts(&self) -> &'static str {
         if self.running() {
             "Generating proposals…"
+        } else if let Some(editor) = &self.metadata_editor {
+            editor.shortcuts()
         } else if self.editing() {
             "Enter Save edit  ·  Delete Clear  ·  Esc Cancel edit"
         } else {
-            "↑↓ j/k Move  ·  Space Accept/reset  ·  r Reject  ·  e Edit  ·  a Apply  ·  [/] Batch  ·  PgUp/PgDn Details  ·  Esc Back  ·  q Quit"
+            "j/k Move  ·  h/l Collapse/expand  ·  Space Accept/reset  ·  r Reject  ·  A/R Accept/reject folder  ·  J/K Reorder file  ·  e Edit  ·  a Apply  ·  [/] Switch batch  ·  PgUp/PgDn Details  ·  Esc Back"
         }
     }
 
     pub fn key(&mut self, key: KeyCode, conn: &mut Connection) {
+        if let Some(editor) = &mut self.metadata_editor {
+            if key == KeyCode::Esc && !editor.typing() {
+                self.metadata_editor = None;
+                self.message = None;
+                return;
+            }
+            match editor.key(key).and_then(|kind| {
+                kind.map(|kind| self.save(conn, kind, ReviewStatus::Pending))
+                    .transpose()
+            }) {
+                Ok(Some(())) => {
+                    self.metadata_editor = None;
+                    self.message = None;
+                }
+                Ok(None) => self.message = None,
+                Err(error) => self.message = Some(error.to_string()),
+            }
+            return;
+        }
         if let Some(input) = &mut self.input {
             match key {
                 KeyCode::Esc => {
@@ -184,6 +235,12 @@ impl Review {
             }
             return;
         }
+        let key = tree::navigation_key(key);
+        if let Some(position) = crate::list::edge(key, self.rows.len()) {
+            self.cursor = position;
+            self.details_scroll = 0;
+            return;
+        }
         if matches!(key, KeyCode::Char('[' | ']')) {
             if let Some(index) = self
                 .batch
@@ -197,20 +254,21 @@ impl Review {
                 };
                 let id = self.batches[next].clone();
                 self.batch = None;
+                self.collapsed_folders.clear();
+                self.collapsed_files.clear();
                 self.load(conn, Some(&id));
             }
             return;
         }
-        let Some(op) = self.selected() else { return };
         match key {
+            KeyCode::Left | KeyCode::Right | KeyCode::Enter => self.tree_key(key),
             KeyCode::Up | KeyCode::Char('k') => {
                 self.cursor = self.cursor.saturating_sub(1);
                 self.details_scroll = 0;
                 self.message = None;
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                self.cursor =
-                    (self.cursor + 1).min(self.batch.as_ref().unwrap().operations.len() - 1);
+                self.cursor = (self.cursor + 1).min(self.rows.len().saturating_sub(1));
                 self.details_scroll = 0;
                 self.message = None;
             }
@@ -219,20 +277,49 @@ impl Review {
                 self.details_scroll =
                     (self.details_scroll + 1).min(self.detail_lines().len().saturating_sub(1))
             }
-            KeyCode::Char('e') => match edit_value(&op.kind) {
-                Some(input) => self.input = Some(input),
-                None => self.message = Some("Artwork proposals can be accepted or rejected".into()),
-            },
-            KeyCode::Char(' ' | 'r') => {
-                let status = if key == KeyCode::Char('r') {
-                    ReviewStatus::Rejected
-                } else if op.review == ReviewStatus::Accepted {
-                    ReviewStatus::Pending
-                } else {
-                    ReviewStatus::Accepted
+            KeyCode::Char('e') => {
+                if let Some(op) = self.selected() {
+                    if let Some(editor) = crate::metadata_editor::MetadataEditor::new(&op.kind) {
+                        self.metadata_editor = Some(editor);
+                        self.message = None;
+                        return;
+                    }
+                    match destination(&op.kind).map(str::to_owned) {
+                        Some(input) => self.input = Some(input),
+                        None => {
+                            self.message =
+                                Some("Artwork proposals can be accepted or rejected".into())
+                        }
+                    }
+                }
+            }
+            KeyCode::Char(' ' | 'r' | 'A' | 'R') => {
+                let indices = self.scope(matches!(key, KeyCode::Char('A' | 'R')));
+                let Some(batch) = &self.batch else { return };
+                let status = match key {
+                    KeyCode::Char('r' | 'R') => ReviewStatus::Rejected,
+                    KeyCode::Char(' ')
+                        if indices.iter().all(|index| {
+                            batch.operations[*index].review == ReviewStatus::Accepted
+                        }) =>
+                    {
+                        ReviewStatus::Pending
+                    }
+                    _ => ReviewStatus::Accepted,
                 };
                 self.message = self
-                    .save(conn, op.kind.clone(), status)
+                    .save_scope(
+                        conn,
+                        &indices,
+                        status,
+                        matches!(key, KeyCode::Char('A' | 'R')),
+                    )
+                    .err()
+                    .map(|error| error.to_string());
+            }
+            KeyCode::Char('J' | 'K') => {
+                self.message = self
+                    .reorder(conn, key == KeyCode::Char('J'))
                     .err()
                     .map(|error| error.to_string());
             }
@@ -246,40 +333,240 @@ impl Review {
         kind: OperationKind,
         status: ReviewStatus,
     ) -> Result<()> {
+        let index = self
+            .selected_index()
+            .ok_or_else(|| anyhow!("no operation selected"))?;
         let batch = self
             .batch
             .as_mut()
             .ok_or_else(|| anyhow!("no prepared batch"))?;
-        let op = &mut batch.operations[self.cursor];
+        let (earlier, remaining) = batch.operations.split_at_mut(index);
+        let op = &mut remaining[0];
         if kind != op.kind || status == ReviewStatus::Accepted {
             let mut candidate = op.clone();
             candidate.kind = kind.clone();
-            tagwise_operations::validate_review(conn, &candidate).map_err(|error| match error {
-                tagwise_operations::ValidationError::Conflict(conflict) => {
-                    anyhow!("Conflict: {}", conflict.reason)
-                }
-                error => anyhow!(error),
-            })?;
+            validate_review(conn, &candidate, earlier)?;
         }
         *op = operation_store::save_review(conn, &batch.id, op, kind, status)?;
         Ok(())
     }
 
-    fn selected(&self) -> Option<&Operation> {
-        self.batch.as_ref()?.operations.get(self.cursor)
+    fn rebuild_rows(&mut self) {
+        self.rows.clear();
+        let Some(batch) = &self.batch else { return };
+        if batch.operations.is_empty() {
+            return;
+        }
+        self.rows.push((0, Row::Folder(String::new())));
+        if self.collapsed_folders.contains("") {
+            return;
+        }
+        let mut tree = Tree::<usize>::default();
+        let mut groups = Vec::<(&str, Vec<usize>)>::new();
+        let mut file_indices = HashMap::new();
+        for (index, op) in batch.operations.iter().enumerate() {
+            let file_index = *file_indices.entry(op.target.as_str()).or_insert_with(|| {
+                let index = groups.len();
+                groups.push((&op.target, Vec::new()));
+                tree.push(&op.target, index);
+                index
+            });
+            groups[file_index].1.push(index);
+        }
+        tree.visit(&self.collapsed_folders, |depth, entry| match entry {
+            Entry::Folder(path) => self.rows.push((depth + 1, Row::Folder(path.into()))),
+            Entry::File(index) => {
+                let (path, operations) = &groups[*index];
+                self.rows.push((depth + 1, Row::File((*path).into())));
+                if !self.collapsed_files.contains(*path) {
+                    self.rows.extend(
+                        operations
+                            .iter()
+                            .map(|&index| (depth + 2, Row::Operation(index))),
+                    );
+                }
+            }
+        });
     }
 
-    pub fn view(&self, height: u16) -> Text<'static> {
+    fn tree_key(&mut self, key: KeyCode) {
+        let Some((depth, row)) = self.rows.get(self.cursor) else {
+            return;
+        };
+        let branch = match row {
+            Row::Folder(path) => Some((path, &mut self.collapsed_folders)),
+            Row::File(path) => Some((path, &mut self.collapsed_files)),
+            Row::Operation(_) => None,
+        };
+        if let Some((path, collapsed)) = branch {
+            let is_closed = collapsed.contains(path);
+            if key != KeyCode::Right && !is_closed {
+                collapsed.insert(path.clone());
+                self.rebuild_rows();
+                self.details_scroll = 0;
+                return;
+            }
+            if key != KeyCode::Left && is_closed {
+                collapsed.remove(path);
+                self.rebuild_rows();
+                self.details_scroll = 0;
+                return;
+            }
+        }
+        if key == KeyCode::Left
+            && let Some(parent) = self.rows[..self.cursor]
+                .iter()
+                .rposition(|(parent, _)| parent < depth)
+        {
+            self.cursor = parent;
+            self.details_scroll = 0;
+        }
+    }
+
+    fn selected_index(&self) -> Option<usize> {
+        match &self.rows.get(self.cursor)?.1 {
+            Row::Operation(index) => Some(*index),
+            _ => None,
+        }
+    }
+
+    fn selected(&self) -> Option<&Operation> {
+        self.batch.as_ref()?.operations.get(self.selected_index()?)
+    }
+
+    fn scope(&self, all: bool) -> Vec<usize> {
+        let Some(batch) = &self.batch else {
+            return Vec::new();
+        };
+        batch
+            .operations
+            .iter()
+            .enumerate()
+            .filter_map(|(index, op)| {
+                let matches = match self.rows.get(self.cursor).map(|(_, row)| row) {
+                    Some(Row::Folder(directory)) => Path::new(&op.target).starts_with(directory),
+                    Some(Row::File(target)) if all => folder(&op.target) == folder(target),
+                    Some(Row::File(target)) => &op.target == target,
+                    Some(Row::Operation(selected)) if all => {
+                        folder(&op.target) == folder(&batch.operations[*selected].target)
+                    }
+                    Some(Row::Operation(selected)) => index == *selected,
+                    None => false,
+                };
+                matches.then_some(index)
+            })
+            .collect()
+    }
+
+    fn save_scope(
+        &mut self,
+        conn: &mut Connection,
+        indices: &[usize],
+        status: ReviewStatus,
+        bulk: bool,
+    ) -> Result<()> {
+        let Some(batch) = &mut self.batch else {
+            return Ok(());
+        };
+        let tx = conn.transaction()?;
+        let mut updated = Vec::new();
+        for &index in indices {
+            let op = &batch.operations[index];
+            if op.review == status {
+                continue;
+            }
+            if status == ReviewStatus::Accepted && !bulk {
+                validate_review(&tx, op, &batch.operations[..index])?;
+            }
+            updated.push((
+                index,
+                operation_store::save_review(&tx, &batch.id, op, op.kind.clone(), status.clone())?,
+            ));
+        }
+        tx.commit()?;
+        for (index, op) in updated {
+            batch.operations[index] = op;
+        }
+        Ok(())
+    }
+
+    fn reorder(&mut self, conn: &mut Connection, down: bool) -> Result<()> {
+        let Some(batch) = &self.batch else {
+            return Ok(());
+        };
+        let target = match self.rows.get(self.cursor).map(|(_, row)| row) {
+            Some(Row::File(target)) => target.clone(),
+            Some(Row::Operation(index)) => batch.operations[*index].target.clone(),
+            _ => return Ok(()),
+        };
+        let mut files: Vec<_> = self
+            .rows
+            .iter()
+            .filter_map(|(_, row)| match row {
+                Row::File(file) if folder(file) == folder(&target) => Some(file.as_str()),
+                _ => None,
+            })
+            .collect();
+        let Some(index) = files.iter().position(|file| *file == target) else {
+            return Ok(());
+        };
+        let next = if down {
+            index + 1
+        } else {
+            index.saturating_sub(1)
+        };
+        if next == index || next >= files.len() {
+            return Ok(());
+        }
+        files.swap(index, next);
+        let mut groups = HashMap::<&str, Vec<usize>>::new();
+        for (index, op) in batch.operations.iter().enumerate() {
+            groups.entry(&op.target).or_default().push(index);
+        }
+        let mut reordered = files.iter().flat_map(|file| groups[file].iter().copied());
+        let order: Vec<_> = batch
+            .operations
+            .iter()
+            .enumerate()
+            .map(|(index, op)| {
+                if folder(&op.target) == folder(&target) {
+                    reordered.next().unwrap()
+                } else {
+                    index
+                }
+            })
+            .collect();
+        operation_store::reorder_review(conn, batch, &order)?;
+        let id = batch.id.clone();
+        self.load(conn, Some(&id));
+        self.cursor = self
+            .rows
+            .iter()
+            .position(|(_, row)| matches!(row, Row::File(path) if path == &target))
+            .unwrap_or_default();
+        Ok(())
+    }
+
+    pub fn view(&self, height: u16, theme: &Theme) -> Text<'static> {
+        if let Some(editor) = &self.metadata_editor {
+            return editor.view(height, theme, self.message.as_deref());
+        }
         if self.running() {
-            return Text::from("Generating operations…");
+            return Text::from(Line::styled("Generating operations…", theme.warning));
         }
         let mut lines = Vec::new();
         if let Some(message) = &self.message {
-            lines.push(message.escape_debug().to_string());
+            lines.push(Line::styled(
+                message.escape_debug().to_string(),
+                theme.warning,
+            ));
         }
         let Some(batch) = &self.batch else {
-            lines.push("No prepared batch · generate proposals from Producers".into());
-            return Text::from(lines.join("\n"));
+            lines.push(Line::styled(
+                "No prepared batch · generate proposals from Producers",
+                theme.muted,
+            ));
+            return Text::from(lines);
         };
         let accepted = batch
             .operations
@@ -291,41 +578,82 @@ impl Review {
             .iter()
             .filter(|op| op.review == ReviewStatus::Rejected)
             .count();
-        lines.push(format!(
-            "Batch {:.8} · {} operations",
-            batch.id,
-            batch.operations.len()
+        let position = self
+            .batches
+            .iter()
+            .position(|id| id == &batch.id)
+            .unwrap_or_default()
+            + 1;
+        lines.push(Line::styled(
+            format!(
+                "Batch {position}/{} · {:.8} · {} operations",
+                self.batches.len(),
+                batch.id,
+                batch.operations.len()
+            ),
+            theme.heading,
         ));
-        lines.push(format!("{accepted} accepted · {rejected} rejected"));
+        lines.push(Line::from(vec![
+            Span::styled(format!("{accepted} accepted"), theme.success),
+            Span::styled(" · ", theme.muted),
+            Span::styled(format!("{rejected} rejected"), theme.danger),
+        ]));
         if let Some(input) = &self.input {
-            lines.push(
-                self.selected()
-                    .and_then(|op| destination(&op.kind))
-                    .map_or("Edit metadata JSON", |_| "Edit relative destination")
-                    .into(),
-            );
-            lines.push(format!("> {}▏", input.escape_debug()));
-            return Text::from(lines.join("\n"));
+            lines.push(Line::styled("Edit relative destination", theme.heading));
+            lines.push(Line::styled(
+                format!("> {}▏", input.escape_debug()),
+                theme.accent,
+            ));
+            return Text::from(lines);
         }
         if batch.operations.is_empty() {
-            lines.push("No proposed changes".into());
+            lines.push(Line::styled("No proposed changes", theme.muted));
         }
         let count = usize::from(height).saturating_sub(lines.len());
         let start = (self.cursor + 1).saturating_sub(count);
-        for (index, op) in batch.operations.iter().enumerate().skip(start).take(count) {
-            let marker = if index == self.cursor { ">" } else { " " };
-            let status = match op.review {
-                ReviewStatus::Accepted => "Accepted",
-                ReviewStatus::Rejected => "Rejected",
-                ReviewStatus::Pending => "Pending",
+        for (index, (depth, row)) in self.rows.iter().enumerate().skip(start).take(count) {
+            let content = match row {
+                Row::Folder(path) => {
+                    let label = if path.is_empty() {
+                        "Library root"
+                    } else {
+                        tree::name(path)
+                    };
+                    vec![Span::styled(
+                        format!(
+                            "{} {}",
+                            tree::branch(self.collapsed_folders.contains(path)),
+                            label.escape_debug()
+                        ),
+                        theme.folder,
+                    )]
+                }
+                Row::File(path) => vec![
+                    Span::styled(
+                        format!("{} ", tree::branch(self.collapsed_files.contains(path))),
+                        theme.muted,
+                    ),
+                    Span::styled(tree::name(path).escape_debug().to_string(), theme.file),
+                ],
+                Row::Operation(index) => {
+                    let op = &batch.operations[*index];
+                    let (status, style) = match op.review {
+                        ReviewStatus::Accepted => ("Accepted", theme.success),
+                        ReviewStatus::Rejected => ("Rejected", theme.danger),
+                        ReviewStatus::Pending => ("Pending", theme.warning),
+                    };
+                    vec![
+                        Span::styled(format!("  {status}"), style),
+                        Span::styled(
+                            format!(" · {} · {}", label(&op.kind), op.producer_id.escape_debug()),
+                            theme.muted,
+                        ),
+                    ]
+                }
             };
-            lines.push(format!(
-                "{marker} {status} · {} · {}",
-                label(&op.kind),
-                op.target.escape_debug()
-            ));
+            lines.push(theme.list_row(*depth, index == self.cursor, content));
         }
-        Text::from(lines.join("\n"))
+        Text::from(lines)
     }
 
     pub fn inspector(&self) -> Text<'static> {
@@ -340,7 +668,15 @@ impl Review {
 
     fn detail_lines(&self) -> Vec<String> {
         let Some(op) = self.selected() else {
-            return Vec::new();
+            let scope = self.scope(false);
+            return if scope.is_empty() {
+                Vec::new()
+            } else {
+                vec![
+                    format!("{} operations", scope.len()),
+                    "Space Accept/reset · r Reject".into(),
+                ]
+            };
         };
         let mut lines = vec![
             op.target.escape_debug().to_string(),
@@ -373,6 +709,16 @@ impl Review {
         }
         lines
     }
+}
+
+fn validate_review(conn: &Connection, candidate: &Operation, earlier: &[Operation]) -> Result<()> {
+    tagwise_operations::validate_batch_review(conn, candidate, earlier).map_err(|error| match error
+    {
+        tagwise_operations::ValidationError::Conflict(conflict) => {
+            anyhow!("Conflict: {}", conflict.reason)
+        }
+        error => anyhow!(error),
+    })
 }
 
 fn tag_diff(before: Option<&Tags>, field: &str, values: &[String]) -> String {
@@ -414,19 +760,9 @@ fn destination(kind: &OperationKind) -> Option<&str> {
     }
 }
 
-fn edit_value(kind: &OperationKind) -> Option<String> {
-    match kind {
-        OperationKind::UpdateTags { tags } => serde_json::to_string(tags).ok(),
-        OperationKind::RemoveTags { fields } => serde_json::to_string(fields).ok(),
-        _ => destination(kind).map(str::to_owned),
-    }
-}
-
 fn edited_kind(kind: &OperationKind, value: &str) -> Result<OperationKind> {
     let mut edited = kind.clone();
     match &mut edited {
-        OperationKind::UpdateTags { tags } => *tags = serde_json::from_str(value)?,
-        OperationKind::RemoveTags { fields } => *fields = serde_json::from_str(value)?,
         OperationKind::RenameFile { destination }
         | OperationKind::MoveFile { destination }
         | OperationKind::RenameDirectory { destination }
@@ -441,7 +777,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn editing_preserves_operation_kind_and_rejects_malformed_tag_input() {
+    fn editing_preserves_destination_operation_kind() {
         let rename = OperationKind::RenameFile {
             destination: "old.mp3".into(),
         };
@@ -449,14 +785,6 @@ mod tests {
             edited_kind(&rename, "new.mp3").unwrap(),
             OperationKind::RenameFile {
                 destination: "new.mp3".into()
-            }
-        );
-        let tags = OperationKind::UpdateTags { tags: Tags::new() };
-        assert!(edited_kind(&tags, r#"{"title":"not a list"}"#).is_err());
-        assert_eq!(
-            edited_kind(&tags, r#"{"title":["New"]}"#).unwrap(),
-            OperationKind::UpdateTags {
-                tags: Tags::from([("title".into(), vec!["New".into()])])
             }
         );
     }

@@ -5,7 +5,7 @@ use std::{
 
 use anyhow::{Result, anyhow};
 use crossterm::event::KeyCode;
-use ratatui::text::Text;
+use ratatui::text::{Line, Span, Text};
 use rusqlite::Connection;
 use tagwise_core::{BatchStatus, ExecutionStatus, OperationBatch, OperationKind};
 use tagwise_database::operation_store::{self, HistoryEvent};
@@ -126,6 +126,11 @@ impl History {
         } else {
             (&mut self.batch_cursor, self.batches.len())
         };
+        if let Some(position) = crate::list::edge(key, count) {
+            *cursor = position;
+            self.scroll = 0;
+            return false;
+        }
         match key {
             KeyCode::Up | KeyCode::Char('k') => {
                 *cursor = cursor.saturating_sub(1);
@@ -198,7 +203,7 @@ impl History {
         }
     }
 
-    pub fn view(&self, height: u16) -> Text<'static> {
+    pub fn view(&self, height: u16, theme: &crate::theme::Theme) -> Text<'static> {
         if self.running() {
             return Text::from("Rolling back recorded changes…");
         }
@@ -212,22 +217,28 @@ impl History {
         let mut lines = self
             .message
             .iter()
-            .map(|message| message.escape_debug().to_string())
+            .map(|message| Line::styled(message.escape_debug().to_string(), theme.warning))
             .collect::<Vec<_>>();
         let count = usize::from(height).saturating_sub(lines.len() + 1);
         if let Some((batch, _)) = &self.detail {
-            lines.push(format!(
-                "Batch {:.8} · {:?}",
-                batch.id.escape_debug().to_string(),
-                batch.status
+            lines.push(Line::styled(
+                format!(
+                    "Batch {:.8} · {:?}",
+                    batch.id.escape_debug().to_string(),
+                    batch.status
+                ),
+                theme.heading,
             ));
             let start = (self.cursor + 1).saturating_sub(count);
             for (index, op) in batch.operations.iter().enumerate().skip(start).take(count) {
-                let marker = if index == self.cursor { ">" } else { " " };
-                lines.push(format!(
-                    "{marker} {:?} · {}",
-                    op.execution,
-                    op.target.escape_debug()
+                lines.push(theme.list_row(
+                    0,
+                    index == self.cursor,
+                    [Span::raw(format!(
+                        "{:?} · {}",
+                        op.execution,
+                        op.target.escape_debug()
+                    ))],
                 ));
             }
         } else {
@@ -243,16 +254,19 @@ impl History {
             for (index, (id, state, created)) in
                 self.batches.iter().enumerate().skip(start).take(count)
             {
-                let marker = if index == self.batch_cursor { ">" } else { " " };
-                lines.push(format!(
-                    "{marker} {:.8} · {} · {}",
-                    id.escape_debug().to_string(),
-                    state.replace('_', " "),
-                    created.escape_debug()
+                lines.push(theme.list_row(
+                    0,
+                    index == self.batch_cursor,
+                    [Span::raw(format!(
+                        "{:.8} · {} · {}",
+                        id.escape_debug().to_string(),
+                        state.replace('_', " "),
+                        created.escape_debug()
+                    ))],
                 ));
             }
         }
-        Text::from(lines.join("\n"))
+        Text::from(lines)
     }
 
     fn details(&self) -> Vec<String> {

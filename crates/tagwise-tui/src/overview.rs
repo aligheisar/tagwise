@@ -1,13 +1,28 @@
+use std::collections::HashSet;
+
 use crossterm::event::KeyCode;
-use ratatui::text::Text;
+use ratatui::text::{Line, Span, Text};
 use rusqlite::Connection;
 use tagwise_core::IndexedFile;
 use tagwise_database::{RegisteredLibrary, indexed_files};
+
+use crate::{
+    theme::Theme,
+    tree::{self, Entry, Tree},
+};
+
+enum Row {
+    Folder(String),
+    File(usize),
+}
 
 pub struct Overview {
     root: String,
     files: Vec<IndexedFile>,
     missing: usize,
+    tree: Tree<usize>,
+    rows: Vec<(usize, Row)>,
+    collapsed: HashSet<String>,
     cursor: usize,
     error: Option<String>,
 }
@@ -19,54 +34,137 @@ impl Overview {
             Err(error) => (Vec::new(), Some(error.to_string())),
         };
         let missing = files.iter().filter(|file| file.missing).count();
-        Self {
+        let mut tree = Tree::default();
+        for (index, file) in files.iter().enumerate() {
+            tree.push(&file.path, index);
+        }
+        let mut overview = Self {
             root: library.root.clone(),
             files,
             missing,
+            tree,
+            rows: Vec::new(),
+            collapsed: HashSet::new(),
             cursor: 0,
             error,
-        }
+        };
+        overview.rebuild();
+        overview
+    }
+
+    fn rebuild(&mut self) {
+        self.rows.clear();
+        self.tree.visit(&self.collapsed, |depth, entry| {
+            let row = match entry {
+                Entry::Folder(path) => Row::Folder(path.into()),
+                Entry::File(index) => Row::File(*index),
+            };
+            self.rows.push((depth, row));
+        });
     }
 
     pub fn key(&mut self, key: KeyCode) {
-        let last = self.files.len().saturating_sub(1);
+        let key = tree::navigation_key(key);
+        if matches!(key, KeyCode::Left | KeyCode::Right | KeyCode::Enter)
+            && let Some((depth, row)) = self.rows.get(self.cursor)
+        {
+            if let Row::Folder(path) = row {
+                let collapsed = self.collapsed.contains(path);
+                if key != KeyCode::Right && !collapsed {
+                    self.collapsed.insert(path.clone());
+                    self.rebuild();
+                    return;
+                }
+                if key != KeyCode::Left && collapsed {
+                    self.collapsed.remove(path);
+                    self.rebuild();
+                    return;
+                }
+            }
+            if key == KeyCode::Left
+                && let Some(parent) = self.rows[..self.cursor]
+                    .iter()
+                    .rposition(|(parent, _)| parent < depth)
+            {
+                self.cursor = parent;
+            }
+            return;
+        }
+        let last = self.rows.len().saturating_sub(1);
         self.cursor = match key {
             KeyCode::Up | KeyCode::Char('k') => self.cursor.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') => (self.cursor + 1).min(last),
-            KeyCode::Home => 0,
-            KeyCode::End => last,
-            _ => self.cursor,
+            _ => crate::list::edge(key, self.rows.len()).unwrap_or(self.cursor),
         };
     }
 
-    pub fn view(&self, height: u16) -> Text<'static> {
+    pub fn view(&self, height: u16, theme: &Theme) -> Text<'static> {
         if let Some(error) = &self.error {
-            return Text::from(format!("Could not load library index\n{error}"));
+            return Text::from(vec![
+                Line::styled("Could not load library index", theme.danger),
+                Line::styled(error.escape_debug().to_string(), theme.danger),
+            ]);
         }
         let mut lines = vec![
-            format!("Folder: {}", self.root.escape_debug()),
-            format!(
-                "{} indexed  ·  {} missing",
-                self.files.len() - self.missing,
-                self.missing
+            Line::styled(
+                format!("Folder: {}", self.root.escape_debug()),
+                theme.heading,
             ),
+            Line::from(vec![
+                Span::styled(
+                    format!("{} indexed", self.files.len() - self.missing),
+                    theme.success,
+                ),
+                Span::styled("  ·  ", theme.muted),
+                Span::styled(
+                    format!("{} missing", self.missing),
+                    if self.missing == 0 {
+                        theme.muted
+                    } else {
+                        theme.warning
+                    },
+                ),
+            ]),
         ];
         if self.files.is_empty() {
-            lines.push("No indexed files yet".into());
+            lines.push(Line::styled("No indexed files yet", theme.muted));
         }
         let count = usize::from(height).saturating_sub(lines.len());
         let start = (self.cursor + 1).saturating_sub(count);
-        for (index, file) in self.files.iter().enumerate().skip(start).take(count) {
-            let marker = if index == self.cursor { ">" } else { " " };
-            let status = if file.missing { " [missing]" } else { "" };
-            lines.push(format!("{marker} {status} {}", file.path.escape_debug()));
+        for (index, (depth, row)) in self.rows.iter().enumerate().skip(start).take(count) {
+            let content = match row {
+                Row::Folder(path) => vec![Span::styled(
+                    format!(
+                        "{} {}/",
+                        tree::branch(self.collapsed.contains(path)),
+                        tree::name(path).escape_debug()
+                    ),
+                    theme.folder,
+                )],
+                Row::File(index) => {
+                    let file = &self.files[*index];
+                    let mut spans = vec![Span::styled(
+                        format!("  {}", tree::name(&file.path).escape_debug()),
+                        theme.file,
+                    )];
+                    if file.missing {
+                        spans.push(Span::styled(" [missing]", theme.warning));
+                    }
+                    spans
+                }
+            };
+            lines.push(theme.list_row(*depth, index == self.cursor, content));
         }
-        Text::from(lines.join("\n"))
+        Text::from(lines)
     }
 
     pub fn inspector(&self) -> Text<'static> {
-        let Some(file) = self.files.get(self.cursor) else {
-            return Text::from("File details appear here when the library has indexed files.");
+        let file = match self.rows.get(self.cursor) {
+            Some((_, Row::File(index))) => &self.files[*index],
+            Some((_, Row::Folder(path))) => return Text::from(format!("{}/", path.escape_debug())),
+            None => {
+                return Text::from("File details appear here when the library has indexed files.");
+            }
         };
         let mut lines = vec![
             file.path.escape_debug().to_string(),
@@ -102,7 +200,12 @@ mod tests {
         overview.key(KeyCode::End);
         assert_eq!(overview.cursor, 0);
         assert_eq!(
-            overview.view(8).lines.last().unwrap().to_string(),
+            overview
+                .view(8, &Theme::default())
+                .lines
+                .last()
+                .unwrap()
+                .to_string(),
             "No indexed files yet"
         );
 
@@ -112,7 +215,7 @@ mod tests {
         let overview = Overview::load(&conn, &library);
         assert!(overview.error.is_some());
         assert_eq!(
-            overview.view(8).lines[0].to_string(),
+            overview.view(8, &Theme::default()).lines[0].to_string(),
             "Could not load library index"
         );
     }

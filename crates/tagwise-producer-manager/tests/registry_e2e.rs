@@ -1,7 +1,7 @@
 use std::{fs, path::Path};
 
-use tagwise_producer_manager::{ProducerManager, ProducerConfig};
 use tagwise_plugin_protocol::ArgumentValue;
+use tagwise_producer_manager::{ProducerConfig, ProducerManager};
 
 fn project(path: &Path) {
     fs::create_dir_all(path.join("src")).unwrap();
@@ -197,4 +197,119 @@ fn artifacts(dir: &Path) -> Vec<(std::path::PathBuf, std::time::SystemTime)> {
         .collect();
     artifacts.sort();
     artifacts
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ordered_review_allows_vacated_destinations_and_filters_repeated_tags() {
+    use serde_json::json;
+    use tagwise_core::{BatchStatus, ExecutionStatus, ReviewStatus};
+    use tagwise_database::{indexed_files, operation_store, synchronize};
+    use tagwise_metadata::{LoftyMetadata, read_common_tags};
+
+    let temp = tempfile::tempdir().unwrap();
+    let manager = ProducerManager {
+        installed: temp.path().join("plugins"),
+        built_in: vec![],
+        builds: temp.path().join("builds"),
+        cargo: "cargo".into(),
+    };
+    let music = temp.path().join("music");
+    fs::create_dir(&music).unwrap();
+    let audio = include_bytes!("../../tagwise-metadata/tests/fixtures/silence.mp3");
+    for name in ["a.mp3", "c.mp3"] {
+        fs::write(music.join(name), audio).unwrap();
+    }
+    let mut conn = tagwise_database::open_in_memory().unwrap();
+    tagwise_database::LibraryService::new(&mut conn)
+        .register("lib", "Music", &music, "now")
+        .unwrap();
+    synchronize(&mut conn, "lib", &LoftyMetadata, |_| {}).unwrap();
+    let files = indexed_files(&conn, "lib").unwrap();
+    let rename = |id: &str, destination: &str| {
+        json!({
+            "target": {"type": "file", "id": id},
+            "kind": {"type": "rename_file", "destination": destination},
+        })
+    };
+    let tag = json!({
+        "target": {"type": "file", "id": files[1].id},
+        "kind": {"type": "update_tags", "tags": {"title": ["Ordered title"]}},
+    });
+    for (id, proposals) in [
+        (
+            "stage-one",
+            vec![rename(&files[0].id, "b.mp3"), tag.clone()],
+        ),
+        ("stage-two", vec![tag, rename(&files[1].id, "a.mp3")]),
+    ] {
+        let project_path = manager.installed.join(id);
+        project(&project_path);
+        let description = json!({"protocol_version": 1, "payload": {"type": "metadata", "metadata": {
+            "id": id, "name": id, "title": id, "description": "", "version": "1", "tags": [], "arguments": [],
+        }}});
+        let output = json!({"protocol_version": 1, "payload": {"type": "output", "output": {
+            "proposals": proposals, "diagnostics": [],
+        }}});
+        fs::write(project_path.join("src/main.rs"), format!(r#"
+            use std::io::Read;
+            fn main() {{
+                let mut request = String::new();
+                std::io::stdin().read_to_string(&mut request).unwrap();
+                println!("{{}}", if request.contains("\"describe\"") {{ {description:?} }} else {{ {output:?} }});
+            }}
+        "#, description = description.to_string(), output = output.to_string())).unwrap();
+    }
+    let registry = manager.refresh(&conn);
+    let ordered = ["stage-one", "stage-two"].map(str::to_owned);
+    let mut rejected = registry
+        .run_ordered(&mut conn, &ordered, "lib", "rejected")
+        .unwrap()
+        .batch;
+    assert_eq!(rejected.operations.len(), 3);
+    tagwise_operations::validate_batch_review(
+        &conn,
+        &rejected.operations[2],
+        &rejected.operations[..2],
+    )
+    .unwrap();
+    rejected.operations[0].review = ReviewStatus::Rejected;
+    rejected.operations[2].review = ReviewStatus::Accepted;
+    tagwise_operations::execute_batch(&mut conn, &mut rejected, "now").unwrap();
+    assert_eq!(rejected.operations[2].execution, ExecutionStatus::Conflict);
+    assert_eq!(fs::read(music.join("a.mp3")).unwrap(), audio);
+    assert_eq!(fs::read(music.join("c.mp3")).unwrap(), audio);
+    assert!(!music.join("b.mp3").exists());
+
+    let mut accepted = registry
+        .run_ordered(&mut conn, &ordered, "lib", "accepted")
+        .unwrap()
+        .batch;
+    operation_store::prepare(&mut conn, &accepted, "now").unwrap();
+    for index in 0..accepted.operations.len() {
+        let op = &accepted.operations[index];
+        tagwise_operations::validate_batch_review(&conn, op, &accepted.operations[..index])
+            .unwrap();
+        accepted.operations[index] = operation_store::save_review(
+            &conn,
+            &accepted.id,
+            op,
+            op.kind.clone(),
+            ReviewStatus::Accepted,
+        )
+        .unwrap();
+    }
+    tagwise_operations::execute_prepared_batch(&mut conn, &mut accepted, "now").unwrap();
+    assert_eq!(
+        accepted.status,
+        BatchStatus::Applied,
+        "{:#?}",
+        accepted.operations
+    );
+    assert!(!music.join("c.mp3").exists());
+    assert_eq!(
+        read_common_tags(&music.join("a.mp3")).unwrap()["title"],
+        ["Ordered title"]
+    );
+    assert_eq!(fs::read(music.join("b.mp3")).unwrap(), audio);
 }

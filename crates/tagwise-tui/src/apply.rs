@@ -7,7 +7,7 @@ use std::{
 use anyhow::Result;
 use ratatui::text::Text;
 use tagwise_core::{BatchStatus, ExecutionStatus, OperationBatch, ReviewStatus};
-use tagwise_operations::{ApplyEvent, execute_prepared_batch_with_progress};
+use tagwise_operations::{ApplyEvent, execute_prepared_batch_tuned};
 
 #[derive(Default)]
 struct Progress {
@@ -95,9 +95,22 @@ impl Apply {
                     conn.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |row| {
                         row.get(0)
                     })?;
-                execute_prepared_batch_with_progress(&mut conn, &mut batch, &timestamp, |event| {
-                    progress.lock().unwrap().record(event);
-                })?;
+                let batch_size =
+                    crate::settings::read_limit("TAGWISE_TAG_WRITE_BATCH_SIZE", 128, 4096)?;
+                let concurrency =
+                    crate::settings::read_limit("TAGWISE_TAG_WRITE_CONCURRENCY", 8, 256)?;
+                tracing::info!(batch = %batch.id, batch_size, concurrency, "apply started");
+                execute_prepared_batch_tuned(
+                    &mut conn,
+                    &mut batch,
+                    &timestamp,
+                    batch_size,
+                    concurrency,
+                    |event| {
+                        progress.lock().unwrap().record(event);
+                    },
+                )?;
+                tracing::info!(batch = %batch.id, status = ?batch.status, "apply finished");
                 Ok(batch.status)
             }) {
             Ok(worker) => self.worker = Some(worker),
@@ -141,6 +154,18 @@ impl Apply {
             "Applying accepted operations…"
         } else {
             "↑↓ j/k Scroll issues  ·  Enter/Esc Overview  ·  q Quit"
+        }
+    }
+
+    pub fn jump(&mut self, key: crossterm::event::KeyCode) {
+        let count = self
+            .progress
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .issues
+            .len();
+        if let Some(position) = crate::list::edge(key, count) {
+            self.scroll = position;
         }
     }
 
