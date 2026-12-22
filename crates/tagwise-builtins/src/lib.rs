@@ -12,6 +12,7 @@ const DEFAULT_SEPARATOR: &str = ", ";
 pub enum Builtin {
     SplitArtistTags,
     CombineArtistTags,
+    SetAlbumArtist,
     RemixTag,
     RemoveRemixTag,
     Renamer,
@@ -31,6 +32,12 @@ impl Producer for Builtin {
                 "combine-artist-tags",
                 "Combine Artist Tags",
                 "Join multiple artist and album artist values.",
+                vec!["metadata", "artist"],
+            ),
+            SetAlbumArtist => (
+                "set-album-artist",
+                "Set Album Artist",
+                "Set the album artist from the first artist.",
                 vec!["metadata", "artist"],
             ),
             RemixTag => (
@@ -59,6 +66,18 @@ impl Producer for Builtin {
                 required: false,
                 kind: ArgumentKind::String { choices: None },
                 value: Some(ArgumentValue::String(DEFAULT_SEPARATOR.into())),
+            }]
+        } else if matches!(self, SetAlbumArtist) {
+            vec![ProducerArgument {
+                name: "separators".into(),
+                description: "Characters used to split combined artist names.".into(),
+                required: false,
+                kind: ArgumentKind::MultiSelect {
+                    choices: [",", ";", "&", "/"].map(str::to_owned).into(),
+                },
+                value: Some(ArgumentValue::MultiSelect(
+                    [",", ";"].map(str::to_owned).into(),
+                )),
             }]
         } else {
             vec![]
@@ -95,6 +114,13 @@ impl Producer for Builtin {
             let kind = match self {
                 Self::SplitArtistTags | Self::CombineArtistTags => {
                     self.artist_changes(&file, separator)
+                }
+                Self::SetAlbumArtist => {
+                    let Some(ArgumentValue::MultiSelect(separators)) = arguments.get("separators")
+                    else {
+                        return Err("missing artist separators".into());
+                    };
+                    album_artist(&file, separators)
                 }
                 _ => self.title_change(&file),
             };
@@ -164,6 +190,25 @@ impl Builtin {
             tags: [("title".into(), vec![updated])].into(),
         })
     }
+}
+
+fn album_artist(file: &FileSnapshot, separators: &[String]) -> Option<OperationKind> {
+    let artist = trim(file.tags.get("artist")?.first()?);
+    let end = separators
+        .iter()
+        .filter_map(|separator| artist.find(separator))
+        .min();
+    let first = trim(&artist[..end.unwrap_or(artist.len())]);
+    let current = file
+        .tags
+        .get("album_artist")
+        .and_then(|values| values.first());
+    if first.is_empty() || current.is_some_and(|value| trim(value) == first) {
+        return None;
+    }
+    Some(OperationKind::UpdateTags {
+        tags: [("album_artist".into(), vec![first.into()])].into(),
+    })
 }
 
 fn trim(value: &str) -> &str {

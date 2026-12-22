@@ -4,6 +4,7 @@ use std::{fs, process::Command};
 
 use tagwise_core::{BatchStatus, ReviewStatus};
 use tagwise_metadata::{LoftyMetadata, MetadataEdit, MetadataStore, TagEdit};
+use tagwise_producer_manager::ProducerManager;
 
 #[test]
 fn builtins_project_in_order_and_prepared_split_changes_audio_only_after_review() {
@@ -116,4 +117,75 @@ fn builtins_project_in_order_and_prepared_split_changes_audio_only_after_review(
     let tags = tagwise_metadata::read_common_tags(&song).unwrap();
     assert_eq!(tags["artist"], ["A", "B"]);
     assert!(!tags.contains_key("album_artist"));
+    let second = root.join("second.MP3");
+    fs::copy(&song, &second).unwrap();
+    // Distinct projected filenames let the two files share the same producer run.
+    let edited = data.join("second.MP3");
+    LoftyMetadata
+        .write_copy(
+            &second,
+            &edited,
+            &MetadataEdit {
+                tags: vec![TagEdit::Set {
+                    field: "title".into(),
+                    values: vec!["Second".into()],
+                }],
+                ..MetadataEdit::default()
+            },
+        )
+        .unwrap();
+    fs::rename(edited, &second).unwrap();
+    tagwise_database::synchronize(&mut conn, "music", &LoftyMetadata, |_| {}).unwrap();
+    let manager = ProducerManager {
+        installed: data.join("plugins"),
+        built_in: vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins")],
+        builds: data.join("plugin-builds"),
+        cargo: "cargo".into(),
+    };
+    let registry = manager.refresh(&conn);
+    let mut batch = registry
+        .run_ordered(
+            &mut conn,
+            &[
+                "remix-tag",
+                "renamer",
+                "remove-remix-tag",
+                "set-album-artist",
+            ]
+            .map(str::to_owned),
+            "music",
+            "ordered",
+        )
+        .unwrap()
+        .batch;
+    assert_eq!(batch.operations.len(), 8);
+    assert!(root.join("original.MP3").exists());
+    for operation in &mut batch.operations {
+        operation.review = ReviewStatus::Accepted;
+    }
+    tagwise_database::operation_store::prepare(&mut conn, &batch, "now").unwrap();
+    tagwise_operations::execute_prepared_batch_tuned(&mut conn, &mut batch, "now", 16, 2, |_| {})
+        .unwrap();
+    assert_eq!(
+        batch.status,
+        BatchStatus::Applied,
+        "{:#?}",
+        batch.operations
+    );
+    let renamed = root.join("Song (Remix).MP3");
+    let tags = tagwise_metadata::read_common_tags(&renamed).unwrap();
+    assert_eq!(tags["title"], ["Song"]);
+    assert_eq!(tags["album_artist"], ["A"]);
+    assert!(root.join("Second (Remix).MP3").exists());
+    let undo =
+        tagwise_operations::rollback_batch(&mut conn, "ordered", None, "undo-ordered", "now")
+            .unwrap();
+    assert_eq!(undo.status, BatchStatus::Applied, "{:#?}", undo.operations);
+    assert!(song.exists());
+    assert!(second.exists());
+    assert!(
+        !tagwise_metadata::read_common_tags(&song)
+            .unwrap()
+            .contains_key("album_artist")
+    );
 }

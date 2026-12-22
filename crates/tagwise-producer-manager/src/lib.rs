@@ -2,10 +2,11 @@
 mod process;
 mod registry;
 
-pub use registry::{PluginDiagnostic, PluginManager, ProducerConfig, Registry};
+pub use registry::{PluginDiagnostic, ProducerConfig, ProducerManager, Registry};
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::process::Command;
 use std::time::Duration;
 
 use rusqlite::Connection;
@@ -52,6 +53,7 @@ pub struct ProducerRun {
 pub struct ExecutableProducer {
     executable: std::path::PathBuf,
     timeout: Duration,
+    legacy: bool,
     metadata: ProducerMetadata,
 }
 
@@ -61,8 +63,32 @@ impl ExecutableProducer {
     }
 
     pub fn load_with_timeout(executable: &Path, timeout: Duration) -> Result<Self, Error> {
-        let executable = executable.canonicalize()?;
-        let (response, _) = process::exchange(&executable, timeout, &Request::Describe {})?;
+        Self::describe(executable, timeout, false)
+    }
+
+    fn legacy(module: &Path) -> Result<Self, Error> {
+        Self::describe(module, DEFAULT_TIMEOUT, true)
+    }
+
+    fn command(path: &Path, legacy: bool) -> Command {
+        if legacy {
+            let mut command = Command::new("bun");
+            command
+                .args(["-e", include_str!("legacy_bridge.js"), "--"])
+                .arg(path);
+            command
+        } else {
+            Command::new(path)
+        }
+    }
+
+    fn describe(path: &Path, timeout: Duration, legacy: bool) -> Result<Self, Error> {
+        let executable = path.canonicalize()?;
+        let (response, _) = process::exchange(
+            &mut Self::command(&executable, legacy),
+            timeout,
+            &Request::Describe {},
+        )?;
         let Response::Metadata { metadata } = response else {
             return Err(Error::UnexpectedResponse("output"));
         };
@@ -70,6 +96,7 @@ impl ExecutableProducer {
         Ok(Self {
             executable,
             timeout,
+            legacy,
             metadata,
         })
     }
@@ -82,9 +109,14 @@ impl ExecutableProducer {
         &self,
         library: LibrarySnapshot,
         arguments: Arguments,
+        root: &str,
     ) -> Result<(ProducerOutput, String), Error> {
         let request = Request::Run { library, arguments };
-        let (response, stderr) = process::exchange(&self.executable, self.timeout, &request)?;
+        let mut command = Self::command(&self.executable, self.legacy);
+        if self.legacy {
+            command.env("TAGWISE_LEGACY_LIBRARY_ROOT", root);
+        }
+        let (response, stderr) = process::exchange(&mut command, self.timeout, &request)?;
         match response {
             Response::Output { output } => Ok((output, stderr)),
             _ => Err(Error::UnexpectedResponse("metadata")),
@@ -118,8 +150,9 @@ impl ExecutableProducer {
             .flat_map(|file| Path::new(&file.path).ancestors().skip(1))
             .filter(|path| !path.as_os_str().is_empty())
             .collect();
+        let root = library.root.clone();
         let snapshot = snapshot(library, files.values().copied());
-        let (output, stderr) = self.request(snapshot, arguments)?;
+        let (output, stderr) = self.request(snapshot, arguments, &root)?;
         let mut operations = Vec::with_capacity(output.proposals.len());
         for (index, proposal) in output.proposals.into_iter().enumerate() {
             let operation_id = format!("{batch_id}:{index}");

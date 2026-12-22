@@ -328,6 +328,15 @@ pub fn validate(
     library_id: &str,
     operation: &Operation,
 ) -> Result<ValidatedOperation, ValidationError> {
+    validate_with_vacancy(root, library_id, operation, None)
+}
+
+fn validate_with_vacancy(
+    root: &Path,
+    library_id: &str,
+    operation: &Operation,
+    vacated: Option<&ExpectedFileState>,
+) -> Result<ValidatedOperation, ValidationError> {
     operation
         .validate()
         .map_err(|e| ValidationError::Invalid(e.into()))?;
@@ -410,6 +419,11 @@ pub fn validate(
             ));
         }
         match fs::symlink_metadata(&destination) {
+            Ok(_)
+                if vacated.is_some_and(|expected| {
+                    capture_expected_state(&destination, expected)
+                        .is_ok_and(|actual| &actual == expected)
+                }) => {}
             Ok(_) => {
                 return Err(ValidationError::Conflict(Conflict {
                     reason: "destination already exists".into(),
@@ -520,10 +534,24 @@ pub fn validate_indexed_proposal(
     producer_id: &str,
     kind: OperationKind,
 ) -> Result<Operation, ExecuteError> {
+    validate_projected_proposal(conn, file, operation_id, producer_id, kind, None)
+}
+
+/// During ordered planning, a destination may still hold the indexed file
+/// that an earlier proposal is expected to move. Execution always rechecks
+/// the actual destination with no vacancy allowance.
+pub fn validate_projected_proposal(
+    conn: &rusqlite::Connection,
+    file: &tagwise_core::IndexedFile,
+    operation_id: &str,
+    producer_id: &str,
+    kind: OperationKind,
+    vacated: Option<&ExpectedFileState>,
+) -> Result<Operation, ExecuteError> {
     let mut op = indexed_file_proposal(file, operation_id, producer_id, kind)?;
     let guard = registered_guard(conn, &file.library_id)?;
     op.review = ReviewStatus::Accepted;
-    validate(&guard.path, &file.library_id, &op)
+    validate_with_vacancy(&guard.path, &file.library_id, &op, vacated)
         .map_err(|error| ExecuteError::Invalid(error.to_string()))?;
     guard
         .check()
@@ -640,108 +668,298 @@ pub fn execute_prepared_batch(
     batch: &mut tagwise_core::OperationBatch,
     created_at: &str,
 ) -> Result<(), ExecuteError> {
+    execute_prepared_batch_with_progress(conn, batch, created_at, |_| {})
+}
+
+/// Apply notifications follow the durable intent and result records.
+pub enum ApplyEvent<'a> {
+    Started(&'a Operation),
+    Recorded {
+        operation: &'a Operation,
+        detail: &'a str,
+    },
+}
+
+pub fn execute_prepared_batch_with_progress(
+    conn: &mut rusqlite::Connection,
+    batch: &mut tagwise_core::OperationBatch,
+    created_at: &str,
+    progress: impl FnMut(ApplyEvent<'_>),
+) -> Result<(), ExecuteError> {
+    execute_prepared_batch_tuned(conn, batch, created_at, 1, 1, progress)
+}
+
+struct AppliedSource {
+    original: String,
+    baseline: ExpectedFileState,
+    current: String,
+    installed: ExpectedFileState,
+}
+
+/// Run independent tag edits concurrently, retaining sequential execution across
+/// shared sources, moves, directory edits, and other dependencies.
+pub fn execute_prepared_batch_tuned(
+    conn: &mut rusqlite::Connection,
+    batch: &mut tagwise_core::OperationBatch,
+    created_at: &str,
+    batch_size: usize,
+    concurrency: usize,
+    mut progress: impl FnMut(ApplyEvent<'_>),
+) -> Result<(), ExecuteError> {
     use tagwise_core::{BatchStatus, ExecutionStatus};
-    if created_at.trim().is_empty()
-        || batch.status != BatchStatus::Prepared
-        || !batch
-            .operations
-            .iter()
-            .any(|op| op.review == ReviewStatus::Accepted)
-        || tagwise_database::operation_store::load(conn, &batch.id)?.as_ref() != Some(batch)
-    {
-        return Err(ExecuteError::Invalid(
-            "batch must match a persisted, untouched prepared batch".into(),
-        ));
+    use tagwise_database::operation_store as store;
+
+    if created_at.trim().is_empty() {
+        return Err(ExecuteError::Invalid("execution time is empty".into()));
     }
     let root_guard = registered_guard(conn, &batch.library_id)?;
     #[cfg(target_os = "linux")]
     let _library_lock = lock_library(&root_guard)?;
-    let mut blocked_paths: Vec<PathBuf> = Vec::new();
+    let database = conn
+        .path()
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
+    let concurrency = if database.is_some() {
+        concurrency.clamp(1, 256)
+    } else {
+        1
+    };
+    store::claim_prepared(conn, batch)?;
+    batch.status = BatchStatus::Applying;
+    let mut blocked_paths = Vec::<PathBuf>::new();
     let mut blocked_files = std::collections::HashSet::new();
-    for op in &mut batch.operations {
-        if op.review != ReviewStatus::Accepted {
-            continue;
-        }
-        tagwise_database::operation_store::begin(conn, &batch.id, op)?;
-        batch.status = BatchStatus::Applying;
-        let paths = operation_paths(op);
-        let identities = operation_file_identities(&root_guard.path, &paths);
-        let blocked = paths_overlap(&paths, &blocked_paths)
-            || identities
-                .iter()
-                .any(|identity| blocked_files.contains(identity));
-        let result = if blocked {
-            Err(ValidationError::Invalid(
-                "operation depends on a failed or conflicting operation".into(),
-            ))
-        } else {
-            execute_one(conn, &root_guard, &batch.library_id, &batch.id, op)
-        };
-        let event_id = format!("{}:{}:{}", batch.id.len(), batch.id, op.id);
-        let detail = match result {
-            Ok(()) => {
-                op.execution = ExecutionStatus::Applied;
-                String::new()
-            }
-            Err(ValidationError::Conflict(conflict)) => {
-                let reason = conflict.reason.clone();
-                op.execution = ExecutionStatus::Conflict;
-                op.conflict = Some(conflict);
-                reason
-            }
-            Err(ValidationError::Uncertain(message)) => {
-                op.execution = ExecutionStatus::Uncertain;
-                if let Err(error) = tagwise_database::operation_store::record_result(
-                    conn, &batch.id, op, &event_id, created_at, &message,
-                ) {
-                    op.execution = ExecutionStatus::Applying;
-                    return Err(ExecuteError::Uncertain(format!(
-                        "{message}; could not persist uncertain result: {error}"
-                    )));
-                }
-                return Err(ExecuteError::Uncertain(message));
-            }
-            Err(error) => {
-                op.execution = ExecutionStatus::Failed;
-                error.to_string()
-            }
-        };
-        if op.execution != ExecutionStatus::Applied {
-            blocked_files.extend(identities);
-            blocked_files.extend(operation_file_identities(&root_guard.path, &paths));
-            blocked_paths.extend(paths);
-        }
-        if let Err(error) = tagwise_database::operation_store::record_result(
-            conn, &batch.id, op, &event_id, created_at, &detail,
-        ) {
-            if op.execution == ExecutionStatus::Applied {
-                let message = format!(
-                    "filesystem mutation completed but result could not be recorded: {error}"
-                );
-                op.execution = ExecutionStatus::Uncertain;
-                if tagwise_database::operation_store::record_result(
-                    conn, &batch.id, op, &event_id, created_at, &message,
-                )
-                .is_err()
+    let mut sources = std::collections::HashMap::<String, AppliedSource>::new();
+    let mut accepted: Vec<_> = batch
+        .operations
+        .iter_mut()
+        .filter(|op| op.review == ReviewStatus::Accepted)
+        .collect();
+
+    for group in accepted.chunks_mut(batch_size.clamp(1, 4096)) {
+        let mut offset = 0;
+        while offset < group.len() {
+            let candidates = &group[offset..];
+            let mut width = 0;
+            let mut paths = Vec::new();
+            let mut identities = std::collections::HashSet::new();
+            for op in candidates.iter().take(concurrency) {
+                if !matches!(
+                    op.kind,
+                    OperationKind::UpdateTags { .. } | OperationKind::RemoveTags { .. }
+                ) || op
+                    .file_id
+                    .as_ref()
+                    .is_some_and(|id| sources.contains_key(id))
                 {
-                    op.execution = ExecutionStatus::Applying;
+                    break;
                 }
-                return Err(ExecuteError::Uncertain(message));
+                let candidate_paths = operation_paths(op);
+                let candidate_ids = operation_file_identities(&root_guard.path, &candidate_paths);
+                if paths_overlap(&candidate_paths, &paths)
+                    || candidate_ids.iter().any(|id| identities.contains(id))
+                {
+                    break;
+                }
+                paths.extend(candidate_paths);
+                identities.extend(candidate_ids);
+                width += 1;
             }
-            op.execution = ExecutionStatus::Applying;
-            return Err(error.into());
+
+            let width = width.max(1);
+            let wave = &mut group[offset..offset + width];
+            offset += width;
+            let connections = if width > 1 {
+                let database = database
+                    .as_ref()
+                    .expect("parallel execution requires a database path");
+                (0..width)
+                    .map(|_| tagwise_database::open(database))
+                    .collect::<tagwise_database::Result<Vec<_>>>()?
+            } else {
+                Vec::new()
+            };
+            let mut originals = Vec::with_capacity(width);
+            let mut blocked = Vec::with_capacity(width);
+            for op in wave.iter_mut() {
+                let original = (**op).clone();
+                if let Some(source) = op.file_id.as_ref().and_then(|id| sources.get(id))
+                    && op.target == source.original
+                    && op.expected == source.baseline
+                {
+                    op.target.clone_from(&source.current);
+                    op.expected.clone_from(&source.installed);
+                }
+                store::begin_with_source(conn, &batch.id, &original, op)?;
+                progress(ApplyEvent::Started(op));
+                let paths = operation_paths(op);
+                let identities = operation_file_identities(&root_guard.path, &paths);
+                blocked.push(
+                    paths_overlap(&paths, &blocked_paths)
+                        || identities.iter().any(|id| blocked_files.contains(id)),
+                );
+                originals.push((original, paths, identities));
+            }
+
+            let execute = |conn: &mut rusqlite::Connection, op: &mut Operation, blocked: bool| {
+                if blocked {
+                    Err(ValidationError::Invalid(
+                        "operation depends on a failed or conflicting operation".into(),
+                    ))
+                } else {
+                    execute_one(conn, &root_guard, &batch.library_id, &batch.id, op)
+                }
+            };
+            let outcomes = if let [op] = wave {
+                vec![execute(conn, op, blocked[0])]
+            } else {
+                std::thread::scope(|scope| {
+                    let jobs = wave
+                        .iter_mut()
+                        .zip(connections)
+                        .zip(blocked)
+                        .map(|((op, mut conn), blocked)| {
+                            let execute = &execute;
+                            std::thread::Builder::new()
+                                .spawn_scoped(scope, move || execute(&mut conn, op, blocked))
+                        })
+                        .collect::<Vec<_>>();
+                    jobs.into_iter()
+                        .map(|job| match job {
+                            Ok(job) => job.join().unwrap_or_else(|_| {
+                                Err(ValidationError::Uncertain(
+                                    "tag writer stopped unexpectedly".into(),
+                                ))
+                            }),
+                            Err(error) => Err(ValidationError::Io(error)),
+                        })
+                        .collect::<Vec<_>>()
+                })
+            };
+            let mut first_error = None;
+            for ((op, (original, paths, identities)), result) in
+                wave.iter_mut().zip(originals).zip(outcomes)
+            {
+                if let Err(error) =
+                    record_outcome(conn, &batch.id, created_at, op, result, &mut progress)
+                {
+                    first_error.get_or_insert(error);
+                    continue;
+                }
+                if op.execution != ExecutionStatus::Applied {
+                    blocked_files.extend(identities);
+                    blocked_files.extend(operation_file_identities(&root_guard.path, &paths));
+                    blocked_paths.extend(paths);
+                } else if let Some(id) = &op.file_id {
+                    let (current, installed) = if let Some(movement) = move_details(&op.kind) {
+                        (movement.destination.to_owned(), op.expected.clone())
+                    } else {
+                        (
+                            op.target.clone(),
+                            store::checkpoint(conn, &op.id)?.ok_or_else(|| {
+                                ExecuteError::Invalid(
+                                    "applied metadata operation has no checkpoint".into(),
+                                )
+                            })?,
+                        )
+                    };
+                    sources.insert(
+                        id.clone(),
+                        AppliedSource {
+                            original: original.target,
+                            baseline: original.expected,
+                            current,
+                            installed,
+                        },
+                    );
+                }
+            }
+            if let Some(error) = first_error {
+                return Err(error);
+            }
         }
     }
-    batch.status = tagwise_database::operation_store::finish(conn, &batch.id)?;
+    batch.status = store::finish(conn, &batch.id)?;
+    Ok(())
+}
+
+fn record_outcome(
+    conn: &mut rusqlite::Connection,
+    batch_id: &str,
+    created_at: &str,
+    op: &mut Operation,
+    result: Result<(), ValidationError>,
+    progress: &mut impl FnMut(ApplyEvent<'_>),
+) -> Result<(), ExecuteError> {
+    use tagwise_core::ExecutionStatus;
+    let event_id = format!("{}:{}:{}", batch_id.len(), batch_id, op.id);
+    let detail = match result {
+        Ok(()) => {
+            op.execution = ExecutionStatus::Applied;
+            String::new()
+        }
+        Err(ValidationError::Conflict(conflict)) => {
+            let reason = conflict.reason.clone();
+            op.execution = ExecutionStatus::Conflict;
+            op.conflict = Some(conflict);
+            reason
+        }
+        Err(ValidationError::Uncertain(message)) => {
+            op.execution = ExecutionStatus::Uncertain;
+            if let Err(error) = tagwise_database::operation_store::record_result(
+                conn, batch_id, op, &event_id, created_at, &message,
+            ) {
+                op.execution = ExecutionStatus::Applying;
+                return Err(ExecuteError::Uncertain(format!(
+                    "{message}; could not persist uncertain result: {error}"
+                )));
+            }
+            progress(ApplyEvent::Recorded {
+                operation: op,
+                detail: &message,
+            });
+            return Err(ExecuteError::Uncertain(message));
+        }
+        Err(error) => {
+            op.execution = ExecutionStatus::Failed;
+            error.to_string()
+        }
+    };
+    if let Err(error) = tagwise_database::operation_store::record_result(
+        conn, batch_id, op, &event_id, created_at, &detail,
+    ) {
+        if op.execution == ExecutionStatus::Applied {
+            let message =
+                format!("filesystem mutation completed but result could not be recorded: {error}");
+            op.execution = ExecutionStatus::Uncertain;
+            if tagwise_database::operation_store::record_result(
+                conn, batch_id, op, &event_id, created_at, &message,
+            )
+            .is_err()
+            {
+                op.execution = ExecutionStatus::Applying;
+            } else {
+                progress(ApplyEvent::Recorded {
+                    operation: op,
+                    detail: &message,
+                });
+            }
+            return Err(ExecuteError::Uncertain(message));
+        }
+        op.execution = ExecutionStatus::Applying;
+        return Err(error.into());
+    }
+    progress(ApplyEvent::Recorded {
+        operation: op,
+        detail: &detail,
+    });
     Ok(())
 }
 
 fn registered_guard(
-    conn: &mut rusqlite::Connection,
+    conn: &rusqlite::Connection,
     library_id: &str,
 ) -> Result<RootGuard, ExecuteError> {
-    let root = tagwise_database::LibraryService::new(conn)
-        .get(library_id)?
+    let root = tagwise_database::active_library(conn, library_id)?
         .ok_or_else(|| ExecuteError::Invalid("library is not registered".into()))?
         .root;
     let guard = RootGuard::new(Path::new(&root)).map_err(|error| {
@@ -763,6 +981,39 @@ fn registered_guard(
         }
     }
     Ok(guard)
+}
+
+/// Check the exact proposal under review without refreshing its expected state.
+pub fn validate_review(
+    conn: &rusqlite::Connection,
+    operation: &Operation,
+) -> Result<(), ValidationError> {
+    validate_batch_review(conn, operation, &[])
+}
+
+pub fn validate_batch_review(
+    conn: &rusqlite::Connection,
+    operation: &Operation,
+    earlier: &[Operation],
+) -> Result<(), ValidationError> {
+    let guard = registered_guard(conn, &operation.library_id)
+        .map_err(|error| ValidationError::Invalid(error.to_string()))?;
+    let mut candidate = operation.clone();
+    candidate.review = ReviewStatus::Accepted;
+    let vacated = move_details(&candidate.kind).and_then(|movement| {
+        earlier
+            .iter()
+            .find(|prior| {
+                prior.library_id == candidate.library_id
+                    && prior.target == movement.destination
+                    && prior.file_id.is_some()
+                    && move_details(&prior.kind).is_some_and(|earlier| !earlier.directory)
+            })
+            .map(|prior| &prior.expected)
+    });
+    validate_with_vacancy(&guard.path, &operation.library_id, &candidate, vacated)?;
+    guard.check()?;
+    Ok(())
 }
 
 fn paths_overlap(paths: &[PathBuf], blocked: &[PathBuf]) -> bool {

@@ -1,5 +1,5 @@
 [package]
-name = "tagwise-plugin-manager"
+name = "tagwise-producer-manager"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

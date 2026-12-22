@@ -20,7 +20,7 @@ printf '%s' '{"protocol_version":1,"payload":{"type":"describe"}}' |
   target/debug/artist-tag-producer
 ```
 
-The application-side API is `tagwise_plugin_manager::ExecutableProducer`.
+The application-side API is `tagwise_producer_manager::ExecutableProducer`.
 Use `load` with the path to the executable, `metadata` to read its argument
 schema, and `run` with a registered, synchronized library and a unique batch ID.
 `run` returns the pending batch, structured diagnostics, and captured stderr.
@@ -67,7 +67,7 @@ arguments and stores a pending batch for review.
 
 Metadata declares a producer ID, name, title, description, release version,
 category tags, and argument definitions. Arguments support booleans, bounded
-integers, and strings with optional choices. The definition's optional `value`
+integers, numbers, strings with optional choices, and multiple string choices. The definition's optional `value`
 is its default. The host rejects unknown names, missing required values, and
 type or constraint violations before launching a run. The SDK also validates run
 arguments when used directly.
@@ -112,7 +112,7 @@ recompilation against a host that supports that protocol.
 
 ## Built-in producers
 
-The five built-ins are Cargo projects under [plugins](../plugins). A build
+The six built-ins are Cargo projects under [plugins](../plugins). A build
 run from a TagWise source checkout discovers these projects when no configured
 built-in directory exists. A packaged installation can ship the same projects
 with their workspace manifest, lockfile, and local crate dependencies.
@@ -121,6 +121,7 @@ with their workspace manifest, lockfile, and local crate dependencies.
 | --- | --- | --- |
 | `split-artist-tags` | metadata, artist | Splits artist and album artist on commas in FLAC, M4A, and MP4, preserving order and duplicates. MP3 also splits on semicolons and sorts and deduplicates the result. All formats trim values and discard empty parts. |
 | `combine-artist-tags` | metadata, artist | Joins multiple artist or album artist values in FLAC, MP3, M4A, and MP4. The string argument `separator` defaults to comma followed by a space. An empty string joins directly. |
+| `set-album-artist` | metadata, artist | Sets `album_artist` to the first artist segment. The `separators` picker defaults to comma and semicolon and also offers ampersand and slash. |
 | `remove-remix-tag` | metadata, title | Trims the first title value and removes one exact trailing ` (Remix)` when the remaining title is nonempty. |
 | `remix-tag` | metadata, title | Trims the first title value and appends ` (Remix)` when the title is nonempty and lacks that exact suffix. |
 | `renamer` | filesystem | Uses the first title value as the new filename stem, preserving the directory and original extension. Skips empty, reserved, and unchanged stems. Removes unsafe filename characters and bounds the complete filename to 255 UTF-8 bytes, including the extension. |

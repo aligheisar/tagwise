@@ -65,7 +65,7 @@ tagwise/
 ├── crates/
 │   ├── tagwise-core/
 │   ├── tagwise-sdk/
-│   ├── tagwise-plugin-manager/
+│   ├── tagwise-producer-manager/
 │   ├── tagwise-plugin-protocol/
 │   ├── tagwise-metadata/
 │   ├── tagwise-database/
@@ -85,7 +85,7 @@ tagwise/
 
 - `tagwise-core`: domain models and application orchestration.
 - `tagwise-sdk`: public API for Rust producer developers.
-- `tagwise-plugin-manager`: discovery, fingerprinting and compilation.
+- `tagwise-producer-manager`: discovery, fingerprinting and compilation.
 - `tagwise-plugin-protocol`: versioned producer communication.
 - `tagwise-metadata`: Lofty integration.
 - `tagwise-database`: SQLite repositories and migrations.
@@ -386,7 +386,7 @@ Use actual audio fixtures for metadata integration tests.
 5. Operation engine and safety checks.
 6. History and rollback.
 7. Plugin SDK and protocol.
-8. Plugin manager and Cargo compilation.
+8. Producer manager and Cargo compilation.
 9. Built-in producers.
 10. Ratatui interface.
 11. Integration testing and packaging.

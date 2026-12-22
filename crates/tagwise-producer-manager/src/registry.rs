@@ -16,7 +16,8 @@ use crate::{ExecutableProducer, ProducerRun};
 
 use anyhow::{Result, anyhow};
 
-pub struct PluginManager {
+#[derive(Clone)]
+pub struct ProducerManager {
     pub installed: PathBuf,
     pub built_in: Vec<PathBuf>,
     pub builds: PathBuf,
@@ -28,6 +29,7 @@ pub struct PluginManager {
 pub struct Registry {
     pub producers: BTreeMap<String, ExecutableProducer>,
     pub diagnostics: Vec<PluginDiagnostic>,
+    removable: BTreeMap<String, PathBuf>,
 }
 
 pub struct PluginDiagnostic {
@@ -42,6 +44,44 @@ pub struct ProducerConfig {
 }
 
 impl Registry {
+    pub fn ordered_ids(&self, conn: &Connection) -> Result<Vec<String>> {
+        Ok(stored_order(conn)?
+            .into_iter()
+            .filter(|id| self.producers.contains_key(id))
+            .collect())
+    }
+
+    /// Save a permutation of the available producers, preserving unavailable entries.
+    pub fn save_order(&self, conn: &mut Connection, ids: &[String]) -> Result<()> {
+        let unique: std::collections::BTreeSet<_> = ids.iter().collect();
+        if !unique.into_iter().eq(self.producers.keys()) || ids.len() != self.producers.len() {
+            return Err(anyhow!("order must include each available producer once"));
+        }
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut order = stored_order(&tx)?;
+        let mut reordered = ids.iter();
+        for id in &mut order {
+            if self.producers.contains_key(id) {
+                *id = reordered.next().expect("available producer count").clone();
+            }
+        }
+        if reordered.next().is_some() {
+            return Err(anyhow!(
+                "producer registry changed; reopen producer selection"
+            ));
+        }
+        tx.execute("DELETE FROM producer_order", [])?;
+        {
+            let mut insert =
+                tx.prepare("INSERT INTO producer_order (producer_id, position) VALUES (?1, ?2)")?;
+            for (position, id) in order.iter().enumerate() {
+                insert.execute(params![id, position])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn configuration(&self, conn: &Connection, id: &str) -> Result<ProducerConfig> {
         self.get(id)?;
         let enabled =
@@ -82,6 +122,38 @@ impl Registry {
         Ok(())
     }
 
+    pub fn set_argument(
+        &self,
+        conn: &Connection,
+        id: &str,
+        name: &str,
+        value: Option<&tagwise_plugin_protocol::ArgumentValue>,
+    ) -> Result<()> {
+        let mut field = self
+            .get(id)?
+            .metadata()
+            .arguments
+            .iter()
+            .find(|field| field.name == name)
+            .cloned()
+            .ok_or_else(|| anyhow!("unknown producer argument {name:?}"))?;
+        if let Some(value) = value {
+            field.value = Some(value.clone());
+            field.validate().map_err(anyhow::Error::msg)?;
+            conn.execute(
+                "INSERT INTO producer_arguments (producer_id, name, value_json) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(producer_id, name) DO UPDATE SET value_json=excluded.value_json",
+                params![id, name, serde_json::to_string(value)?],
+            )?;
+        } else {
+            conn.execute(
+                "DELETE FROM producer_arguments WHERE producer_id=?1 AND name=?2",
+                params![id, name],
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn set_enabled(&self, conn: &Connection, id: &str, enabled: bool) -> Result<()> {
         self.get(id)?;
         conn.execute(
@@ -112,6 +184,40 @@ impl Registry {
         ids: &[String],
         library_id: &str,
     ) -> Result<LibrarySnapshot> {
+        Ok(self.project_ordered(conn, ids, library_id, None)?.0)
+    }
+
+    pub fn run_ordered(
+        &self,
+        conn: &mut Connection,
+        ids: &[String],
+        library_id: &str,
+        batch_id: &str,
+    ) -> Result<ProducerRun> {
+        if let [id] = ids {
+            return self.run(conn, id, library_id, batch_id);
+        }
+        let (_, run) = self.project_ordered(conn, ids, library_id, Some(batch_id))?;
+        Ok(run)
+    }
+
+    pub fn enabled_ids(&self, conn: &Connection) -> Result<Vec<String>> {
+        let mut ids = Vec::new();
+        for id in self.ordered_ids(conn)? {
+            if self.configuration(conn, &id)?.enabled {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
+    }
+
+    fn project_ordered(
+        &self,
+        conn: &mut Connection,
+        ids: &[String],
+        library_id: &str,
+        batch_id: Option<&str>,
+    ) -> Result<(LibrarySnapshot, ProducerRun)> {
         let producers = ids
             .iter()
             .map(|id| {
@@ -128,6 +234,13 @@ impl Registry {
             .get(library_id)?
             .ok_or_else(|| anyhow!("library is not registered"))?;
         let files = tagwise_database::indexed_files(conn, library_id)?;
+        let indexed: HashMap<_, _> = files.iter().map(|file| (file.id.as_str(), file)).collect();
+        let root = library.root.clone();
+        let originals: HashMap<_, _> = files
+            .iter()
+            .filter(|file| !file.missing)
+            .map(|file| (file.path.as_str(), &file.state))
+            .collect();
         let mut projection = crate::snapshot(library, &files);
         let positions: HashMap<_, _> = projection
             .files
@@ -135,17 +248,111 @@ impl Registry {
             .enumerate()
             .map(|(index, file)| (file.id.clone(), index))
             .collect();
+        let mut run = ProducerRun {
+            batch: tagwise_core::OperationBatch {
+                id: batch_id.unwrap_or_default().into(),
+                library_id: library_id.into(),
+                status: tagwise_core::BatchStatus::Prepared,
+                operations: Vec::new(),
+            },
+            diagnostics: Vec::new(),
+            stderr: String::new(),
+        };
         for (producer, args) in producers {
-            let (output, _) = producer.request(projection.clone(), args)?;
+            let metadata = producer.metadata();
+            let (output, stderr) = producer
+                .request(projection.clone(), args, &root)
+                .map_err(|error| anyhow!("{}: {error}", metadata.title))?;
+            run.diagnostics.extend(output.diagnostics);
+            if !stderr.is_empty() {
+                use std::fmt::Write as _;
+                let _ = writeln!(run.stderr, "{}: {stderr}", metadata.title);
+            }
+            let mut input_tags = HashMap::new();
             for proposal in output.proposals {
                 let ProposalTarget::File { id } = proposal.target else {
-                    return Err(anyhow!("ordered preview requires file targets"));
+                    return Err(anyhow!(
+                        "{}: run directory proposals individually with X",
+                        metadata.title
+                    ));
                 };
-                let index = positions.get(&id).ok_or_else(|| {
+                let index = *positions.get(&id).ok_or_else(|| {
                     anyhow!("proposal references file {id:?} outside the snapshot")
                 })?;
-                let file = &mut projection.files[*index];
-                match proposal.kind {
+                let mut kind = proposal.kind;
+                let visible_tags = input_tags
+                    .entry(index)
+                    .or_insert_with(|| projection.files[index].tags.clone());
+                let unchanged = match &kind {
+                    OperationKind::UpdateTags { tags } => {
+                        !tags.is_empty()
+                            && tags.iter().all(|(field, values)| {
+                                visible_tags
+                                    .get(field)
+                                    .map_or(values.is_empty(), |current| current == values)
+                            })
+                    }
+                    OperationKind::RemoveTags { fields } => {
+                        !fields.is_empty()
+                            && fields.iter().all(|field| !visible_tags.contains_key(field))
+                    }
+                    _ => false,
+                };
+                if unchanged {
+                    continue;
+                }
+                let mut vacated = None;
+                if let OperationKind::RenameFile { destination }
+                | OperationKind::MoveFile { destination } = &kind
+                {
+                    let source = &projection.files[index].path;
+                    if source == destination {
+                        continue;
+                    }
+                    if matches!(kind, OperationKind::RenameFile { .. })
+                        && Path::new(source).parent() != Path::new(destination).parent()
+                    {
+                        return Err(anyhow!("rename must remain in the same directory"));
+                    }
+                    if projection
+                        .files
+                        .iter()
+                        .any(|file| file.path == *destination)
+                    {
+                        return Err(anyhow!(
+                            "projected destination {destination:?} already exists"
+                        ));
+                    }
+                    vacated = originals.get(destination.as_str()).copied();
+                    // Use the indexed source during review, independently of prior decisions.
+                    kind = if Path::new(&indexed[id.as_str()].path).parent()
+                        == Path::new(destination).parent()
+                        && Path::new(source).parent() == Path::new(destination).parent()
+                    {
+                        OperationKind::RenameFile {
+                            destination: destination.clone(),
+                        }
+                    } else {
+                        OperationKind::MoveFile {
+                            destination: destination.clone(),
+                        }
+                    };
+                }
+                if let Some(batch_id) = batch_id {
+                    let operation_id = format!("{batch_id}:{}", run.batch.operations.len());
+                    let operation = tagwise_operations::validate_projected_proposal(
+                        conn,
+                        indexed[id.as_str()],
+                        &operation_id,
+                        &metadata.id,
+                        kind.clone(),
+                        vacated,
+                    )
+                    .map_err(|error| anyhow!("{}: {error}", metadata.title))?;
+                    run.batch.operations.push(operation);
+                }
+                let file = &mut projection.files[index];
+                match kind {
                     OperationKind::UpdateTags { tags } => {
                         for (field, values) in tags {
                             if values.is_empty() {
@@ -164,11 +371,32 @@ impl Registry {
                     | OperationKind::MoveFile { destination } => {
                         file.path = destination;
                     }
-                    _ => return Err(anyhow!("operation kind is unsupported in ordered preview")),
+                    OperationKind::UpdateArtwork { .. } | OperationKind::RemoveArtwork {} => {}
+                    _ => return Err(anyhow!("directory operations require a directory target")),
                 }
             }
         }
-        Ok(projection)
+        if batch_id.is_some() {
+            run.batch.validate().map_err(anyhow::Error::msg)?;
+        }
+        Ok((projection, run))
+    }
+
+    pub fn removable(&self, id: &str) -> bool {
+        self.removable.contains_key(id)
+    }
+
+    pub fn uninstall(&self, id: &str) -> Result<()> {
+        let source = self
+            .removable
+            .get(id)
+            .ok_or_else(|| anyhow!("Built-in producers cannot be removed"))?;
+        let parent = source
+            .parent()
+            .ok_or_else(|| anyhow!("producer has no parent directory"))?;
+        let removed = tempfile::tempdir_in(parent)?;
+        fs::rename(source, removed.path().join("producer"))?;
+        Ok(())
     }
 
     fn get(&self, id: &str) -> Result<&ExecutableProducer> {
@@ -178,41 +406,72 @@ impl Registry {
     }
 }
 
-impl PluginManager {
+fn stored_order(conn: &Connection) -> Result<Vec<String>> {
+    let mut statement = conn.prepare(
+        "SELECT p.id FROM producers p LEFT JOIN producer_order o ON o.producer_id=p.id
+         ORDER BY o.position IS NULL, o.position, p.id",
+    )?;
+    Ok(statement
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+impl ProducerManager {
     pub fn refresh(&self, conn: &Connection) -> Registry {
+        self.refresh_with_legacy(conn, None)
+    }
+
+    pub fn refresh_with_legacy(&self, conn: &Connection, legacy: Option<&Path>) -> Registry {
         let mut registry = Registry::default();
-        for root in std::iter::once(&self.installed).chain(&self.built_in) {
-            let projects = match discover(root) {
-                Ok(projects) => projects,
-                Err(error) => {
-                    registry.diagnostics.push(PluginDiagnostic {
-                        path: root.clone(),
-                        message: error.to_string(),
-                    });
-                    continue;
-                }
-            };
-            for project in projects {
-                let result = (|| -> Result<()> {
-                    let producer = self.load(&project)?;
-                    let metadata = producer.metadata();
-                    if registry.producers.contains_key(&metadata.id) {
-                        return Err(anyhow!(format!("duplicate producer ID {:?}", metadata.id)));
+        for (root, removable) in std::iter::once((&self.installed, true))
+            .chain(self.built_in.iter().map(|root| (root, false)))
+        {
+            match discover(root) {
+                Ok(projects) => {
+                    for project in projects {
+                        let result = self.load(&project).and_then(|producer| {
+                            register(
+                                conn,
+                                &mut registry,
+                                producer,
+                                removable.then(|| project.clone()),
+                            )
+                        });
+                        if let Err(error) = result {
+                            registry.diagnostics.push(PluginDiagnostic {
+                                path: project,
+                                message: error.to_string(),
+                            });
+                        }
                     }
-                    conn.execute(
-                        "INSERT INTO producers (id, name, version) VALUES (?1, ?2, ?3)
-                         ON CONFLICT(id) DO UPDATE SET name = excluded.name, version = excluded.version",
-                        params![metadata.id, metadata.name, metadata.version],
-                    )?;
-                    registry.producers.insert(metadata.id.clone(), producer);
-                    Ok(())
-                })();
-                if let Err(error) = result {
-                    registry.diagnostics.push(PluginDiagnostic {
-                        path: project,
-                        message: error.to_string(),
-                    });
                 }
+                Err(error) => registry.diagnostics.push(PluginDiagnostic {
+                    path: root.clone(),
+                    message: error.to_string(),
+                }),
+            }
+        }
+        if let Some(root) = legacy {
+            match discover_legacy(root) {
+                Ok(modules) => {
+                    for module in modules {
+                        let result = ExecutableProducer::legacy(&module)
+                            .map_err(anyhow::Error::from)
+                            .and_then(|producer| {
+                                register(conn, &mut registry, producer, Some(module.clone()))
+                            });
+                        if let Err(error) = result {
+                            registry.diagnostics.push(PluginDiagnostic {
+                                path: module,
+                                message: error.to_string(),
+                            });
+                        }
+                    }
+                }
+                Err(error) => registry.diagnostics.push(PluginDiagnostic {
+                    path: root.into(),
+                    message: error.to_string(),
+                }),
             }
         }
         registry
@@ -377,6 +636,51 @@ struct CargoPackage {
 struct CargoTarget {
     name: String,
     kind: Vec<String>,
+}
+
+fn register(
+    conn: &Connection,
+    registry: &mut Registry,
+    producer: ExecutableProducer,
+    source: Option<PathBuf>,
+) -> Result<()> {
+    let metadata = producer.metadata();
+    if registry.producers.contains_key(&metadata.id) {
+        return Err(anyhow!("duplicate producer ID {:?}", metadata.id));
+    }
+    conn.execute(
+        "INSERT INTO producers (id, name, version) VALUES (?1, ?2, ?3)
+         ON CONFLICT(id) DO UPDATE SET name = excluded.name, version = excluded.version",
+        params![metadata.id, metadata.name, metadata.version],
+    )?;
+    if let Some(source) = source {
+        registry.removable.insert(metadata.id.clone(), source);
+    }
+    registry.producers.insert(metadata.id.clone(), producer);
+    Ok(())
+}
+
+fn discover_legacy(root: &Path) -> io::Result<Vec<PathBuf>> {
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut paths = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_file()
+            && matches!(
+                path.extension().and_then(OsStr::to_str),
+                Some("js" | "mjs" | "ts")
+            )
+        {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    Ok(paths)
 }
 
 fn discover(root: &Path) -> io::Result<Vec<PathBuf>> {

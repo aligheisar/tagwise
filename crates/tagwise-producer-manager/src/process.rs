@@ -1,5 +1,4 @@
 use std::io::{Seek, Write};
-use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -13,7 +12,7 @@ use tagwise_plugin_protocol::{
 use crate::Error;
 
 pub(super) fn exchange(
-    executable: &Path,
+    command: &mut Command,
     timeout: Duration,
     request: &Request,
 ) -> Result<(Response, String), Error> {
@@ -24,7 +23,7 @@ pub(super) fn exchange(
     let mut input = tempfile::tempfile()?;
     input.write_all(&bytes)?;
     input.rewind()?;
-    let mut child = Command::new(executable)
+    let mut child = command
         .stdin(input)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

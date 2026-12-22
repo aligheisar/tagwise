@@ -1,0 +1,791 @@
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    sync::Arc,
+    thread::{self, JoinHandle},
+};
+
+use anyhow::{Result, anyhow};
+use crossterm::event::KeyCode;
+use ratatui::text::{Line, Span, Text};
+use rusqlite::Connection;
+use tagwise_core::{
+    ExpectedFileState, Operation, OperationBatch, OperationKind, ReviewStatus, Tags,
+};
+use tagwise_database::{indexed_files, operation_store};
+use tagwise_producer_manager::Registry;
+
+use crate::{
+    theme::Theme,
+    tree::{self, Entry, Tree},
+};
+
+#[derive(PartialEq, Eq)]
+enum Row {
+    Folder(String),
+    File(String),
+    Operation(usize),
+}
+
+fn folder(target: &str) -> &str {
+    Path::new(target)
+        .parent()
+        .and_then(Path::to_str)
+        .unwrap_or_default()
+}
+
+type GeneratedBatch = (String, Vec<String>);
+
+pub struct Review {
+    library: String,
+    generation: Option<JoinHandle<Result<GeneratedBatch>>>,
+    batches: Vec<String>,
+    batch: Option<OperationBatch>,
+    tags: HashMap<String, (ExpectedFileState, Tags)>,
+    rows: Vec<(usize, Row)>,
+    collapsed_folders: HashSet<String>,
+    collapsed_files: HashSet<String>,
+    cursor: usize,
+    details_scroll: usize,
+    input: Option<String>,
+    metadata_editor: Option<crate::metadata_editor::MetadataEditor>,
+    message: Option<String>,
+}
+
+impl Review {
+    fn new(library: String) -> Self {
+        Self {
+            library,
+            generation: None,
+            batches: Vec::new(),
+            batch: None,
+            tags: HashMap::new(),
+            rows: Vec::new(),
+            collapsed_folders: HashSet::new(),
+            collapsed_files: HashSet::new(),
+            cursor: 0,
+            details_scroll: 0,
+            input: None,
+            metadata_editor: None,
+            message: None,
+        }
+    }
+
+    pub fn open(conn: &Connection, library: String) -> Self {
+        let mut screen = Self::new(library);
+        screen.load(conn, None);
+        screen
+    }
+
+    pub fn generate(
+        database: PathBuf,
+        library: String,
+        registry: Arc<Registry>,
+        ids: Vec<String>,
+    ) -> Self {
+        let mut screen = Self::new(library.clone());
+        let spawn = thread::Builder::new()
+            .name("tagwise-proposals".into())
+            .spawn(move || {
+                let mut conn = tagwise_database::open(database)?;
+                let (batch_id, timestamp): (String, String) = conn.query_row(
+                    "SELECT lower(hex(randomblob(16))), strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                let run = registry.run_ordered(&mut conn, &ids, &library, &batch_id)?;
+                operation_store::prepare(&mut conn, &run.batch, &timestamp)?;
+                let diagnostics = run
+                    .diagnostics
+                    .iter()
+                    .map(|diagnostic| format!("{diagnostic:?}"))
+                    .chain((!run.stderr.is_empty()).then_some(run.stderr))
+                    .collect();
+                Ok((batch_id, diagnostics))
+            });
+        match spawn {
+            Ok(worker) => screen.generation = Some(worker),
+            Err(error) => screen.message = Some(error.to_string()),
+        }
+        screen
+    }
+
+    pub fn running(&self) -> bool {
+        self.generation.is_some()
+    }
+    pub fn editing(&self) -> bool {
+        self.input.is_some() || self.metadata_editor.is_some()
+    }
+
+    pub fn update(&mut self, conn: &Connection) {
+        if self
+            .generation
+            .as_ref()
+            .is_some_and(|worker| worker.is_finished())
+        {
+            match self.generation.take().unwrap().join() {
+                Ok(Ok((id, diagnostics))) => {
+                    self.load(conn, Some(&id));
+                    if self.message.is_none() && !diagnostics.is_empty() {
+                        self.message = Some(diagnostics.join(" · "));
+                    }
+                }
+                Ok(Err(error)) => self.message = Some(error.to_string()),
+                Err(_) => self.message = Some("Producer stopped unexpectedly".into()),
+            }
+        }
+    }
+
+    fn load(&mut self, conn: &Connection, id: Option<&str>) {
+        let result = (|| -> Result<()> {
+            self.batches = operation_store::prepared_batches(conn, &self.library)?;
+            if let Some(id) = id.or_else(|| self.batches.first().map(String::as_str)) {
+                let batch = operation_store::load(conn, id)?
+                    .ok_or_else(|| anyhow!("batch no longer exists"))?;
+                if batch.status != tagwise_core::BatchStatus::Prepared
+                    || batch.library_id != self.library
+                {
+                    return Err(anyhow!("batch is no longer available for review"));
+                }
+                self.batch = Some(batch);
+                self.tags = indexed_files(conn, &self.library)?
+                    .into_iter()
+                    .map(|file| (file.id, (file.state, file.metadata.tags)))
+                    .collect();
+            }
+            Ok(())
+        })();
+        self.rebuild_rows();
+        self.cursor = 0;
+        self.details_scroll = 0;
+        self.message = result.err().map(|error| error.to_string());
+    }
+
+    pub fn batch_to_apply(&mut self) -> Option<OperationBatch> {
+        let batch = self.batch.as_ref().filter(|batch| {
+            batch
+                .operations
+                .iter()
+                .any(|op| op.review == ReviewStatus::Accepted)
+        });
+        if batch.is_none() {
+            self.message = Some("Accept at least one operation before applying".into());
+        }
+        batch.cloned()
+    }
+
+    pub fn shortcuts(&self) -> &'static str {
+        if self.running() {
+            "Generating proposals…"
+        } else if let Some(editor) = &self.metadata_editor {
+            editor.shortcuts()
+        } else if self.editing() {
+            "Enter Save edit  ·  Delete Clear  ·  Esc Cancel edit"
+        } else {
+            "j/k Move  ·  h/l Collapse/expand  ·  Space Accept/reset  ·  r Reject  ·  A/R Accept/reject folder  ·  J/K Reorder file  ·  e Edit  ·  a Apply  ·  [/] Switch batch  ·  PgUp/PgDn Details  ·  Esc Back"
+        }
+    }
+
+    pub fn key(&mut self, key: KeyCode, conn: &mut Connection) {
+        if let Some(editor) = &mut self.metadata_editor {
+            if key == KeyCode::Esc && !editor.typing() {
+                self.metadata_editor = None;
+                self.message = None;
+                return;
+            }
+            match editor.key(key).and_then(|kind| {
+                kind.map(|kind| self.save(conn, kind, ReviewStatus::Pending))
+                    .transpose()
+            }) {
+                Ok(Some(())) => {
+                    self.metadata_editor = None;
+                    self.message = None;
+                }
+                Ok(None) => self.message = None,
+                Err(error) => self.message = Some(error.to_string()),
+            }
+            return;
+        }
+        if let Some(input) = &mut self.input {
+            match key {
+                KeyCode::Esc => {
+                    self.input = None;
+                    self.message = None;
+                }
+                KeyCode::Backspace => {
+                    input.pop();
+                }
+                KeyCode::Delete => input.clear(),
+                KeyCode::Char(character) => input.push(character),
+                KeyCode::Enter => {
+                    let result = self
+                        .selected()
+                        .ok_or_else(|| anyhow!("no operation selected"))
+                        .and_then(|op| edited_kind(&op.kind, self.input.as_deref().unwrap()))
+                        .and_then(|kind| self.save(conn, kind, ReviewStatus::Pending));
+                    match result {
+                        Ok(()) => {
+                            self.input = None;
+                            self.message = None;
+                        }
+                        Err(error) => self.message = Some(error.to_string()),
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        let key = tree::navigation_key(key);
+        if let Some(position) = crate::list::edge(key, self.rows.len()) {
+            self.cursor = position;
+            self.details_scroll = 0;
+            return;
+        }
+        if matches!(key, KeyCode::Char('[' | ']')) {
+            if let Some(index) = self
+                .batch
+                .as_ref()
+                .and_then(|batch| self.batches.iter().position(|id| id == &batch.id))
+            {
+                let next = if key == KeyCode::Char('[') {
+                    index.saturating_sub(1)
+                } else {
+                    (index + 1).min(self.batches.len() - 1)
+                };
+                let id = self.batches[next].clone();
+                self.batch = None;
+                self.collapsed_folders.clear();
+                self.collapsed_files.clear();
+                self.load(conn, Some(&id));
+            }
+            return;
+        }
+        match key {
+            KeyCode::Left | KeyCode::Right | KeyCode::Enter => self.tree_key(key),
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.cursor = self.cursor.saturating_sub(1);
+                self.details_scroll = 0;
+                self.message = None;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.cursor = (self.cursor + 1).min(self.rows.len().saturating_sub(1));
+                self.details_scroll = 0;
+                self.message = None;
+            }
+            KeyCode::PageUp => self.details_scroll = self.details_scroll.saturating_sub(1),
+            KeyCode::PageDown => {
+                self.details_scroll =
+                    (self.details_scroll + 1).min(self.detail_lines().len().saturating_sub(1))
+            }
+            KeyCode::Char('e') => {
+                if let Some(op) = self.selected() {
+                    if let Some(editor) = crate::metadata_editor::MetadataEditor::new(&op.kind) {
+                        self.metadata_editor = Some(editor);
+                        self.message = None;
+                        return;
+                    }
+                    match destination(&op.kind).map(str::to_owned) {
+                        Some(input) => self.input = Some(input),
+                        None => {
+                            self.message =
+                                Some("Artwork proposals can be accepted or rejected".into())
+                        }
+                    }
+                }
+            }
+            KeyCode::Char(' ' | 'r' | 'A' | 'R') => {
+                let indices = self.scope(matches!(key, KeyCode::Char('A' | 'R')));
+                let Some(batch) = &self.batch else { return };
+                let status = match key {
+                    KeyCode::Char('r' | 'R') => ReviewStatus::Rejected,
+                    KeyCode::Char(' ')
+                        if indices.iter().all(|index| {
+                            batch.operations[*index].review == ReviewStatus::Accepted
+                        }) =>
+                    {
+                        ReviewStatus::Pending
+                    }
+                    _ => ReviewStatus::Accepted,
+                };
+                self.message = self
+                    .save_scope(
+                        conn,
+                        &indices,
+                        status,
+                        matches!(key, KeyCode::Char('A' | 'R')),
+                    )
+                    .err()
+                    .map(|error| error.to_string());
+            }
+            KeyCode::Char('J' | 'K') => {
+                self.message = self
+                    .reorder(conn, key == KeyCode::Char('J'))
+                    .err()
+                    .map(|error| error.to_string());
+            }
+            _ => {}
+        }
+    }
+
+    fn save(
+        &mut self,
+        conn: &mut Connection,
+        kind: OperationKind,
+        status: ReviewStatus,
+    ) -> Result<()> {
+        let index = self
+            .selected_index()
+            .ok_or_else(|| anyhow!("no operation selected"))?;
+        let batch = self
+            .batch
+            .as_mut()
+            .ok_or_else(|| anyhow!("no prepared batch"))?;
+        let (earlier, remaining) = batch.operations.split_at_mut(index);
+        let op = &mut remaining[0];
+        if kind != op.kind || status == ReviewStatus::Accepted {
+            let mut candidate = op.clone();
+            candidate.kind = kind.clone();
+            validate_review(conn, &candidate, earlier)?;
+        }
+        *op = operation_store::save_review(conn, &batch.id, op, kind, status)?;
+        Ok(())
+    }
+
+    fn rebuild_rows(&mut self) {
+        self.rows.clear();
+        let Some(batch) = &self.batch else { return };
+        if batch.operations.is_empty() {
+            return;
+        }
+        self.rows.push((0, Row::Folder(String::new())));
+        if self.collapsed_folders.contains("") {
+            return;
+        }
+        let mut tree = Tree::<usize>::default();
+        let mut groups = Vec::<(&str, Vec<usize>)>::new();
+        let mut file_indices = HashMap::new();
+        for (index, op) in batch.operations.iter().enumerate() {
+            let file_index = *file_indices.entry(op.target.as_str()).or_insert_with(|| {
+                let index = groups.len();
+                groups.push((&op.target, Vec::new()));
+                tree.push(&op.target, index);
+                index
+            });
+            groups[file_index].1.push(index);
+        }
+        tree.visit(&self.collapsed_folders, |depth, entry| match entry {
+            Entry::Folder(path) => self.rows.push((depth + 1, Row::Folder(path.into()))),
+            Entry::File(index) => {
+                let (path, operations) = &groups[*index];
+                self.rows.push((depth + 1, Row::File((*path).into())));
+                if !self.collapsed_files.contains(*path) {
+                    self.rows.extend(
+                        operations
+                            .iter()
+                            .map(|&index| (depth + 2, Row::Operation(index))),
+                    );
+                }
+            }
+        });
+    }
+
+    fn tree_key(&mut self, key: KeyCode) {
+        let Some((depth, row)) = self.rows.get(self.cursor) else {
+            return;
+        };
+        let branch = match row {
+            Row::Folder(path) => Some((path, &mut self.collapsed_folders)),
+            Row::File(path) => Some((path, &mut self.collapsed_files)),
+            Row::Operation(_) => None,
+        };
+        if let Some((path, collapsed)) = branch {
+            let is_closed = collapsed.contains(path);
+            if key != KeyCode::Right && !is_closed {
+                collapsed.insert(path.clone());
+                self.rebuild_rows();
+                self.details_scroll = 0;
+                return;
+            }
+            if key != KeyCode::Left && is_closed {
+                collapsed.remove(path);
+                self.rebuild_rows();
+                self.details_scroll = 0;
+                return;
+            }
+        }
+        if key == KeyCode::Left
+            && let Some(parent) = self.rows[..self.cursor]
+                .iter()
+                .rposition(|(parent, _)| parent < depth)
+        {
+            self.cursor = parent;
+            self.details_scroll = 0;
+        }
+    }
+
+    fn selected_index(&self) -> Option<usize> {
+        match &self.rows.get(self.cursor)?.1 {
+            Row::Operation(index) => Some(*index),
+            _ => None,
+        }
+    }
+
+    fn selected(&self) -> Option<&Operation> {
+        self.batch.as_ref()?.operations.get(self.selected_index()?)
+    }
+
+    fn scope(&self, all: bool) -> Vec<usize> {
+        let Some(batch) = &self.batch else {
+            return Vec::new();
+        };
+        batch
+            .operations
+            .iter()
+            .enumerate()
+            .filter_map(|(index, op)| {
+                let matches = match self.rows.get(self.cursor).map(|(_, row)| row) {
+                    Some(Row::Folder(directory)) => Path::new(&op.target).starts_with(directory),
+                    Some(Row::File(target)) if all => folder(&op.target) == folder(target),
+                    Some(Row::File(target)) => &op.target == target,
+                    Some(Row::Operation(selected)) if all => {
+                        folder(&op.target) == folder(&batch.operations[*selected].target)
+                    }
+                    Some(Row::Operation(selected)) => index == *selected,
+                    None => false,
+                };
+                matches.then_some(index)
+            })
+            .collect()
+    }
+
+    fn save_scope(
+        &mut self,
+        conn: &mut Connection,
+        indices: &[usize],
+        status: ReviewStatus,
+        bulk: bool,
+    ) -> Result<()> {
+        let Some(batch) = &mut self.batch else {
+            return Ok(());
+        };
+        let tx = conn.transaction()?;
+        let mut updated = Vec::new();
+        for &index in indices {
+            let op = &batch.operations[index];
+            if op.review == status {
+                continue;
+            }
+            if status == ReviewStatus::Accepted && !bulk {
+                validate_review(&tx, op, &batch.operations[..index])?;
+            }
+            updated.push((
+                index,
+                operation_store::save_review(&tx, &batch.id, op, op.kind.clone(), status.clone())?,
+            ));
+        }
+        tx.commit()?;
+        for (index, op) in updated {
+            batch.operations[index] = op;
+        }
+        Ok(())
+    }
+
+    fn reorder(&mut self, conn: &mut Connection, down: bool) -> Result<()> {
+        let Some(batch) = &self.batch else {
+            return Ok(());
+        };
+        let target = match self.rows.get(self.cursor).map(|(_, row)| row) {
+            Some(Row::File(target)) => target.clone(),
+            Some(Row::Operation(index)) => batch.operations[*index].target.clone(),
+            _ => return Ok(()),
+        };
+        let mut files: Vec<_> = self
+            .rows
+            .iter()
+            .filter_map(|(_, row)| match row {
+                Row::File(file) if folder(file) == folder(&target) => Some(file.as_str()),
+                _ => None,
+            })
+            .collect();
+        let Some(index) = files.iter().position(|file| *file == target) else {
+            return Ok(());
+        };
+        let next = if down {
+            index + 1
+        } else {
+            index.saturating_sub(1)
+        };
+        if next == index || next >= files.len() {
+            return Ok(());
+        }
+        files.swap(index, next);
+        let mut groups = HashMap::<&str, Vec<usize>>::new();
+        for (index, op) in batch.operations.iter().enumerate() {
+            groups.entry(&op.target).or_default().push(index);
+        }
+        let mut reordered = files.iter().flat_map(|file| groups[file].iter().copied());
+        let order: Vec<_> = batch
+            .operations
+            .iter()
+            .enumerate()
+            .map(|(index, op)| {
+                if folder(&op.target) == folder(&target) {
+                    reordered.next().unwrap()
+                } else {
+                    index
+                }
+            })
+            .collect();
+        operation_store::reorder_review(conn, batch, &order)?;
+        let id = batch.id.clone();
+        self.load(conn, Some(&id));
+        self.cursor = self
+            .rows
+            .iter()
+            .position(|(_, row)| matches!(row, Row::File(path) if path == &target))
+            .unwrap_or_default();
+        Ok(())
+    }
+
+    pub fn view(&self, height: u16, theme: &Theme) -> Text<'static> {
+        if let Some(editor) = &self.metadata_editor {
+            return editor.view(height, theme, self.message.as_deref());
+        }
+        if self.running() {
+            return Text::from(Line::styled("Generating operations…", theme.warning));
+        }
+        let mut lines = Vec::new();
+        if let Some(message) = &self.message {
+            lines.push(Line::styled(
+                message.escape_debug().to_string(),
+                theme.warning,
+            ));
+        }
+        let Some(batch) = &self.batch else {
+            lines.push(Line::styled(
+                "No prepared batch · generate proposals from Producers",
+                theme.muted,
+            ));
+            return Text::from(lines);
+        };
+        let accepted = batch
+            .operations
+            .iter()
+            .filter(|op| op.review == ReviewStatus::Accepted)
+            .count();
+        let rejected = batch
+            .operations
+            .iter()
+            .filter(|op| op.review == ReviewStatus::Rejected)
+            .count();
+        let position = self
+            .batches
+            .iter()
+            .position(|id| id == &batch.id)
+            .unwrap_or_default()
+            + 1;
+        lines.push(Line::styled(
+            format!(
+                "Batch {position}/{} · {:.8} · {} operations",
+                self.batches.len(),
+                batch.id,
+                batch.operations.len()
+            ),
+            theme.heading,
+        ));
+        lines.push(Line::from(vec![
+            Span::styled(format!("{accepted} accepted"), theme.success),
+            Span::styled(" · ", theme.muted),
+            Span::styled(format!("{rejected} rejected"), theme.danger),
+        ]));
+        if let Some(input) = &self.input {
+            lines.push(Line::styled("Edit relative destination", theme.heading));
+            lines.push(Line::styled(
+                format!("> {}▏", input.escape_debug()),
+                theme.accent,
+            ));
+            return Text::from(lines);
+        }
+        if batch.operations.is_empty() {
+            lines.push(Line::styled("No proposed changes", theme.muted));
+        }
+        let count = usize::from(height).saturating_sub(lines.len());
+        let start = (self.cursor + 1).saturating_sub(count);
+        for (index, (depth, row)) in self.rows.iter().enumerate().skip(start).take(count) {
+            let content = match row {
+                Row::Folder(path) => {
+                    let label = if path.is_empty() {
+                        "Library root"
+                    } else {
+                        tree::name(path)
+                    };
+                    vec![Span::styled(
+                        format!(
+                            "{} {}",
+                            tree::branch(self.collapsed_folders.contains(path)),
+                            label.escape_debug()
+                        ),
+                        theme.folder,
+                    )]
+                }
+                Row::File(path) => vec![
+                    Span::styled(
+                        format!("{} ", tree::branch(self.collapsed_files.contains(path))),
+                        theme.muted,
+                    ),
+                    Span::styled(tree::name(path).escape_debug().to_string(), theme.file),
+                ],
+                Row::Operation(index) => {
+                    let op = &batch.operations[*index];
+                    let (status, style) = match op.review {
+                        ReviewStatus::Accepted => ("Accepted", theme.success),
+                        ReviewStatus::Rejected => ("Rejected", theme.danger),
+                        ReviewStatus::Pending => ("Pending", theme.warning),
+                    };
+                    vec![
+                        Span::styled(format!("  {status}"), style),
+                        Span::styled(
+                            format!(" · {} · {}", label(&op.kind), op.producer_id.escape_debug()),
+                            theme.muted,
+                        ),
+                    ]
+                }
+            };
+            lines.push(theme.list_row(*depth, index == self.cursor, content));
+        }
+        Text::from(lines)
+    }
+
+    pub fn inspector(&self) -> Text<'static> {
+        Text::from(
+            self.detail_lines()
+                .into_iter()
+                .skip(self.details_scroll)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    }
+
+    fn detail_lines(&self) -> Vec<String> {
+        let Some(op) = self.selected() else {
+            let scope = self.scope(false);
+            return if scope.is_empty() {
+                Vec::new()
+            } else {
+                vec![
+                    format!("{} operations", scope.len()),
+                    "Space Accept/reset · r Reject".into(),
+                ]
+            };
+        };
+        let mut lines = vec![
+            op.target.escape_debug().to_string(),
+            format!("Producer: {}", op.producer_id.escape_debug()),
+        ];
+        let before = op
+            .file_id
+            .as_ref()
+            .and_then(|id| self.tags.get(id))
+            .filter(|(state, _)| state == &op.expected)
+            .map(|(_, tags)| tags);
+        if let Some(path) = destination(&op.kind) {
+            lines.push(format!("To: {}", path.escape_debug()));
+        }
+        match &op.kind {
+            OperationKind::UpdateTags { tags } => lines.extend(
+                tags.iter()
+                    .map(|(field, values)| tag_diff(before, field, values)),
+            ),
+            OperationKind::RemoveTags { fields } => {
+                lines.extend(fields.iter().map(|field| tag_diff(before, field, &[])))
+            }
+            OperationKind::UpdateArtwork { artwork } => lines.push(format!(
+                "New artwork: {} ({} bytes)",
+                artwork.mime_type.escape_debug(),
+                artwork.data.len()
+            )),
+            OperationKind::RemoveArtwork {} => lines.push("Remove existing artwork".into()),
+            _ => {}
+        }
+        lines
+    }
+}
+
+fn validate_review(conn: &Connection, candidate: &Operation, earlier: &[Operation]) -> Result<()> {
+    tagwise_operations::validate_batch_review(conn, candidate, earlier).map_err(|error| match error
+    {
+        tagwise_operations::ValidationError::Conflict(conflict) => {
+            anyhow!("Conflict: {}", conflict.reason)
+        }
+        error => anyhow!(error),
+    })
+}
+
+fn tag_diff(before: Option<&Tags>, field: &str, values: &[String]) -> String {
+    let old = match before {
+        Some(tags) => tags
+            .get(field)
+            .map_or_else(|| "(unset)".into(), |values| values.join(", ")),
+        None => "(unavailable)".into(),
+    };
+    let after = if values.is_empty() {
+        "(remove)".into()
+    } else {
+        values.join(", ")
+    };
+    format!(
+        "{}: {} → {}",
+        field.escape_debug(),
+        old.escape_debug(),
+        after.escape_debug()
+    )
+}
+
+fn label(kind: &OperationKind) -> &'static str {
+    match kind {
+        OperationKind::UpdateTags { .. } | OperationKind::RemoveTags { .. } => "Tags",
+        OperationKind::RenameFile { .. } | OperationKind::RenameDirectory { .. } => "Rename",
+        OperationKind::MoveFile { .. } | OperationKind::MoveDirectory { .. } => "Move",
+        OperationKind::UpdateArtwork { .. } | OperationKind::RemoveArtwork { .. } => "Artwork",
+    }
+}
+
+fn destination(kind: &OperationKind) -> Option<&str> {
+    match kind {
+        OperationKind::RenameFile { destination }
+        | OperationKind::MoveFile { destination }
+        | OperationKind::RenameDirectory { destination }
+        | OperationKind::MoveDirectory { destination } => Some(destination),
+        _ => None,
+    }
+}
+
+fn edited_kind(kind: &OperationKind, value: &str) -> Result<OperationKind> {
+    let mut edited = kind.clone();
+    match &mut edited {
+        OperationKind::RenameFile { destination }
+        | OperationKind::MoveFile { destination }
+        | OperationKind::RenameDirectory { destination }
+        | OperationKind::MoveDirectory { destination } => *destination = value.to_owned(),
+        _ => return Err(anyhow!("artwork cannot be edited here")),
+    }
+    Ok(edited)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editing_preserves_destination_operation_kind() {
+        let rename = OperationKind::RenameFile {
+            destination: "old.mp3".into(),
+        };
+        assert_eq!(
+            edited_kind(&rename, "new.mp3").unwrap(),
+            OperationKind::RenameFile {
+                destination: "new.mp3".into()
+            }
+        );
+    }
+}

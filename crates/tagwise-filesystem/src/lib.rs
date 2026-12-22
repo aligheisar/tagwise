@@ -83,10 +83,20 @@ pub fn validate_target(root: &Path, relative: &Path) -> io::Result<PathBuf> {
 
 /// Discover audio candidates; errors are returned alongside successful entries.
 pub fn scan(root: &Path) -> io::Result<ScanResult> {
+    Ok(scan_cancellable(root, || false)?.expect("scan without cancellation"))
+}
+
+pub fn scan_cancellable(
+    root: &Path,
+    cancelled: impl Fn() -> bool,
+) -> io::Result<Option<ScanResult>> {
     let root = normalize_root(root)?;
     let mut result = ScanResult::default();
     let mut pending = vec![root];
     while let Some(dir) = pending.pop() {
+        if cancelled() {
+            return Ok(None);
+        }
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(error) => {
@@ -95,6 +105,9 @@ pub fn scan(root: &Path) -> io::Result<ScanResult> {
             }
         };
         for entry in entries {
+            if cancelled() {
+                return Ok(None);
+            }
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(error) => {
@@ -139,5 +152,5 @@ pub fn scan(root: &Path) -> io::Result<ScanResult> {
         }
     }
     result.files.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(result)
+    Ok(Some(result))
 }

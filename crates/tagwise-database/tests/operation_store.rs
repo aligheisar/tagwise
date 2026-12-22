@@ -308,3 +308,66 @@ fn uncertain_result_survives_reopen_and_blocks_completion_and_index_reads() {
     operation_store::prepare(&mut conn, &other, "now").unwrap();
     assert!(operation_store::begin(&mut conn, &other.id, &other.operations[0]).is_err());
 }
+
+#[test]
+fn review_edits_reject_stale_snapshots_and_started_batches() {
+    let mut conn = tagwise_database::open_in_memory().unwrap();
+    conn.execute("INSERT INTO libraries(id,name,root_path,created_at) VALUES ('lib','Library','/music','now')", []).unwrap();
+    conn.execute(
+        "INSERT INTO producers(id,name,version) VALUES ('producer','Producer','1')",
+        [],
+    )
+    .unwrap();
+    let mut op = operation("op");
+    op.review = ReviewStatus::Pending;
+    let batch = OperationBatch {
+        id: "batch".into(),
+        library_id: "lib".into(),
+        status: BatchStatus::Prepared,
+        operations: vec![op.clone()],
+    };
+    operation_store::prepare(&mut conn, &batch, "now").unwrap();
+    let kind = OperationKind::MoveFile {
+        destination: "edited.mp3".into(),
+    };
+    let accepted =
+        operation_store::save_review(&conn, "batch", &op, kind, ReviewStatus::Accepted).unwrap();
+    assert_eq!(accepted.expected, op.expected);
+    assert_eq!(
+        operation_store::load(&conn, "batch")
+            .unwrap()
+            .unwrap()
+            .operations
+            .as_slice(),
+        std::slice::from_ref(&accepted)
+    );
+    assert!(
+        operation_store::save_review(&conn, "batch", &op, op.kind.clone(), ReviewStatus::Rejected)
+            .is_err()
+    );
+    assert!(operation_store::claim_prepared(&mut conn, &batch).is_err());
+    let latest = operation_store::load(&conn, "batch").unwrap().unwrap();
+    operation_store::claim_prepared(&mut conn, &latest).unwrap();
+    assert!(operation_store::claim_prepared(&mut conn, &latest).is_err());
+    assert!(
+        operation_store::save_review(
+            &conn,
+            "batch",
+            &accepted,
+            accepted.kind.clone(),
+            ReviewStatus::Rejected,
+        )
+        .is_err()
+    );
+    operation_store::begin(&mut conn, "batch", &accepted).unwrap();
+    assert!(
+        operation_store::save_review(
+            &conn,
+            "batch",
+            &accepted,
+            accepted.kind.clone(),
+            ReviewStatus::Rejected
+        )
+        .is_err()
+    );
+}

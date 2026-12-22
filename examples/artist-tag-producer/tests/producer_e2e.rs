@@ -2,7 +2,7 @@
 
 use std::{fs, path::PathBuf};
 use tagwise_core::{BatchStatus, ReviewStatus};
-use tagwise_plugin_manager::{Error, PluginManager, ProducerConfig};
+use tagwise_producer_manager::{Error, ProducerConfig, ProducerManager};
 use tagwise_sdk::{ArgumentValue, Arguments};
 
 #[test]
@@ -19,7 +19,7 @@ fn indexed_audio_flows_through_the_sdk_to_review_and_execution() {
         .unwrap();
     tagwise_database::synchronize(&mut conn, "lib", &tagwise_metadata::LoftyMetadata, |_| {})
         .unwrap();
-    let manager = PluginManager {
+    let manager = ProducerManager {
         installed: dir.path().join("plugins"),
         built_in: vec![],
         builds: dir.path().join("builds"),
