@@ -12,7 +12,7 @@ use crate::{
 };
 
 pub struct Config {
-    pub id: String,
+    pub instance_id: String,
     title: String,
     fields: Vec<ProducerArgument>,
     pub values: BTreeMap<String, ArgumentValue>,
@@ -24,14 +24,14 @@ pub struct Config {
 
 impl Config {
     pub fn new(
-        id: String,
+        instance_id: String,
         title: String,
         fields: Vec<ProducerArgument>,
         mut values: BTreeMap<String, ArgumentValue>,
     ) -> Self {
         values.retain(|name, _| fields.iter().any(|field| field.name == *name));
         Self {
-            id,
+            instance_id,
             title,
             fields,
             values,
@@ -188,19 +188,20 @@ impl Config {
             lines.extend(editor.view(choices, count, theme, |choice| {
                 choice.escape_debug().to_string()
             }));
-        } else if let Some(input) = &self.input {
-            let field = &self.fields[self.cursor];
-            lines.push(Line::styled(
-                format!("Editing {}", field.name.escape_debug()),
-                theme.accent,
-            ));
-            lines.push(input.view(theme));
         } else if self.fields.is_empty() {
             lines.push(Line::styled("This producer has no arguments", theme.muted));
         } else {
             for (index, field) in list::visible(&self.fields, self.cursor, count) {
                 let required = if field.required { "*" } else { "" };
                 let label = format!("{}{required}", field.name.escape_debug());
+                if let Some(input) = self.input.as_ref().filter(|_| index == self.cursor) {
+                    lines.push(theme.list_row(
+                        0,
+                        true,
+                        [Span::raw(format!("{label}: ")), input.span(theme)],
+                    ));
+                    continue;
+                }
                 let content = match self.value(field) {
                     Some(ArgumentValue::Boolean(checked)) => checkbox(*checked, label, theme),
                     Some(value) => Span::styled(

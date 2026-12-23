@@ -2,7 +2,7 @@
 mod process;
 mod registry;
 
-pub use registry::{PluginDiagnostic, ProducerConfig, ProducerManager, Registry};
+pub use registry::{PluginDiagnostic, ProducerConfig, ProducerManager, ProducerStep, Registry};
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;

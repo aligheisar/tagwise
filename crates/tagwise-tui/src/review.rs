@@ -13,7 +13,7 @@ use tagwise_core::{
     ExpectedFileState, Operation, OperationBatch, OperationKind, ReviewStatus, Tags,
 };
 use tagwise_database::{indexed_files_for_tags, operation_store};
-use tagwise_producer_manager::Registry;
+use tagwise_producer_manager::{ProducerStep, Registry};
 
 use crate::{
     theme::Theme,
@@ -76,7 +76,7 @@ impl Review {
         database: PathBuf,
         library: String,
         registry: Arc<Registry>,
-        ids: Vec<String>,
+        steps: Vec<ProducerStep>,
     ) -> Self {
         let mut screen = Self::new(library.clone());
         let spawn = thread::Builder::new()
@@ -91,7 +91,7 @@ impl Review {
                     )?;
                     let run =
                         crate::logging::timed("run producers and preflight proposals", || {
-                            registry.run_for_review(&mut conn, &ids, &library, &batch_id)
+                            registry.run_steps_for_review(&mut conn, &steps, &library, &batch_id)
                         })?;
                     crate::logging::timed("save operation batch", || {
                         operation_store::prepare(&mut conn, &run.batch, &timestamp)

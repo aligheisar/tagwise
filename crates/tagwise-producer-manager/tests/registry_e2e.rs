@@ -1,7 +1,7 @@
 use std::{fs, path::Path};
 
 use tagwise_plugin_protocol::ArgumentValue;
-use tagwise_producer_manager::{ProducerConfig, ProducerManager};
+use tagwise_producer_manager::{ProducerConfig, ProducerManager, ProducerStep};
 
 fn project(path: &Path) {
     fs::create_dir_all(path.join("src")).unwrap();
@@ -22,7 +22,11 @@ fn main() {
             "tags":[],"arguments":[{"name":"artist","description":"Artist","required":true,"kind":{"type":"string","choices":null},"value":null}]
         }}}"#);
     } else {
-        assert!(request.contains("Example Artist"));
+        let artist = ["Example Artist", "Second Artist"]
+            .into_iter()
+            .find(|artist| request.contains(artist))
+            .expect("expected an artist argument");
+        eprintln!("{artist}");
         println!("{}", r#"{"protocol_version":1,"payload":{"type":"output","output":{"proposals":[],"diagnostics":[]}}}"#);
     }
 }"##,
@@ -128,6 +132,20 @@ fn cargo_discovery_cache_execution_and_removal() {
     registry.set_enabled(&conn, "test", true).unwrap();
     let run = registry.run(&mut conn, "test", "lib", "batch").unwrap();
     tagwise_database::operation_store::prepare(&mut conn, &run.batch, "now").unwrap();
+
+    let steps =
+        [("first", "Example Artist"), ("second", "Second Artist")].map(|(instance_id, artist)| {
+            ProducerStep {
+                instance_id: instance_id.into(),
+                producer_id: "test".into(),
+                arguments: [("artist".into(), ArgumentValue::String(artist.into()))].into(),
+            }
+        });
+    let run = registry
+        .run_steps_for_review(&mut conn, &steps, "lib", "step-batch")
+        .unwrap();
+    let artists: Vec<_> = run.stderr.lines().filter(|line| !line.is_empty()).collect();
+    assert_eq!(artists, ["Test: Example Artist", "Test: Second Artist"]);
 
     let dependency = installed.join("dependency");
     fs::create_dir_all(dependency.join("src")).unwrap();
