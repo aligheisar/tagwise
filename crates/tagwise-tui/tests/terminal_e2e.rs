@@ -555,8 +555,8 @@ fn main() {{
             ("▸", b"l"),
             ("Pending", b"jj"),
             ("proposed.mp3", b"e"),
-            ("Destination", b"\x1b[3~second.mp3\r"),
-            ("exists", b"\x1b[3~edited.mp3\r jjr"),
+            ("Destination", b"\r\x1b[3~second.mp3\rs"),
+            ("exists", b"\r\x1b[3~edited.mp3\rs jjr"),
             ("Title", b"q"),
         ],
     );

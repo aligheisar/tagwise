@@ -42,7 +42,6 @@ pub struct Review {
     collapsed_files: HashSet<String>,
     cursor: usize,
     details_scroll: usize,
-    input: Option<crate::components::TextInput>,
     metadata_editor: Option<crate::metadata_editor::MetadataEditor>,
     message: Option<String>,
 }
@@ -62,7 +61,6 @@ impl Review {
             collapsed_files: HashSet::new(),
             cursor: 0,
             details_scroll: 0,
-            input: None,
             metadata_editor: None,
             message: None,
         }
@@ -118,7 +116,7 @@ impl Review {
         self.generation.is_some()
     }
     pub fn editing(&self) -> bool {
-        self.input.is_some() || self.metadata_editor.is_some()
+        self.metadata_editor.is_some()
     }
 
     pub fn update(&mut self, conn: &Connection) {
@@ -183,8 +181,6 @@ impl Review {
             "Generating proposals…"
         } else if let Some(editor) = &self.metadata_editor {
             editor.shortcuts()
-        } else if self.editing() {
-            "Enter Save edit  ·  Delete Clear  ·  Esc Cancel edit"
         } else {
             "j/k Move  ·  h/l Collapse/expand  ·  Space Accept/reset  ·  a/r Accept/reject  ·  A/R Accept/reject all  ·  e Edit  ·  p Apply  ·  [/] Switch batch  ·  v All proposals/effects  ·  PgUp/PgDn Details  ·  Esc Back"
         }
@@ -207,31 +203,6 @@ impl Review {
                 }
                 Ok(None) => self.message = None,
                 Err(error) => self.message = Some(error.to_string()),
-            }
-            return;
-        }
-        if let Some(input) = &mut self.input {
-            match input.key(key) {
-                crate::components::Edit::Cancel => {
-                    self.input = None;
-                    self.message = None;
-                }
-                crate::components::Edit::Confirm(text) => {
-                    let text = text.to_owned();
-                    let result = self
-                        .selected()
-                        .ok_or_else(|| anyhow!("no operation selected"))
-                        .and_then(|op| edited_kind(&op.kind, &text))
-                        .and_then(|kind| self.save(conn, kind, ReviewStatus::Pending));
-                    match result {
-                        Ok(()) => {
-                            self.input = None;
-                            self.message = None;
-                        }
-                        Err(error) => self.message = Some(error.to_string()),
-                    }
-                }
-                crate::components::Edit::Pending => {}
             }
             return;
         }
@@ -288,18 +259,7 @@ impl Review {
                         self.message = None;
                         return;
                     }
-                    match destination(&op.kind).map(str::to_owned) {
-                        Some(input) => {
-                            self.input = Some(crate::components::TextInput::new(
-                                input,
-                                crate::components::InputKind::Text,
-                            ))
-                        }
-                        None => {
-                            self.message =
-                                Some("Artwork proposals can be accepted or rejected".into())
-                        }
-                    }
+                    self.message = Some("Artwork proposals can be accepted or rejected".into());
                 }
             }
             KeyCode::Char(' ' | 'a' | 'r' | 'A' | 'R') => {
@@ -604,15 +564,6 @@ impl Review {
             if let Some(editor) = &self.metadata_editor {
                 let remaining = usize::from(height).saturating_sub(lines.len());
                 lines.extend(editor.lines(0, remaining, theme));
-            } else if let Some(input) = &self.input {
-                lines.push(theme.list_row(
-                    0,
-                    true,
-                    [
-                        Span::styled("Destination  ", theme.folder),
-                        input.span(theme),
-                    ],
-                ));
             }
             return Text::from(lines);
         }
@@ -996,18 +947,6 @@ fn destination(kind: &OperationKind) -> Option<&str> {
     }
 }
 
-fn edited_kind(kind: &OperationKind, value: &str) -> Result<OperationKind> {
-    let mut edited = kind.clone();
-    match &mut edited {
-        OperationKind::RenameFile { destination }
-        | OperationKind::MoveFile { destination }
-        | OperationKind::RenameDirectory { destination }
-        | OperationKind::MoveDirectory { destination } => *destination = value.to_owned(),
-        _ => return Err(anyhow!("artwork cannot be edited here")),
-    }
-    Ok(edited)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1188,18 +1127,5 @@ mod tests {
             review.advance_after_review(KeyCode::Char(key));
             assert_eq!(review.cursor, 1);
         }
-    }
-
-    #[test]
-    fn editing_preserves_destination_operation_kind() {
-        let rename = OperationKind::RenameFile {
-            destination: "old.mp3".into(),
-        };
-        assert_eq!(
-            edited_kind(&rename, "new.mp3").unwrap(),
-            OperationKind::RenameFile {
-                destination: "new.mp3".into()
-            }
-        );
     }
 }
