@@ -66,36 +66,22 @@ impl Overview {
     pub fn key(&mut self, key: KeyCode) {
         let key = tree::navigation_key(key);
         if matches!(key, KeyCode::Left | KeyCode::Right | KeyCode::Enter)
-            && let Some((depth, row)) = self.rows.get(self.cursor)
+            && let Some((_, row)) = self.rows.get(self.cursor)
         {
-            if let Row::Folder(path) = row {
-                let collapsed = self.collapsed.contains(path);
-                if key != KeyCode::Right && !collapsed {
-                    self.collapsed.insert(path.clone());
-                    self.rebuild();
-                    return;
-                }
-                if key != KeyCode::Left && collapsed {
-                    self.collapsed.remove(path);
-                    self.rebuild();
-                    return;
-                }
-            }
-            if key == KeyCode::Left
-                && let Some(parent) = self.rows[..self.cursor]
-                    .iter()
-                    .rposition(|(parent, _)| parent < depth)
+            if let Row::Folder(path) = row
+                && tree::update_branch(key, path, &mut self.collapsed)
+            {
+                self.rebuild();
+            } else if key == KeyCode::Left
+                && let Some(parent) = tree::parent(&self.rows, self.cursor)
             {
                 self.cursor = parent;
             }
             return;
         }
-        let last = self.rows.len().saturating_sub(1);
-        self.cursor = match key {
-            KeyCode::Up | KeyCode::Char('k') => self.cursor.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => (self.cursor + 1).min(last),
-            _ => crate::list::edge(key, self.rows.len()).unwrap_or(self.cursor),
-        };
+        if let Some(cursor) = crate::list::navigate(self.cursor, key, self.rows.len()) {
+            self.cursor = cursor;
+        }
     }
 
     pub fn view(&self, height: u16, theme: &Theme) -> Text<'static> {
@@ -127,19 +113,16 @@ impl Overview {
             ]),
         ];
         if self.files.is_empty() {
-            lines.push(Line::styled("No indexed files yet", theme.muted));
+            lines.push(crate::components::Status::Muted.line("No indexed files yet", theme));
         }
         let count = usize::from(height).saturating_sub(lines.len());
-        let start = (self.cursor + 1).saturating_sub(count);
-        for (index, (depth, row)) in self.rows.iter().enumerate().skip(start).take(count) {
+        for (index, (depth, row)) in crate::list::visible(&self.rows, self.cursor, count) {
             let content = match row {
-                Row::Folder(path) => vec![Span::styled(
-                    format!(
-                        "{} {}/",
-                        tree::branch(self.collapsed.contains(path)),
-                        tree::name(path).escape_debug()
-                    ),
-                    theme.folder,
+                Row::Folder(path) => vec![tree::folder_label(
+                    tree::name(path),
+                    self.collapsed.contains(path),
+                    "/",
+                    theme,
                 )],
                 Row::File(index) => {
                     let (file, _) = &self.files[*index];

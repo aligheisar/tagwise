@@ -279,7 +279,6 @@ impl Registry {
             .ok_or_else(|| anyhow!("library is not registered"))?;
         let files = tagwise_database::indexed_files_for_tags(conn, library_id)?;
         let indexed: HashMap<_, _> = files.iter().map(|file| (file.id.as_str(), file)).collect();
-        let root = library.root.clone();
         let originals: HashMap<_, _> = files
             .iter()
             .filter(|file| !file.missing)
@@ -310,7 +309,7 @@ impl Registry {
         for (producer, args) in producers {
             let metadata = producer.metadata();
             let (output, stderr) = producer
-                .request(projection.clone(), args, &root)
+                .request(projection.clone(), args)
                 .map_err(|error| anyhow!("{}: {error}", metadata.title))?;
             run.diagnostics.extend(output.diagnostics);
             if !stderr.is_empty() {
@@ -493,27 +492,14 @@ fn stored_order(conn: &Connection) -> Result<Vec<String>> {
 
 impl ProducerManager {
     pub fn refresh(&self, conn: &Connection) -> Registry {
-        self.refresh_with_legacy(conn, None)
+        self.refresh_registry(conn, false)
     }
 
-    pub fn refresh_with_bundled(&self, conn: &Connection, legacy: Option<&Path>) -> Registry {
-        self.refresh_registry(
-            conn,
-            legacy,
-            !self.built_in.iter().any(|root| root.is_dir()),
-        )
+    pub fn refresh_with_bundled(&self, conn: &Connection) -> Registry {
+        self.refresh_registry(conn, !self.built_in.iter().any(|root| root.is_dir()))
     }
 
-    pub fn refresh_with_legacy(&self, conn: &Connection, legacy: Option<&Path>) -> Registry {
-        self.refresh_registry(conn, legacy, false)
-    }
-
-    fn refresh_registry(
-        &self,
-        conn: &Connection,
-        legacy: Option<&Path>,
-        bundled: bool,
-    ) -> Registry {
+    fn refresh_registry(&self, conn: &Connection, bundled: bool) -> Registry {
         let started = std::time::Instant::now();
         let mut registry = Registry::default();
         for (root, removable) in std::iter::once((&self.installed, true))
@@ -570,29 +556,6 @@ impl ProducerManager {
                         message: error.to_string(),
                     });
                 }
-            }
-        }
-        if let Some(root) = legacy {
-            match discover_legacy(root) {
-                Ok(modules) => {
-                    for module in modules {
-                        let result = ProducerRunner::legacy(&module)
-                            .map_err(anyhow::Error::from)
-                            .and_then(|producer| {
-                                register(conn, &mut registry, producer, Some(module.clone()))
-                            });
-                        if let Err(error) = result {
-                            registry.diagnostics.push(PluginDiagnostic {
-                                path: module,
-                                message: error.to_string(),
-                            });
-                        }
-                    }
-                }
-                Err(error) => registry.diagnostics.push(PluginDiagnostic {
-                    path: root.into(),
-                    message: error.to_string(),
-                }),
             }
         }
         tracing::info!(target: "tagwise::producer", diagnostics = registry.diagnostics.len(), duration_ms = started.elapsed().as_secs_f64() * 1000.0, "producer discovery finished");
@@ -782,29 +745,6 @@ fn register(
     }
     registry.producers.insert(metadata.id.clone(), producer);
     Ok(())
-}
-
-fn discover_legacy(root: &Path) -> io::Result<Vec<PathBuf>> {
-    let entries = match fs::read_dir(root) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error),
-    };
-    let mut paths = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        let path = entry.path();
-        if entry.file_type()?.is_file()
-            && matches!(
-                path.extension().and_then(OsStr::to_str),
-                Some("js" | "mjs" | "ts")
-            )
-        {
-            paths.push(path);
-        }
-    }
-    paths.sort();
-    Ok(paths)
 }
 
 fn discover(root: &Path) -> io::Result<Vec<PathBuf>> {

@@ -2,12 +2,21 @@ use ratatui::{
     Frame,
     layout::{Constraint, Layout},
     text::{Line, Span},
-    widgets::{Clear, Gauge, Paragraph, Wrap},
+    widgets::{Clear, Paragraph, Wrap},
 };
 
 use crate::{
-    apply::Apply, history::History, overview::Overview, plugins::Plugins, producers::Producers,
-    review::Review, scan::Scan, settings::Settings, theme::Theme, welcome::Welcome,
+    apply::Apply,
+    components::{self, Shortcuts, Status},
+    history::History,
+    overview::Overview,
+    plugins::Plugins,
+    producers::Producers,
+    review::Review,
+    scan::Scan,
+    settings::Settings,
+    theme::Theme,
+    welcome::Welcome,
 };
 
 pub struct Workspace<'a> {
@@ -23,7 +32,6 @@ pub struct Workspace<'a> {
     pub settings: Option<&'a Settings>,
     pub show_inspector: bool,
     pub help: bool,
-    pub importing: bool,
 }
 
 pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
@@ -40,7 +48,6 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         settings,
         show_inspector,
         help,
-        importing,
     } = workspace;
     let area = frame.area();
     let section = if settings.is_some() {
@@ -80,9 +87,9 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         "Ready"
     };
     let status_style = match status {
-        "Ready" | "Scan complete" | "Apply complete" => theme.success,
-        "Scan failed" | "Apply stopped" | "No operations applied" => theme.danger,
-        _ => theme.warning,
+        "Ready" | "Scan complete" | "Apply complete" => Status::Success,
+        "Scan failed" | "Apply stopped" | "No operations applied" => Status::Error,
+        _ => Status::Working,
     };
     let shortcuts = if settings.is_some() {
         "↑↓ j/k Move  ·  Enter/Space Change  ·  d Defaults  ·  Esc Back"
@@ -111,12 +118,8 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
     } else {
         welcome.shortcuts()
     };
-    let shortcuts = format!("{shortcuts}  ·  ? Help");
-    let footer_height = shortcuts
-        .chars()
-        .count()
-        .div_ceil(usize::from(area.width).max(1))
-        .min(3) as u16;
+    let shortcuts = Shortcuts::new(shortcuts);
+    let footer_height = shortcuts.height(area.width);
     let [header, body, footer] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(1),
@@ -134,16 +137,11 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
             Span::styled("  ·  Library: ", theme.muted),
             Span::styled(active.as_str(), theme.text),
             Span::styled("  ·  ", theme.muted),
-            Span::styled(status, status_style),
+            Span::styled(status, status_style.style(theme)),
         ])),
         header,
     );
-    frame.render_widget(
-        Paragraph::new(shortcuts.as_str())
-            .style(theme.muted)
-            .wrap(Wrap { trim: true }),
-        footer,
-    );
+    frame.render_widget(shortcuts.footer(theme), footer);
 
     let rail_visible = body.width >= 70;
     let inspector_visible = show_inspector
@@ -228,12 +226,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
     ])
     .areas(workspace);
     if let Some(apply) = apply.filter(|_| meter.height > 0) {
-        frame.render_widget(
-            Gauge::default()
-                .gauge_style(theme.accent)
-                .ratio(apply.ratio()),
-            meter,
-        );
+        frame.render_widget(components::progress_meter(apply.ratio(), theme), meter);
     }
 
     let block = theme.panel(if settings.is_some() {
@@ -242,6 +235,8 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         " Operation history "
     } else if apply.is_some() {
         " Apply progress "
+    } else if review.is_some_and(Review::editing) {
+        " Edit proposal "
     } else if review.is_some() {
         " Operation review "
     } else if scan.is_some() {
@@ -267,18 +262,16 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
     } else {
         Layout::vertical([Constraint::Min(0), Constraint::Length(0)]).areas(workspace)
     };
-    let text = if importing {
-        "Importing Bun libraries…".into()
-    } else if let Some(settings) = settings {
+    let text = if let Some(settings) = settings {
         settings.view()
     } else if let Some(history) = history {
         history.view(block.inner(workspace).height, theme)
     } else if let Some(apply) = apply {
-        apply.view()
+        apply.view(theme)
     } else if let Some(review) = review {
         review.view(block.inner(workspace).height, theme)
     } else if let Some(scan) = scan {
-        scan.view()
+        scan.view(theme)
     } else if let Some(producers) = producers {
         producers.view(&plugins.conn, block.inner(workspace).height, theme)
     } else if let Some(overview) = overview {
@@ -312,10 +305,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
             welcome.inspector()
         };
         frame.render_widget(
-            Paragraph::new(details)
-                .style(theme.text)
-                .block(theme.panel(" Inspector "))
-                .wrap(Wrap { trim: true }),
+            components::inspector(details, theme),
             if inspector_visible {
                 inspector
             } else {
@@ -338,9 +328,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         .areas(overlay);
         frame.render_widget(Clear, overlay);
         frame.render_widget(
-            Paragraph::new(format!("{shortcuts}\n\nUse h/l or ←/→ to collapse and expand tree branches. Enter toggles the selected branch.\nSpace and r act on the selected folder, file or operation in Review.\ng/G jumps to the first/last item. [/] switches saved review batches. Esc or ? closes help."))
-                .block(theme.panel(" Keyboard shortcuts "))
-                .wrap(Wrap { trim: true }), overlay,
+            shortcuts.help("Use h/l or ←/→ to collapse and expand tree branches. Enter toggles the selected branch.\nSpace and r act on the selected folder, file or operation in Review.\ng/G jumps to the first/last item. [/] switches saved review batches. Esc or ? closes help.", theme), overlay,
         );
     }
 }

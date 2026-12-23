@@ -117,10 +117,13 @@ fn parse(file: &mut File) -> Result<TaggedFile, MetadataError> {
 
 const ID3V1_YEAR_PARSE_ERROR: &str = "failed to parse Id3v1 tag: expected 4 digit year field";
 
-fn parse_for_write(file: &mut File, edit: &MetadataEdit) -> Result<TaggedFile, MetadataError> {
+fn parse_for_write(
+    file: &mut File,
+    edit: &MetadataEdit,
+) -> Result<(TaggedFile, Option<[u8; 4]>), MetadataError> {
     let parse_error = match parse(file) {
         Err(MetadataError::Parse(message)) if message.contains(ID3V1_YEAR_PARSE_ERROR) => message,
-        result => return result,
+        result => return result.map(|tagged| (tagged, None)),
     };
     let year = edit.tags.iter().find_map(|operation| {
         let TagEdit::Set { field, values } = operation else {
@@ -134,20 +137,30 @@ fn parse_for_write(file: &mut File, edit: &MetadataEdit) -> Result<TaggedFile, M
             && year.bytes().all(|byte| byte.is_ascii_digit()))
         .then_some(year)
     });
-    let Some(year) = year else {
+    if year.is_none()
+        && edit.tags.iter().any(|operation| {
+            let field = match operation {
+                TagEdit::Set { field, .. } | TagEdit::Remove { field } => field,
+            };
+            canonical_field(field).ok() == Some("date")
+        })
+    {
         return Err(MetadataError::Parse(parse_error));
-    };
+    }
 
-    // Repair only the requested field on the staged copy, then parse strictly again.
     file.seek(SeekFrom::End(-128))?;
     let mut footer = [0; 128];
     file.read_exact(&mut footer)?;
-    if &footer[..3] != b"TAG" || !footer[93..97].iter().all(|byte| matches!(byte, 0 | b' ')) {
+    let original_year: [u8; 4] = footer[93..97].try_into().unwrap();
+    if &footer[..3] != b"TAG" || !original_year.iter().all(|byte| matches!(byte, 0 | b' ')) {
         return Err(MetadataError::Parse(parse_error));
     }
+
+    // Use a valid year for strict verification on the staged copy.
+    // Restore the original bytes after verification unless the edit sets a date.
     file.seek(SeekFrom::End(-35))?;
-    file.write_all(year.as_bytes())?;
-    parse(file)
+    file.write_all(year.map_or(b"0000", |year| year.as_bytes()))?;
+    Ok((parse(file)?, year.is_none().then_some(original_year)))
 }
 
 // Allow indexing when the strict parser encounters an invalid ID3v1 year.
@@ -357,7 +370,7 @@ impl MetadataStore for LoftyMetadata {
             .unwrap_or(Path::new("."));
         let mut output = NamedTempFile::new_in(parent)?;
         io::copy(&mut input, output.as_file_mut())?;
-        let tagged = parse_for_write(output.as_file_mut(), edit)?;
+        let (tagged, original_year) = parse_for_write(output.as_file_mut(), edit)?;
         let mut legacy_edit = None;
         for secondary in tagged
             .tags()
@@ -657,6 +670,11 @@ impl MetadataStore for LoftyMetadata {
                     "secondary tags changed or were lost".into(),
                 ));
             }
+        }
+        if let Some(year) = original_year {
+            let file = output.as_file_mut();
+            file.seek(SeekFrom::End(-35))?;
+            file.write_all(&year)?;
         }
         output
             .as_file()

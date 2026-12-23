@@ -2,8 +2,14 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
 use crossterm::event::KeyCode;
-use ratatui::text::Text;
+use ratatui::text::{Line, Span, Text};
 use tagwise_core::{ArgumentKind, ArgumentValue, ProducerArgument};
+
+use crate::{
+    components::{Edit, InputKind, MultiSelect, TextInput, checkbox, cycle_choice},
+    list,
+    theme::Theme,
+};
 
 pub struct Config {
     pub id: String,
@@ -11,8 +17,8 @@ pub struct Config {
     fields: Vec<ProducerArgument>,
     pub values: BTreeMap<String, ArgumentValue>,
     cursor: usize,
-    input: Option<String>,
-    choices: Option<(usize, Vec<String>)>,
+    input: Option<TextInput>,
+    choices: Option<MultiSelect<String>>,
     pub error: Option<String>,
 }
 
@@ -55,53 +61,37 @@ impl Config {
     }
 
     pub fn key(&mut self, key: KeyCode) {
-        if let Some((cursor, values)) = &mut self.choices {
+        if let Some(editor) = &mut self.choices {
             let field = &self.fields[self.cursor];
             let ArgumentKind::MultiSelect { choices } = &field.kind else {
                 unreachable!()
             };
-            if let Some(position) = crate::list::edge(key, choices.len()) {
-                *cursor = position;
-                return;
-            }
-            match key {
-                KeyCode::Up | KeyCode::Char('k') => *cursor = cursor.saturating_sub(1),
-                KeyCode::Down | KeyCode::Char('j') => {
-                    *cursor = (*cursor + 1).min(choices.len() - 1)
-                }
-                KeyCode::Char(' ') => {
-                    let choice = &choices[*cursor];
-                    if let Some(index) = values.iter().position(|value| value == choice) {
-                        values.remove(index);
-                    } else {
-                        values.push(choice.clone());
-                    }
-                }
-                KeyCode::Enter => {
+            match editor.key(key, choices) {
+                Edit::Confirm(values) => {
                     self.values.insert(
                         field.name.clone(),
-                        ArgumentValue::MultiSelect(values.clone()),
+                        ArgumentValue::MultiSelect(values.to_vec()),
                     );
                     self.choices = None;
+                    self.error = None;
                 }
-                KeyCode::Esc => self.choices = None,
-                _ => {}
+                Edit::Cancel => {
+                    self.choices = None;
+                    self.error = None;
+                }
+                Edit::Pending => {}
             }
             return;
         }
         if let Some(input) = &mut self.input {
-            match key {
-                KeyCode::Esc => {
+            match input.key(key) {
+                Edit::Cancel => {
                     self.input = None;
                     self.error = None;
                 }
-                KeyCode::Backspace => {
-                    input.pop();
-                }
-                KeyCode::Delete => input.clear(),
-                KeyCode::Enter => {
+                Edit::Confirm(text) => {
                     let field = &self.fields[self.cursor];
-                    match parse(field, input) {
+                    match parse(field, text) {
                         Ok(value) => {
                             self.values.insert(field.name.clone(), value);
                             self.input = None;
@@ -110,35 +100,14 @@ impl Config {
                         Err(error) => self.error = Some(error.to_string()),
                     }
                 }
-                KeyCode::Char(character)
-                    if match self.fields[self.cursor].kind {
-                        ArgumentKind::Integer { .. } => {
-                            character.is_ascii_digit() || (character == '-' && input.is_empty())
-                        }
-                        ArgumentKind::Number => {
-                            character.is_ascii_digit()
-                                || matches!(character, '.' | '-' | '+' | 'e' | 'E')
-                        }
-                        _ => true,
-                    } =>
-                {
-                    input.push(character)
-                }
-                _ => {}
+                Edit::Pending => {}
             }
             return;
         }
 
-        if let Some(position) = crate::list::edge(key, self.fields.len()) {
+        if let Some(position) = list::navigate(self.cursor, key, self.fields.len()) {
             self.cursor = position;
             return;
-        }
-        match key {
-            KeyCode::Up | KeyCode::Char('k') => self.cursor = self.cursor.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => {
-                self.cursor = (self.cursor + 1).min(self.fields.len().saturating_sub(1));
-            }
-            _ => {}
         }
         let Some(field) = self.fields.get(self.cursor) else {
             return;
@@ -158,18 +127,15 @@ impl Config {
                     ArgumentKind::String {
                         choices: Some(choices),
                     } => {
-                        let position = choices.iter().position(|choice| {
-                            matches!(current, Some(ArgumentValue::String(value)) if value == choice)
-                        });
-                        let index = if key == KeyCode::Left {
-                            position
-                                .unwrap_or(0)
-                                .checked_sub(1)
-                                .unwrap_or(choices.len() - 1)
-                        } else {
-                            position.map_or(0, |index| (index + 1) % choices.len())
+                        let current = match current {
+                            Some(ArgumentValue::String(value)) => Some(value),
+                            _ => None,
                         };
-                        ArgumentValue::String(choices[index].clone())
+                        let Some(value) = cycle_choice(choices, current, key == KeyCode::Left)
+                        else {
+                            return;
+                        };
+                        ArgumentValue::String(value.clone())
                     }
                     ArgumentKind::MultiSelect { .. } => {
                         if matches!(key, KeyCode::Enter | KeyCode::Char(' ')) {
@@ -177,14 +143,22 @@ impl Config {
                                 Some(ArgumentValue::MultiSelect(values)) => values.clone(),
                                 _ => Vec::new(),
                             };
-                            self.choices = Some((0, values));
+                            self.choices = Some(MultiSelect::new(values));
                             self.error = None;
                         }
                         return;
                     }
                     _ => {
                         if matches!(key, KeyCode::Enter | KeyCode::Char(' ')) {
-                            self.input = Some(current.map(display_value).unwrap_or_default());
+                            let kind = match field.kind {
+                                ArgumentKind::Integer { .. } => InputKind::Integer,
+                                ArgumentKind::Number => InputKind::Number,
+                                _ => InputKind::Text,
+                            };
+                            self.input = Some(TextInput::new(
+                                current.map(display_value).unwrap_or_default(),
+                                kind,
+                            ));
                             self.error = None;
                         }
                         return;
@@ -197,52 +171,57 @@ impl Config {
         }
     }
 
-    pub fn view(&self, height: u16) -> Text<'static> {
-        let mut lines = vec![self.title.escape_debug().to_string()];
+    pub fn view(&self, height: u16, theme: &Theme) -> Text<'static> {
+        let mut lines = vec![Line::styled(
+            self.title.escape_debug().to_string(),
+            theme.heading,
+        )];
         if let Some(error) = &self.error {
-            lines.push(error.escape_debug().to_string());
+            lines.push(Line::styled(error.escape_debug().to_string(), theme.danger));
         }
-        if let Some((cursor, values)) = &self.choices {
+        let count = usize::from(height).saturating_sub(lines.len());
+        if let Some(editor) = &self.choices {
             let field = &self.fields[self.cursor];
             let ArgumentKind::MultiSelect { choices } = &field.kind else {
                 unreachable!()
             };
-            let count = usize::from(height).saturating_sub(lines.len()).max(1);
-            let start = (cursor + 1).saturating_sub(count);
-            for (index, choice) in choices.iter().enumerate().skip(start).take(count) {
-                let marker = if index == *cursor { ">" } else { " " };
-                let checked = if values.contains(choice) { "x" } else { " " };
-                lines.push(format!("{marker} [{checked}] {}", choice.escape_debug()));
-            }
-            return Text::from(lines.join("\n"));
-        }
-        if let Some(input) = &self.input {
+            lines.extend(editor.view(choices, count, theme, |choice| {
+                choice.escape_debug().to_string()
+            }));
+        } else if let Some(input) = &self.input {
             let field = &self.fields[self.cursor];
-            lines.push(format!("Editing {}", field.name.escape_debug()));
-            lines.push(format!("> {}▏", input.escape_debug()));
-            return Text::from(lines.join("\n"));
-        }
-        if self.fields.is_empty() {
-            lines.push("This producer has no arguments".into());
-        }
-        let count = usize::from(height).saturating_sub(lines.len());
-        let start = (self.cursor + 1).saturating_sub(count);
-        for (index, field) in self.fields.iter().enumerate().skip(start).take(count) {
-            let marker = if index == self.cursor { ">" } else { " " };
-            let required = if field.required { "*" } else { "" };
-            let value = self.value(field).map(display_value);
-            let default = if field.value.is_some() && !self.values.contains_key(&field.name) {
-                " [default]"
-            } else {
-                ""
-            };
-            let value = value.as_deref().unwrap_or("(unset)").escape_debug();
-            lines.push(format!(
-                "{marker} {}{required}: {value}{default}",
-                field.name.escape_debug()
+            lines.push(Line::styled(
+                format!("Editing {}", field.name.escape_debug()),
+                theme.accent,
             ));
+            lines.push(input.view(theme));
+        } else if self.fields.is_empty() {
+            lines.push(Line::styled("This producer has no arguments", theme.muted));
+        } else {
+            for (index, field) in list::visible(&self.fields, self.cursor, count) {
+                let required = if field.required { "*" } else { "" };
+                let label = format!("{}{required}", field.name.escape_debug());
+                let content = match self.value(field) {
+                    Some(ArgumentValue::Boolean(checked)) => checkbox(*checked, label, theme),
+                    Some(value) => Span::styled(
+                        format!("{label}: {}", display_value(value).escape_debug()),
+                        theme.text,
+                    ),
+                    None => Span::styled(format!("{label}: (unset)"), theme.muted),
+                };
+                let default = if field.value.is_some() && !self.values.contains_key(&field.name) {
+                    " [default]"
+                } else {
+                    ""
+                };
+                lines.push(theme.list_row(
+                    0,
+                    index == self.cursor,
+                    [content, Span::styled(default, theme.muted)],
+                ));
+            }
         }
-        Text::from(lines.join("\n"))
+        Text::from(lines)
     }
 
     pub fn inspector(&self) -> Text<'static> {
@@ -305,6 +284,39 @@ fn parse(field: &ProducerArgument, input: &str) -> Result<ArgumentValue> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn separator_picker_preserves_literal_values_and_committed_edits() {
+        let field = ProducerArgument {
+            name: "separators".into(),
+            description: String::new(),
+            required: false,
+            kind: ArgumentKind::MultiSelect {
+                choices: [",", ";", "&", "/"].map(str::to_owned).into(),
+            },
+            value: Some(ArgumentValue::MultiSelect(
+                [",", ";"].map(str::to_owned).into(),
+            )),
+        };
+        let mut config = Config::new("test".into(), "Test".into(), vec![field], BTreeMap::new());
+        for key in [
+            KeyCode::Enter,
+            KeyCode::End,
+            KeyCode::Char(' '),
+            KeyCode::Enter,
+        ] {
+            config.key(key);
+        }
+        let expected = ArgumentValue::MultiSelect([",", ";", "/"].map(str::to_owned).into());
+        assert_eq!(config.values["separators"], expected);
+
+        for key in [KeyCode::Enter, KeyCode::Char(' '), KeyCode::Esc] {
+            config.key(key);
+        }
+        assert_eq!(config.values["separators"], expected);
+        config.key(KeyCode::Char('d'));
+        assert!(config.values.is_empty());
+    }
 
     #[test]
     fn integer_editor_respects_bounds_and_cancels_an_invalid_draft() {
