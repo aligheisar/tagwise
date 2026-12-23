@@ -207,7 +207,7 @@ fn installs_a_project_and_shows_its_manifest_error() {
         None,
         &[
             ("\x1b[?25l", b"p"),
-            ("x Run enabled", keys.as_bytes()),
+            ("Press a to add a producer", keys.as_bytes()),
             ("Cargo.toml:1", b"q"),
         ],
     );
@@ -363,44 +363,29 @@ fn deleted_library_blocks_exploration_and_keeps_history_access() {
 }
 
 #[test]
-fn selects_and_reorders_producers_across_launches() {
+fn adds_duplicate_producer_steps_from_an_empty_selection() {
     let data = tempfile::tempdir().unwrap();
-    let root = data.path().join("Music");
-    std::fs::create_dir(&root).unwrap();
-    for (id, title) in [("alpha", "Alpha Producer"), ("beta", "Beta Producer")] {
-        producer_project(data.path(), id, title, serde_json::json!([]));
-    }
-    run_from_overview(
+    producer_project(
         data.path(),
-        &root,
-        &[("\x1b[?25l", b"\rp"), ("Beta", b" Jbq")],
+        "alpha",
+        "Alpha Producer",
+        serde_json::json!([]),
     );
-    let conn = tagwise_database::open(data.path().join("tagwise.sqlite3")).unwrap();
-    let order: String = conn.query_row(
-        "SELECT group_concat(producer_id) FROM (SELECT producer_id FROM producer_order ORDER BY position)",
-        [], |row| row.get(0),
-    ).unwrap();
-    assert_eq!(order, "beta,alpha");
-    let enabled: bool = conn
-        .query_row(
-            "SELECT enabled FROM producers WHERE id='alpha'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert!(!enabled);
-    drop(conn);
-
-    let output = run_from_overview(
+    let output = run_terminal_steps(
         data.path(),
-        &root,
-        &[("\x1b[?25l", b"\rp"), ("Disabled", b"q")],
+        None,
+        &[
+            ("\x1b[?25l", b"p"),
+            ("Press a to add a producer", b"a"),
+            ("Alpha Producer", b"\r"),
+            ("Enter Configure", b"a"),
+            ("Alpha Producer", b"\r"),
+            ("Enter Configure", b"q"),
+        ],
     );
     let screen = String::from_utf8_lossy(&output);
-    assert!(
-        screen.find("Beta").unwrap() < screen.find("Alpha").unwrap(),
-        "{screen}"
-    );
+    assert!(screen.contains("2. Alpha Producer"));
+    assert!(!screen.contains("Producer configuration"));
 }
 
 fn producer_project(data: &std::path::Path, id: &str, title: &str, arguments: serde_json::Value) {
@@ -429,7 +414,7 @@ fn producer_project(data: &std::path::Path, id: &str, title: &str, arguments: se
 }
 
 #[test]
-fn persists_confirmed_producer_arguments_without_a_save_key() {
+fn keeps_confirmed_arguments_when_reopening_a_step() {
     let data = tempfile::tempdir().unwrap();
     producer_project(
         data.path(),
@@ -447,55 +432,16 @@ fn persists_confirmed_producer_arguments_without_a_save_key() {
         None,
         &[
             ("\x1b[?25l", b"p"),
-            ("Typed", b"a j\r9\r"),
+            ("Press a to add a producer", b"a"),
+            ("Typed Producer", b"\r j\r9\r"),
             ("constraints", b"\x7f3\rj j\rMix\r"),
             ("prefix: Mix", b"\r"),
-            ("Editing prefix", b"extra"),
+            ("Mix▏", b"extra"),
             ("a▏", b"\x1b"),
             ("prefix: Mix", b"\x1b"),
-            ("Status", b"q"),
-        ],
-    );
-    let conn = tagwise_database::open(data.path().join("tagwise.sqlite3")).unwrap();
-    let mut statement = conn.prepare(
-        "SELECT name, value_json FROM producer_arguments WHERE producer_id='typed' ORDER BY name"
-    ).unwrap();
-    let values = statement
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })
-        .unwrap()
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .unwrap();
-    let decoded: Vec<_> = values
-        .into_iter()
-        .map(|(name, value)| {
-            (
-                name,
-                serde_json::from_str::<tagwise_core::ArgumentValue>(&value).unwrap(),
-            )
-        })
-        .collect();
-    use tagwise_core::ArgumentValue::{Boolean, Integer, String as TextValue};
-    assert_eq!(
-        decoded,
-        [
-            ("limit".into(), Integer(3)),
-            ("mode".into(), TextValue("long".into())),
-            ("normalize".into(), Boolean(true)),
-            ("prefix".into(), TextValue("Mix".into())),
-        ]
-    );
-    drop(statement);
-    drop(conn);
-    run_terminal_steps(
-        data.path(),
-        None,
-        &[
-            ("\x1b[?25l", b"p"),
-            ("Typed", b"a"),
+            ("Enter Configure", b"\r"),
             ("Mix", b"\x1b"),
-            ("Status", b"q"),
+            ("Enter Configure", b"q"),
         ],
     );
 }
@@ -550,7 +496,9 @@ fn main() {{
         &root,
         &[
             ("\x1b[?25l", b"\rp"),
-            ("Reviewer", b"x"),
+            ("Press a to add a producer", b"a"),
+            ("Reviewer", b"\r"),
+            ("Enter Configure", b"x"),
             ("Pending", b"h"),
             ("▸", b"l"),
             ("Pending", b"jj"),

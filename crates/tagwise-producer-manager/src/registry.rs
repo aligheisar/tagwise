@@ -44,6 +44,13 @@ pub struct ProducerConfig {
     pub arguments: Arguments,
 }
 
+#[derive(Clone, Debug)]
+pub struct ProducerStep {
+    pub instance_id: String,
+    pub producer_id: String,
+    pub arguments: Arguments,
+}
+
 impl Registry {
     pub fn ordered_ids(&self, conn: &Connection) -> Result<Vec<String>> {
         Ok(stored_order(conn)?
@@ -244,6 +251,38 @@ impl Registry {
             .1)
     }
 
+    pub fn run_steps_for_review(
+        &self,
+        conn: &mut Connection,
+        steps: &[ProducerStep],
+        library_id: &str,
+        batch_id: &str,
+    ) -> Result<ProducerRun> {
+        let preflight = ProposalPreflight::CheckFileAttributes;
+        if let [step] = steps {
+            return Ok(self.get(&step.producer_id)?.run_with_preflight(
+                conn,
+                library_id,
+                batch_id,
+                step.arguments.clone(),
+                preflight,
+            )?);
+        }
+        let producers = steps
+            .iter()
+            .map(|step| {
+                let producer = self.get(&step.producer_id)?;
+                let args = producer
+                    .metadata()
+                    .resolve_arguments(step.arguments.clone())?;
+                Ok((producer, args))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(self
+            .project(conn, producers, library_id, Some(batch_id), preflight)?
+            .1)
+    }
+
     pub fn enabled_ids(&self, conn: &Connection) -> Result<Vec<String>> {
         let mut ids = Vec::new();
         for id in self.ordered_ids(conn)? {
@@ -274,6 +313,17 @@ impl Registry {
                 Ok((producer, args))
             })
             .collect::<Result<Vec<_>>>()?;
+        self.project(conn, producers, library_id, batch_id, preflight)
+    }
+
+    fn project(
+        &self,
+        conn: &mut Connection,
+        producers: Vec<(&ProducerRunner, Arguments)>,
+        library_id: &str,
+        batch_id: Option<&str>,
+        preflight: ProposalPreflight,
+    ) -> Result<(LibrarySnapshot, ProducerRun)> {
         let library = tagwise_database::LibraryService::new(conn)
             .get(library_id)?
             .ok_or_else(|| anyhow!("library is not registered"))?;

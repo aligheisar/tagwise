@@ -116,7 +116,6 @@ fn run() -> Result<()> {
                     workspace::Workspace {
                         theme: &theme,
                         welcome: &welcome,
-                        plugins: &plugins,
                         overview: overview.as_ref(),
                         scan: scan.as_ref(),
                         producers: producers.as_ref(),
@@ -306,19 +305,18 @@ fn run() -> Result<()> {
                         KeyCode::Char('q') => break,
                         KeyCode::Esc | KeyCode::Char('b') => cached_producers = producers.take(),
                         KeyCode::Char('i') => screen.begin_install(),
-                        KeyCode::Delete => screen.begin_remove(),
+                        KeyCode::Delete => screen.remove_step(),
                         KeyCode::Char('x' | 'X') => {
                             match (
                                 welcome.active_library(),
-                                screen
-                                    .proposal_source(&plugins.conn, key.code == KeyCode::Char('X')),
+                                screen.proposal_source(key.code == KeyCode::Char('X')),
                             ) {
-                                (Some(library), Ok((registry, ids))) => {
+                                (Some(library), Ok((registry, steps))) => {
                                     review = Some(review::Review::generate(
                                         plugins.database.clone(),
                                         library.id.clone(),
                                         registry,
-                                        ids,
+                                        steps,
                                     ));
                                 }
                                 (None, _) => screen
@@ -326,11 +324,10 @@ fn run() -> Result<()> {
                                 (_, Err(error)) => screen.show_message(&error.to_string()),
                             }
                         }
-                        KeyCode::Enter | KeyCode::Char('a') => {
-                            screen.begin_arguments(&plugins.conn)
-                        }
+                        KeyCode::Char('a') => screen.begin_picker(),
+                        KeyCode::Enter => screen.begin_arguments(),
                         KeyCode::Char('r') => screen.refresh(&plugins),
-                        _ => screen.key(key.code, &mut plugins.conn),
+                        _ => screen.key(key.code),
                     }
                 }
             } else if let Some(screen) = &mut overview {

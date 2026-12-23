@@ -51,23 +51,25 @@ indexing activity and the result. Press `Esc` during a scan to cancel it.
 Press `Enter` or `Esc` after the scan to
 return to the refreshed overview.
 
-Press `p` in the overview to open producer selection. Use `↑`/`↓` or
-`j`/`k` to browse, `Space` to toggle a producer, and uppercase `J`/`K`
-to move it down or up in the run order. Tagwise saves the enabled state
-and run order across launches. Use `i` to install a local Cargo project,
-`a` or `Enter` to configure the highlighted producer, `Delete` to remove an
-installed producer, or `r` to refresh discovery.
-Press `Esc` or `b` to go back. The picker reuses the loaded registry within
-a session. Press `r` after changing external producer files.
+Press `p` in the overview to open producer selection. The step list starts
+empty. Press `a` to open the producer picker and `Enter` to add the highlighted
+producer. Producers with arguments open their configuration page. You can add the same producer several
+times and give each step its own arguments.
+
+Use `↑`/`↓` or `j`/`k` to browse steps, uppercase `J`/`K` to reorder them,
+`Enter` to reopen configuration, and `Delete` to remove a step. Use `i` to install
+a local Cargo project, `Delete` inside the picker to uninstall a producer, or
+`r` to refresh discovery. Press `Esc` or `b` to go back. Tagwise keeps the
+step list for the current session.
 
 In producer configuration, use `Enter` or `Space` to edit a field and
 `←`/`→` to cycle a toggle or choice. Press `d` to restore a field's default
-or unset it if it has no default. Confirmed changes save immediately.
-Press `Esc` to cancel the current text or choice edit, or to go back.
+or unset it if it has no default. Press `Esc` to cancel the current text or choice
+edit, or close configuration and keep the confirmed values.
 
-In Producers, press `x` to run enabled producers in their saved order. Each
-producer sees the tags and paths projected by the preceding producers. Use
-`X` to run the highlighted producer, including producers that propose
+In Producers, press `x` to run the steps in order. Each step sees the tags
+and paths projected by the preceding steps. Use `X` to run the highlighted
+step, including producers that propose
 directory changes. **Set Album Artist** takes the first artist using its
 selected separator characters, which default to comma and semicolon. Press `v` in the library overview to reopen
 prepared batches, and use `[` and `]` to switch between saved proposal batches for that library.

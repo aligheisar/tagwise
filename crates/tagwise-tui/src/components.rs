@@ -48,10 +48,6 @@ impl TextInput {
     pub fn span(&self, theme: &Theme) -> Span<'static> {
         Span::styled(format!("{}▏", self.value.escape_debug()), theme.accent)
     }
-
-    pub fn view(&self, theme: &Theme) -> Line<'static> {
-        theme.list_row(0, true, [self.span(theme)])
-    }
 }
 
 pub fn cycle_choice<'a, T: PartialEq>(

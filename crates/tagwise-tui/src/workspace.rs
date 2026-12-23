@@ -10,7 +10,6 @@ use crate::{
     components::{self, Shortcuts, Status},
     history::History,
     overview::Overview,
-    plugins::Plugins,
     producers::Producers,
     review::Review,
     scan::Scan,
@@ -22,7 +21,6 @@ use crate::{
 pub struct Workspace<'a> {
     pub theme: &'a Theme,
     pub welcome: &'a Welcome,
-    pub plugins: &'a Plugins,
     pub overview: Option<&'a Overview>,
     pub scan: Option<&'a Scan>,
     pub producers: Option<&'a Producers>,
@@ -38,7 +36,6 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
     let Workspace {
         theme,
         welcome,
-        plugins,
         overview,
         scan,
         producers,
@@ -111,7 +108,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         } else if producers.editing() {
             producers.edit_shortcuts()
         } else {
-            "↑↓ j/k Move  ·  Space Toggle  ·  J/K Reorder  ·  a Arguments  ·  x Run enabled  ·  X Run selected  ·  i Install  ·  Delete Remove  ·  r Refresh  ·  Esc/b Back  ·  q Quit"
+            "↑↓ j/k Move  ·  J/K Reorder  ·  a Add producer  ·  Enter Configure  ·  x Run steps  ·  X Run selected  ·  i Install  ·  Delete Remove step  ·  r Refresh  ·  Esc/b Back  ·  q Quit"
         }
     } else if overview.is_some() {
         "j/k Browse  ·  h/l Collapse/expand  ·  s Scan  ·  p Producers  ·  v Review  ·  H History  ·  , Settings  ·  Esc/b Libraries  ·  q Quit"
@@ -273,7 +270,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
     } else if let Some(scan) = scan {
         scan.view(theme)
     } else if let Some(producers) = producers {
-        producers.view(&plugins.conn, block.inner(workspace).height, theme)
+        producers.view(block.inner(workspace).height, theme)
     } else if let Some(overview) = overview {
         overview.view(block.inner(workspace).height, theme)
     } else {
