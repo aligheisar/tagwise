@@ -105,3 +105,41 @@ pub fn name(path: &str) -> &str {
 pub fn branch(collapsed: bool) -> char {
     if collapsed { '▸' } else { '▾' }
 }
+
+pub fn update_branch(
+    key: crossterm::event::KeyCode,
+    path: &str,
+    collapsed: &mut HashSet<String>,
+) -> bool {
+    use crossterm::event::KeyCode;
+    match key {
+        KeyCode::Left => collapsed.insert(path.to_owned()),
+        KeyCode::Right => collapsed.remove(path),
+        KeyCode::Enter => {
+            if !collapsed.remove(path) {
+                collapsed.insert(path.to_owned());
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+pub fn parent<T>(rows: &[(usize, T)], cursor: usize) -> Option<usize> {
+    let (depth, _) = rows.get(cursor)?;
+    rows[..cursor]
+        .iter()
+        .rposition(|(parent, _)| parent < depth)
+}
+
+pub fn folder_label(
+    label: &str,
+    collapsed: bool,
+    suffix: &str,
+    theme: &crate::theme::Theme,
+) -> ratatui::text::Span<'static> {
+    ratatui::text::Span::styled(
+        format!("{} {}{suffix}", branch(collapsed), label.escape_debug()),
+        theme.folder,
+    )
+}

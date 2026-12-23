@@ -156,10 +156,7 @@ impl Producers {
                 self.input = None;
                 self.message = None;
             }
-            KeyCode::Backspace => {
-                value.pop();
-            }
-            KeyCode::Char(character) => value.push(character),
+            KeyCode::Backspace | KeyCode::Char(_) => crate::components::edit_text(value, key),
             KeyCode::Enter => match plugins.manager.install(Path::new(value.trim())) {
                 Ok(()) => *self = Self::start(plugins.manager.clone(), plugins.database.clone()),
                 Err(error) => self.message = Some(error.to_string()),
@@ -268,29 +265,37 @@ impl Producers {
             lines.push(message.escape_debug().to_string());
         }
         if let Some(config) = &self.config {
-            return config.view(height);
+            return config.view(height, theme);
         }
         if let Some(id) = &self.removing {
-            return Text::from(format!("Remove {}?", id.escape_debug()));
+            return crate::components::confirmation(
+                format!("Remove {}?", id.escape_debug()),
+                None,
+                theme,
+            );
         }
         if let Some(value) = &self.input {
-            lines.extend([
-                "Cargo project directory".into(),
-                value.escape_debug().to_string(),
-            ]);
-            return Text::from(lines.join("\n"));
+            let mut lines: Vec<Line> = lines.into_iter().map(Line::raw).collect();
+            lines.push(crate::components::input_line(
+                "Cargo project directory",
+                "",
+                theme,
+            ));
+            lines.push(crate::components::input_line("", value, theme));
+            return Text::from(lines);
         }
         if let Some(diagnostic) = self.registry.diagnostics.first() {
             lines.push(format!("{} unavailable", self.registry.diagnostics.len()));
             lines.extend(diagnostic.message.lines().take(4).map(str::to_owned));
         }
         if self.ids.is_empty() {
-            lines.push("No producers available".into());
+            let mut lines: Vec<Line> = lines.into_iter().map(Line::raw).collect();
+            lines.push(crate::components::Status::Muted.line("No producers available", theme));
+            return Text::from(lines);
         }
         let mut lines: Vec<Line> = lines.into_iter().map(Line::raw).collect();
         let count = usize::from(height).saturating_sub(lines.len());
-        let start = (self.cursor + 1).saturating_sub(count);
-        for (index, id) in self.ids.iter().enumerate().skip(start).take(count) {
+        for (index, id) in crate::list::visible(&self.ids, self.cursor, count) {
             let producer = &self.registry.producers[id];
 
             let state = match self.registry.configuration(conn, id) {

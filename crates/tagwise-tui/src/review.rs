@@ -40,7 +40,7 @@ pub struct Review {
     collapsed_files: HashSet<String>,
     cursor: usize,
     details_scroll: usize,
-    input: Option<String>,
+    input: Option<crate::components::TextInput>,
     metadata_editor: Option<crate::metadata_editor::MetadataEditor>,
     message: Option<String>,
 }
@@ -207,21 +207,17 @@ impl Review {
             return;
         }
         if let Some(input) = &mut self.input {
-            match key {
-                KeyCode::Esc => {
+            match input.key(key) {
+                crate::components::Edit::Cancel => {
                     self.input = None;
                     self.message = None;
                 }
-                KeyCode::Backspace => {
-                    input.pop();
-                }
-                KeyCode::Delete => input.clear(),
-                KeyCode::Char(character) => input.push(character),
-                KeyCode::Enter => {
+                crate::components::Edit::Confirm(text) => {
+                    let text = text.to_owned();
                     let result = self
                         .selected()
                         .ok_or_else(|| anyhow!("no operation selected"))
-                        .and_then(|op| edited_kind(&op.kind, self.input.as_deref().unwrap()))
+                        .and_then(|op| edited_kind(&op.kind, &text))
                         .and_then(|kind| self.save(conn, kind, ReviewStatus::Pending));
                     match result {
                         Ok(()) => {
@@ -231,7 +227,7 @@ impl Review {
                         Err(error) => self.message = Some(error.to_string()),
                     }
                 }
-                _ => {}
+                crate::components::Edit::Pending => {}
             }
             return;
         }
@@ -285,7 +281,12 @@ impl Review {
                         return;
                     }
                     match destination(&op.kind).map(str::to_owned) {
-                        Some(input) => self.input = Some(input),
+                        Some(input) => {
+                            self.input = Some(crate::components::TextInput::new(
+                                input,
+                                crate::components::InputKind::Text,
+                            ))
+                        }
                         None => {
                             self.message =
                                 Some("Artwork proposals can be accepted or rejected".into())
@@ -410,7 +411,7 @@ impl Review {
     }
 
     fn tree_key(&mut self, key: KeyCode) {
-        let Some((depth, row)) = self.rows.get(self.cursor) else {
+        let Some((_, row)) = self.rows.get(self.cursor) else {
             return;
         };
         let branch = match row {
@@ -418,25 +419,13 @@ impl Review {
             Row::File(path) => Some((path, &mut self.collapsed_files)),
             Row::Operation(_) => None,
         };
-        if let Some((path, collapsed)) = branch {
-            let is_closed = collapsed.contains(path);
-            if key != KeyCode::Right && !is_closed {
-                collapsed.insert(path.clone());
-                self.rebuild_rows();
-                self.details_scroll = 0;
-                return;
-            }
-            if key != KeyCode::Left && is_closed {
-                collapsed.remove(path);
-                self.rebuild_rows();
-                self.details_scroll = 0;
-                return;
-            }
-        }
-        if key == KeyCode::Left
-            && let Some(parent) = self.rows[..self.cursor]
-                .iter()
-                .rposition(|(parent, _)| parent < depth)
+        if let Some((path, collapsed)) = branch
+            && tree::update_branch(key, path, collapsed)
+        {
+            self.rebuild_rows();
+            self.details_scroll = 0;
+        } else if key == KeyCode::Left
+            && let Some(parent) = tree::parent(&self.rows, self.cursor)
         {
             self.cursor = parent;
             self.details_scroll = 0;
@@ -510,8 +499,35 @@ impl Review {
     }
 
     pub fn view(&self, height: u16, theme: &Theme) -> Text<'static> {
-        if let Some(editor) = &self.metadata_editor {
-            return editor.view(height, theme, self.message.as_deref());
+        if self.editing() {
+            let mut lines = Vec::new();
+            let title = match tree::parent(&self.rows, self.cursor).map(|index| &self.rows[index].1)
+            {
+                Some(Row::File(path)) => format!("Editing {}", path.escape_debug()),
+                _ => "Edit proposal".into(),
+            };
+            lines.push(Line::styled(title, theme.heading));
+            if let Some(message) = &self.message {
+                lines.push(
+                    crate::components::Status::Working
+                        .line(message.escape_debug().to_string(), theme),
+                );
+            }
+            lines.truncate(usize::from(height).saturating_sub(1));
+            if let Some(editor) = &self.metadata_editor {
+                let remaining = usize::from(height).saturating_sub(lines.len());
+                lines.extend(editor.lines(0, remaining, theme));
+            } else if let Some(input) = &self.input {
+                lines.push(theme.list_row(
+                    0,
+                    true,
+                    [
+                        Span::styled("Destination  ", theme.folder),
+                        input.span(theme),
+                    ],
+                ));
+            }
+            return Text::from(lines);
         }
         if self.running() {
             return Text::from(Line::styled("Generating operations…", theme.warning));
@@ -560,20 +576,11 @@ impl Review {
             Span::styled(" · ", theme.muted),
             Span::styled(format!("{rejected} rejected"), theme.danger),
         ]));
-        if let Some(input) = &self.input {
-            lines.push(Line::styled("Edit relative destination", theme.heading));
-            lines.push(Line::styled(
-                format!("> {}▏", input.escape_debug()),
-                theme.accent,
-            ));
-            return Text::from(lines);
-        }
         if batch.operations.is_empty() {
-            lines.push(Line::styled("No proposed changes", theme.muted));
+            lines.push(crate::components::Status::Muted.line("No proposed changes", theme));
         }
         let count = usize::from(height).saturating_sub(lines.len());
-        let start = (self.cursor + 1).saturating_sub(count);
-        for (index, (depth, row)) in self.rows.iter().enumerate().skip(start).take(count) {
+        for (index, (depth, row)) in crate::list::visible(&self.rows, self.cursor, count) {
             let content = match row {
                 Row::Folder(path) => {
                     let label = if path.is_empty() {
@@ -581,13 +588,11 @@ impl Review {
                     } else {
                         tree::name(path)
                     };
-                    vec![Span::styled(
-                        format!(
-                            "{} {}",
-                            tree::branch(self.collapsed_folders.contains(path)),
-                            label.escape_debug()
-                        ),
-                        theme.folder,
+                    vec![tree::folder_label(
+                        label,
+                        self.collapsed_folders.contains(path),
+                        "",
+                        theme,
                     )]
                 }
                 Row::File(path) => vec![

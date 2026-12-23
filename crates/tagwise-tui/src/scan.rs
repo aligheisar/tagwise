@@ -128,32 +128,51 @@ impl Scan {
         }
     }
 
-    pub fn view(&self) -> Text<'static> {
+    pub fn view(&self, theme: &crate::theme::Theme) -> Text<'static> {
+        use crate::components::{Status, progress};
         if self.cancelled {
-            return Text::from("Scan cancelled");
+            return progress("Scan cancelled", Status::Muted, [], theme);
         }
         if let Some(error) = &self.error {
-            return Text::from(format!("Scan failed\n\n{error}"));
+            return progress(
+                "Scan failed",
+                Status::Error,
+                [String::new(), error.to_string()],
+                theme,
+            );
         }
-        let progress = self
+        let state = self
             .progress
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if !self.running()
-            && let Some((indexed, unchanged, missing)) = progress.summary
+            && let Some((indexed, unchanged, missing)) = state.summary
         {
-            return Text::from(format!(
-                "Scan complete\n\n{indexed} indexed\n{unchanged} unchanged\n{missing} missing"
-            ));
+            return progress(
+                "Scan complete",
+                Status::Success,
+                [
+                    String::new(),
+                    format!("{indexed} indexed"),
+                    format!("{unchanged} unchanged"),
+                    format!("{missing} missing"),
+                ],
+                theme,
+            );
         }
-        let Some(count) = progress.discovered else {
-            return Text::from("Discovering audio files…");
+        let Some(count) = state.discovered else {
+            return progress("Discovering audio files…", Status::Working, [], theme);
         };
-        let activity = progress.reading.as_ref().map_or_else(
+        let activity = state.reading.as_ref().map_or_else(
             || "Checking the library index…".into(),
             |path| format!("Reading {}", path.to_string_lossy().escape_debug()),
         );
-        Text::from(format!("{count} audio files found\n\n{activity}"))
+        progress(
+            format!("{count} audio files found"),
+            Status::Working,
+            [String::new(), activity],
+            theme,
+        )
     }
 }
 

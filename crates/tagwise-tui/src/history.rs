@@ -126,20 +126,12 @@ impl History {
         } else {
             (&mut self.batch_cursor, self.batches.len())
         };
-        if let Some(position) = crate::list::edge(key, count) {
+        if let Some(position) = crate::list::navigate(*cursor, key, count) {
             *cursor = position;
             self.scroll = 0;
             return false;
         }
         match key {
-            KeyCode::Up | KeyCode::Char('k') => {
-                *cursor = cursor.saturating_sub(1);
-                self.scroll = 0;
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                *cursor = (*cursor + 1).min(count.saturating_sub(1));
-                self.scroll = 0;
-            }
             KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(1),
             KeyCode::PageDown => {
                 self.scroll = (self.scroll + 1).min(self.details().len().saturating_sub(1))
@@ -208,11 +200,16 @@ impl History {
             return Text::from("Rolling back recorded changes…");
         }
         if let Some(single) = self.confirmation {
-            return Text::from(if single {
-                "Undo the selected operation?"
-            } else {
-                "Undo applied operations in this batch?"
-            });
+            return crate::components::confirmation(
+                if single {
+                    "Undo the selected operation?"
+                } else {
+                    "Undo applied operations in this batch?"
+                }
+                .into(),
+                None,
+                theme,
+            );
         }
         let mut lines = self
             .message
@@ -229,8 +226,7 @@ impl History {
                 ),
                 theme.heading,
             ));
-            let start = (self.cursor + 1).saturating_sub(count);
-            for (index, op) in batch.operations.iter().enumerate().skip(start).take(count) {
+            for (index, op) in crate::list::visible(&batch.operations, self.cursor, count) {
                 lines.push(theme.list_row(
                     0,
                     index == self.cursor,
@@ -250,9 +246,8 @@ impl History {
                 }
                 .into(),
             );
-            let start = (self.batch_cursor + 1).saturating_sub(count);
             for (index, (id, state, created)) in
-                self.batches.iter().enumerate().skip(start).take(count)
+                crate::list::visible(&self.batches, self.batch_cursor, count)
             {
                 lines.push(theme.list_row(
                     0,
