@@ -23,11 +23,25 @@ pub(super) fn exchange(
     let mut input = tempfile::tempfile()?;
     input.write_all(&bytes)?;
     input.rewind()?;
-    let mut child = command
+    command
         .stdin(input)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    let started = Instant::now();
+    let mut child = loop {
+        match command.spawn() {
+            Ok(child) => break child,
+            // A concurrent fork may briefly retain a close-on-exec writable
+            // descriptor for a newly copied producer binary.
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && started.elapsed() < timeout.min(Duration::from_millis(100)) =>
+            {
+                thread::sleep(Duration::from_millis(2));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     let (send, receive) = mpsc::channel();
@@ -40,7 +54,6 @@ pub(super) fn exchange(
         thread::Builder::new().spawn(move || {
             let _ = send.send((1, read_bounded(stderr, "stderr", MAX_STDERR_BYTES)));
         })?;
-        let started = Instant::now();
         let mut streams: [Option<Vec<u8>>; 2] = [None, None];
         let mut status = None;
         loop {

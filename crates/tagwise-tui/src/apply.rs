@@ -90,28 +90,30 @@ impl Apply {
         match thread::Builder::new()
             .name("tagwise-apply".into())
             .spawn(move || {
-                let mut conn = tagwise_database::open(database)?;
-                let timestamp: String =
-                    conn.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |row| {
-                        row.get(0)
-                    })?;
-                let batch_size =
-                    crate::settings::read_limit("TAGWISE_TAG_WRITE_BATCH_SIZE", 128, 4096)?;
-                let concurrency =
-                    crate::settings::read_limit("TAGWISE_TAG_WRITE_CONCURRENCY", 8, 256)?;
-                tracing::info!(batch = %batch.id, batch_size, concurrency, "apply started");
-                execute_prepared_batch_tuned(
-                    &mut conn,
-                    &mut batch,
-                    &timestamp,
-                    batch_size,
-                    concurrency,
-                    |event| {
-                        progress.lock().unwrap().record(event);
-                    },
-                )?;
-                tracing::info!(batch = %batch.id, status = ?batch.status, "apply finished");
-                Ok(batch.status)
+                crate::logging::timed("apply operations", || {
+                    let mut conn = tagwise_database::open(database)?;
+                    let timestamp: String =
+                        conn.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |row| {
+                            row.get(0)
+                        })?;
+                    let batch_size =
+                        crate::settings::read_limit("TAGWISE_TAG_WRITE_BATCH_SIZE", 128, 4096)?;
+                    let concurrency =
+                        crate::settings::read_limit("TAGWISE_TAG_WRITE_CONCURRENCY", 8, 256)?;
+                    tracing::info!(batch = %batch.id, batch_size, concurrency, "apply started");
+                    execute_prepared_batch_tuned(
+                        &mut conn,
+                        &mut batch,
+                        &timestamp,
+                        batch_size,
+                        concurrency,
+                        |event| {
+                            progress.lock().unwrap().record(event);
+                        },
+                    )?;
+                    tracing::info!(batch = %batch.id, status = ?batch.status, "apply finished");
+                    Ok(batch.status)
+                })
             }) {
             Ok(worker) => self.worker = Some(worker),
             Err(error) => self.result = Some(Err(error.into())),

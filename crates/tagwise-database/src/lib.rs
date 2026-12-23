@@ -3,7 +3,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::path::Path;
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 
 #[derive(Debug, Error)]
 pub enum DatabaseError {
@@ -140,6 +140,32 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
         );",
         )?;
         tx.pragma_update(None, "user_version", 9)?;
+        tx.commit()?;
+    }
+    if version < 10 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS file_tag_index (
+                file_id TEXT PRIMARY KEY REFERENCES file_metadata(file_id) ON DELETE CASCADE,
+                tags_json TEXT NOT NULL,
+                artwork_count INTEGER NOT NULL
+            );",
+        )?;
+        let has_metadata: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='file_metadata' AND type='table')",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_metadata {
+            tx.execute_batch(
+                "INSERT OR IGNORE INTO file_tag_index(file_id, tags_json, artwork_count)
+                 SELECT file_id, json_extract(snapshot_json, '$.tags'),
+                        json_array_length(snapshot_json, '$.artwork')
+                 FROM file_metadata
+                 WHERE json_valid(snapshot_json);",
+            )?;
+        }
+        tx.pragma_update(None, "user_version", 10)?;
         tx.commit()?;
     }
     Ok(())
@@ -640,11 +666,13 @@ fn scan_input<'a>(
     let size = i64::try_from(file.size)
         .map_err(|_| DatabaseError::Invalid("file size exceeds SQLite integer range".into()))?;
     let modified = unix_nanos(file.modified)?.to_string();
-    tx.execute("INSERT INTO sync_seen(path) VALUES (?1)", [path])?;
-    let current: Option<(String, Option<String>)> = tx.query_row(
+    tx.prepare_cached("INSERT INTO sync_seen(path) VALUES (?1)")?
+        .execute([path])?;
+    let current: Option<(String, Option<String>)> = tx.prepare_cached(
         "SELECT f.id, CASE WHEN f.size=?3 AND f.modified_at=?4 AND m.file_id IS NOT NULL THEN h.content_hash END
          FROM files f LEFT JOIN file_metadata m ON m.file_id=f.id
          LEFT JOIN file_content_hashes h ON h.file_id=f.id WHERE f.library_id=?1 AND f.path=?2",
+    )?.query_row(
         params![library_id,path,size,modified], |r| Ok((r.get(0)?,r.get(1)?)),
     ).optional()?;
     let (id, current_hash) = match current {
@@ -661,12 +689,19 @@ fn scan_input<'a>(
     })
 }
 
+struct IndexedMetadata {
+    snapshot_json: String,
+    tags_json: String,
+    artwork_count: usize,
+    hash: String,
+}
+
 fn read_scan_input(
     input: &ScanInput<'_>,
     metadata: &impl tagwise_metadata::MetadataStore,
     mode: SyncMode,
     cancelled: &impl Fn() -> bool,
-) -> Result<Option<(String, String)>> {
+) -> Result<Option<IndexedMetadata>> {
     if cancelled() {
         return Err(DatabaseError::ScanCancelled);
     }
@@ -697,9 +732,14 @@ fn read_scan_input(
             file.path.display()
         )));
     }
-    let json =
-        serde_json::to_string(&snapshot).map_err(|e| DatabaseError::Invalid(e.to_string()))?;
-    Ok(Some((json, after)))
+    Ok(Some(IndexedMetadata {
+        snapshot_json: serde_json::to_string(&snapshot)
+            .map_err(|e| DatabaseError::Invalid(e.to_string()))?,
+        tags_json: serde_json::to_string(&snapshot.tags)
+            .map_err(|e| DatabaseError::Invalid(e.to_string()))?,
+        artwork_count: snapshot.artwork.len(),
+        hash: after,
+    }))
 }
 
 fn synchronize_inner(
@@ -714,6 +754,7 @@ fn synchronize_inner(
     let library = active_library(conn, library_id)?
         .ok_or_else(|| DatabaseError::Invalid("library is not registered".into()))?;
     let root = Path::new(&library.root);
+    let discovery = std::time::Instant::now();
     let scan = tagwise_filesystem::scan_cancellable(root, cancelled)?
         .ok_or(DatabaseError::ScanCancelled)?;
     if let Some(error) = scan.errors.first() {
@@ -723,11 +764,14 @@ fn synchronize_inner(
             error.error
         )));
     }
+    tracing::info!(target: "tagwise::scan", library_id, files = scan.files.len(), duration_ms = discovery.elapsed().as_secs_f64() * 1000.0, "discovery finished");
     event(SyncEvent::Discovered(scan.files.len()));
+    let indexing = std::time::Instant::now();
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     tx.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS sync_seen(path TEXT PRIMARY KEY); DELETE FROM sync_seen;",
     )?;
+    let mut readers = None;
     let mut indexed = 0;
     let mut unchanged = 0;
     for files in scan.files.chunks(concurrency.clamp(1, 256)) {
@@ -743,26 +787,33 @@ fn synchronize_inner(
                 event(SyncEvent::Reading(input.file.path.clone()));
             }
         }
-        let results = if let [input] = inputs.as_slice() {
-            vec![read_scan_input(input, metadata, mode, cancelled)?]
+        let results = if inputs.len() == 1
+            || (mode == SyncMode::Fast && inputs.iter().all(|input| input.current_hash.is_some()))
+        {
+            inputs
+                .iter()
+                .map(|input| read_scan_input(input, metadata, mode, cancelled))
+                .collect::<Result<Vec<_>>>()?
         } else {
-            std::thread::scope(|scope| {
-                let jobs = inputs
-                    .iter()
-                    .map(|input| {
-                        std::thread::Builder::new().spawn_scoped(scope, move || {
-                            read_scan_input(input, metadata, mode, cancelled)
-                        })
-                    })
-                    .collect::<std::io::Result<Vec<_>>>()?;
-                jobs.into_iter()
-                    .map(|job| {
-                        job.join().map_err(|_| {
-                            DatabaseError::Invalid("scan reader stopped unexpectedly".into())
-                        })?
-                    })
-                    .collect::<Result<Vec<_>>>()
-            })?
+            use rayon::prelude::*;
+
+            let pool = match &readers {
+                Some(pool) => pool,
+                None => readers.insert(
+                    rayon::ThreadPoolBuilder::new()
+                        .num_threads(concurrency.clamp(1, 256).min(scan.files.len()))
+                        .thread_name(|index| format!("tagwise-scan-reader-{index}"))
+                        .build()
+                        .map_err(|error| DatabaseError::Invalid(error.to_string()))?,
+                ),
+            };
+            let results: Vec<_> = pool.install(|| {
+                inputs
+                    .par_iter()
+                    .map(|input| read_scan_input(input, metadata, mode, cancelled))
+                    .collect()
+            });
+            results.into_iter().collect::<Result<Vec<_>>>()?
         };
         for (input, result) in inputs.into_iter().zip(results) {
             let ScanInput {
@@ -772,18 +823,22 @@ fn synchronize_inner(
                 modified,
                 ..
             } = input;
-            let Some((json, hash)) = result else {
-                tx.execute("UPDATE files SET missing=0 WHERE id=?1", [id])?;
+            let Some(metadata) = result else {
+                tx.prepare_cached("UPDATE files SET missing=0 WHERE id=?1 AND missing!=0")?
+                    .execute([id])?;
                 unchanged += 1;
                 continue;
             };
             let id = match id {
                 Some(id) => id,
-                None => tx.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?,
+                None => tx
+                    .prepare_cached("SELECT lower(hex(randomblob(16)))")?
+                    .query_row([], |r| r.get(0))?,
             };
-            tx.execute("INSERT INTO files(id,library_id,path,size,modified_at,missing) VALUES (?1,?2,?3,?4,?5,0) ON CONFLICT(id) DO UPDATE SET size=excluded.size,modified_at=excluded.modified_at,missing=0", params![id,library_id,path,size,modified])?;
-            tx.execute("INSERT INTO file_metadata(file_id,snapshot_json,captured_at) VALUES (?1,?2,datetime('now')) ON CONFLICT(file_id) DO UPDATE SET snapshot_json=excluded.snapshot_json,captured_at=excluded.captured_at", params![id,json])?;
-            tx.execute("INSERT INTO file_content_hashes(file_id,content_hash) VALUES (?1,?2) ON CONFLICT(file_id) DO UPDATE SET content_hash=excluded.content_hash", params![id,hash])?;
+            tx.prepare_cached("INSERT INTO files(id,library_id,path,size,modified_at,missing) VALUES (?1,?2,?3,?4,?5,0) ON CONFLICT(id) DO UPDATE SET size=excluded.size,modified_at=excluded.modified_at,missing=0")?.execute(params![id,library_id,path,size,modified])?;
+            tx.prepare_cached("INSERT INTO file_metadata(file_id,snapshot_json,captured_at) VALUES (?1,?2,datetime('now')) ON CONFLICT(file_id) DO UPDATE SET snapshot_json=excluded.snapshot_json,captured_at=excluded.captured_at")?.execute(params![id,metadata.snapshot_json])?;
+            tx.prepare_cached("INSERT INTO file_tag_index(file_id,tags_json,artwork_count) VALUES (?1,?2,?3) ON CONFLICT(file_id) DO UPDATE SET tags_json=excluded.tags_json,artwork_count=excluded.artwork_count")?.execute(params![id,metadata.tags_json,metadata.artwork_count])?;
+            tx.prepare_cached("INSERT INTO file_content_hashes(file_id,content_hash) VALUES (?1,?2) ON CONFLICT(file_id) DO UPDATE SET content_hash=excluded.content_hash")?.execute(params![id,metadata.hash])?;
             indexed += 1;
         }
     }
@@ -792,6 +847,7 @@ fn synchronize_inner(
         return Err(DatabaseError::ScanCancelled);
     }
     tx.commit()?;
+    tracing::info!(target: "tagwise::scan", library_id, ?mode, indexed, unchanged, missing, duration_ms = indexing.elapsed().as_secs_f64() * 1000.0, "indexing finished");
     event(SyncEvent::Finished {
         indexed,
         unchanged,
@@ -838,20 +894,61 @@ pub fn indexed_files(
     conn: &Connection,
     library_id: &str,
 ) -> Result<Vec<tagwise_core::IndexedFile>> {
+    Ok(read_index(conn, library_id, true)?
+        .into_iter()
+        .map(|(file, _)| file)
+        .collect())
+}
+
+/// Load indexed state and tags without decoding artwork data.
+pub fn indexed_files_for_tags(
+    conn: &Connection,
+    library_id: &str,
+) -> Result<Vec<tagwise_core::IndexedFile>> {
+    Ok(indexed_file_summaries(conn, library_id)?
+        .into_iter()
+        .map(|(file, _)| file)
+        .collect())
+}
+
+/// Read indexed tags alongside the artwork count for the library overview.
+pub fn indexed_file_summaries(
+    conn: &Connection,
+    library_id: &str,
+) -> Result<Vec<(tagwise_core::IndexedFile, usize)>> {
+    read_index(conn, library_id, false)
+}
+
+fn read_index(
+    conn: &Connection,
+    library_id: &str,
+    artwork: bool,
+) -> Result<Vec<(tagwise_core::IndexedFile, usize)>> {
+    let (metadata, artwork_count, tags_join) = if artwork {
+        ("m.snapshot_json", "0", "")
+    } else {
+        (
+            "COALESCE(t.tags_json, json_extract(m.snapshot_json, '$.tags'))",
+            "COALESCE(t.artwork_count, json_array_length(m.snapshot_json, '$.artwork'))",
+            "LEFT JOIN file_tag_index t ON t.file_id=f.id",
+        )
+    };
     // Read the guard and snapshots in one statement, so they share the same
     // SQLite snapshot even when another connection starts a batch concurrently.
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(&format!(
         "WITH state AS (
             SELECT EXISTS(SELECT 1 FROM libraries WHERE id=?1 AND active=1) AS active,
                    EXISTS(SELECT 1 FROM operation_batches WHERE library_id=?1 AND state='applying') AS applying
          )
-         SELECT state.active,state.applying,f.id,f.path,f.size,f.modified_at,f.missing,m.snapshot_json,h.content_hash
+         SELECT state.active,state.applying,f.id,f.path,f.size,f.modified_at,f.missing,{metadata},h.content_hash,{artwork_count}
          FROM state
-         LEFT JOIN (files f JOIN file_metadata m ON m.file_id=f.id
-                    LEFT JOIN file_content_hashes h ON h.file_id=f.id)
-           ON f.library_id=?1
+         LEFT JOIN files f ON f.library_id=?1
+           AND EXISTS(SELECT 1 FROM file_metadata WHERE file_id=f.id)
+         LEFT JOIN file_metadata m ON m.file_id=f.id
+         LEFT JOIN file_content_hashes h ON h.file_id=f.id
+         {tags_join}
          ORDER BY f.path"
-    )?;
+    ))?;
     let mut rows = stmt.query([library_id])?;
     let mut result = Vec::new();
     while let Some(row) = rows.next()? {
@@ -869,21 +966,32 @@ pub fn indexed_files(
         let size: i64 = row.get(4)?;
         let modified: String = row.get(5)?;
         let snapshot: String = row.get(7)?;
-        result.push(tagwise_core::IndexedFile {
-            id,
-            library_id: library_id.to_owned(),
-            path: row.get(3)?,
-            missing: row.get(6)?,
-            state: tagwise_core::ExpectedFileState {
-                size: u64::try_from(size).map_err(|e| DatabaseError::Invalid(e.to_string()))?,
-                modified_unix_nanos: modified
-                    .parse()
-                    .map_err(|e: std::num::ParseIntError| DatabaseError::Invalid(e.to_string()))?,
-                content_hash: row.get(8)?,
+        result.push((
+            tagwise_core::IndexedFile {
+                id,
+                library_id: library_id.to_owned(),
+                path: row.get(3)?,
+                missing: row.get(6)?,
+                state: tagwise_core::ExpectedFileState {
+                    size: u64::try_from(size).map_err(|e| DatabaseError::Invalid(e.to_string()))?,
+                    modified_unix_nanos: modified.parse().map_err(
+                        |e: std::num::ParseIntError| DatabaseError::Invalid(e.to_string()),
+                    )?,
+                    content_hash: row.get(8)?,
+                },
+                metadata: if artwork {
+                    serde_json::from_str(&snapshot)
+                        .map_err(|e| DatabaseError::Invalid(e.to_string()))?
+                } else {
+                    tagwise_core::MetadataSnapshot {
+                        tags: serde_json::from_str(&snapshot)
+                            .map_err(|e| DatabaseError::Invalid(e.to_string()))?,
+                        artwork: Vec::new(),
+                    }
+                },
             },
-            metadata: serde_json::from_str(&snapshot)
-                .map_err(|e| DatabaseError::Invalid(e.to_string()))?,
-        });
+            row.get(9)?,
+        ));
     }
     Ok(result)
 }
@@ -1038,11 +1146,10 @@ pub mod operation_store {
         for op in &batch.operations {
             if let Some(file_id) = &op.file_id {
                 let current: Option<String> = tx
-                    .query_row(
+                    .prepare_cached(
                         "SELECT path FROM files WHERE id=?1 AND library_id=?2 AND missing=0",
-                        params![file_id, batch.library_id],
-                        |r| r.get(0),
-                    )
+                    )?
+                    .query_row(params![file_id, batch.library_id], |r| r.get(0))
                     .optional()?;
                 let is_inverse = linked.contains(op.id.as_str());
                 let expected_path = if is_inverse {
@@ -1067,7 +1174,7 @@ pub mod operation_store {
                     inverse_paths.insert(file_id, destination);
                 }
             }
-            tx.execute("INSERT INTO operations(id,batch_id,file_id,producer_id,operation_json,review_status,execution_status) VALUES (?1,?2,?3,?4,?5,?6,?7)", params![op.id,batch.id,op.file_id,op.producer_id,json(op)?,status(&op.review)?,status(&op.execution)?])?;
+            tx.prepare_cached("INSERT INTO operations(id,batch_id,file_id,producer_id,operation_json,review_status,execution_status) VALUES (?1,?2,?3,?4,?5,?6,?7)")?.execute(params![op.id,batch.id,op.file_id,op.producer_id,json(op)?,status(&op.review)?,status(&op.execution)?])?;
         }
         for (inverse, original) in undo_links {
             let inserted = tx.execute(

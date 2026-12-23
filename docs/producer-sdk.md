@@ -112,10 +112,9 @@ recompilation against a host that supports that protocol.
 
 ## Built-in producers
 
-The six built-ins are Cargo projects under [plugins](../plugins). A build
-run from a TagWise source checkout discovers these projects when no configured
-built-in directory exists. A packaged installation can ship the same projects
-with their workspace manifest, lockfile, and local crate dependencies.
+The Rust app includes all six built-ins. It loads external Cargo projects
+from the configured plugin directories. The standalone projects under
+[plugins](../plugins) remain available for testing and packaging.
 
 | Producer ID | Categories | Behavior and arguments |
 | --- | --- | --- |

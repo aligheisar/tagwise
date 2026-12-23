@@ -68,7 +68,8 @@ to move it down or up in the run order. Tagwise saves the enabled state
 and run order across launches. Use `i` to install a local Cargo project,
 `a` or `Enter` to configure the highlighted producer, `Delete` to remove an
 installed producer, or `r` to refresh discovery.
-Press `Esc` or `b` to go back.
+Press `Esc` or `b` to go back. The picker reuses the loaded registry within
+a session. Press `r` after changing external producer files.
 
 In producer configuration, use `Enter` or `Space` to edit a field and
 `←`/`→` to cycle a toggle or choice. Press `d` to restore a field's default
@@ -207,3 +208,24 @@ bun run check
 For the Rust metadata adapter, supported audio formats, edit semantics, and fixture tests, see [metadata documentation](docs/metadata.md).
 
 For the Rust producer API, process protocol, and runnable example, see [the producer SDK guide](docs/producer-sdk.md).
+
+## Performance timings
+
+The Rust TUI writes timings to `$XDG_CACHE_HOME/tagwise/logs/tagwise.log`
+(default `~/.cache/tagwise/logs/tagwise.log`). CLI commands log to stderr.
+Timing records use `duration_ms` and cover library scans, directory discovery,
+indexing, producer discovery and execution, proposal validation, batch
+persistence, review loading, and applying changes.
+
+Interactive proposal generation uses indexed content hashes and checks file
+attributes and paths. Accepting a proposal verifies the file contents, and
+applying changes verifies them again. Directory proposals still capture a
+complete tree baseline during generation.
+
+To time a fresh Rust index and an unchanged rescan against a real library,
+run the existing integration test with a temporary database:
+
+```bash
+TAGWISE_E2E_LIBRARY=/path/to/music cargo test -p tagwise-database \
+  --test synchronization_e2e real_library_synchronization -- --ignored --nocapture
+```

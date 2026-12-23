@@ -517,3 +517,67 @@ fn registered_root_replaced_before_batch_is_rejected() {
     assert!(!root.join("renamed").exists());
     assert!(tmp.path().join("old-music/source").exists());
 }
+
+#[test]
+fn interactive_preflight_still_requires_full_content_verification_at_approval() {
+    use tagwise_database::{LibraryService, indexed_files, synchronize};
+    use tagwise_metadata::LoftyMetadata;
+    use tagwise_operations::{ProposalPreflight, validate_file_proposals, validate_review};
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("audio.mp3");
+    let mut audio = include_bytes!("../../tagwise-metadata/tests/fixtures/silence.mp3").to_vec();
+    fs::write(&path, &audio).unwrap();
+    let mut conn = tagwise_database::open_in_memory().unwrap();
+    LibraryService::new(&mut conn)
+        .register("lib", "Library", root.path(), "now")
+        .unwrap();
+    synchronize(&mut conn, "lib", &LoftyMetadata, |_| {}).unwrap();
+    let indexed = indexed_files(&conn, "lib").unwrap();
+
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    let last = audio.last_mut().unwrap();
+    *last ^= 1;
+    fs::write(&path, &audio).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(modified))
+        .unwrap();
+
+    let proposals = || {
+        vec![(
+            &indexed[0],
+            "proposal".into(),
+            OperationKind::RenameFile {
+                destination: "renamed.mp3".into(),
+            },
+            None,
+        )]
+    };
+    let pending = validate_file_proposals(
+        &conn,
+        "lib",
+        "producer",
+        ProposalPreflight::CheckFileAttributes,
+        proposals(),
+    )
+    .unwrap();
+    assert_eq!(pending[0].review, ReviewStatus::Pending);
+    assert_eq!(pending[0].expected, indexed[0].state);
+    assert!(matches!(
+        validate_review(&conn, &pending[0]),
+        Err(ValidationError::Conflict(_))
+    ));
+    assert!(
+        validate_file_proposals(
+            &conn,
+            "lib",
+            "producer",
+            ProposalPreflight::VerifyContent,
+            proposals(),
+        )
+        .is_err()
+    );
+}

@@ -38,7 +38,7 @@ impl Producers {
             .name("tagwise-producers".into())
             .spawn(move || {
                 let conn = tagwise_database::open(database)?;
-                Ok(manager.refresh_with_legacy(&conn, Some(&legacy)))
+                Ok(manager.refresh_with_bundled(&conn, Some(&legacy)))
             });
         let (worker, message) = match spawn {
             Ok(worker) => (Some(worker), None),

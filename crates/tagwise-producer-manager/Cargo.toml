@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+tagwise-builtins = { path = "../tagwise-builtins" }
+tagwise-sdk = { path = "../tagwise-sdk" }
+rayon.workspace = true
+tracing.workspace = true
 tagwise-core = { path = "../tagwise-core" }
 tagwise-database = { path = "../tagwise-database" }
 tagwise-operations = { path = "../tagwise-operations" }
