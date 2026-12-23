@@ -20,7 +20,7 @@ use crate::{
     tree::{self, Entry, Tree},
 };
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Row {
     Folder(String),
     File(String),
@@ -36,6 +36,8 @@ pub struct Review {
     batch: Option<OperationBatch>,
     tags: HashMap<String, (ExpectedFileState, Tags)>,
     rows: Vec<(usize, Row)>,
+    title_inputs: HashMap<usize, usize>,
+    show_all_changes: bool,
     collapsed_folders: HashSet<String>,
     collapsed_files: HashSet<String>,
     cursor: usize,
@@ -54,6 +56,8 @@ impl Review {
             batch: None,
             tags: HashMap::new(),
             rows: Vec::new(),
+            title_inputs: HashMap::new(),
+            show_all_changes: false,
             collapsed_folders: HashSet::new(),
             collapsed_files: HashSet::new(),
             cursor: 0,
@@ -182,7 +186,7 @@ impl Review {
         } else if self.editing() {
             "Enter Save edit  ·  Delete Clear  ·  Esc Cancel edit"
         } else {
-            "j/k Move  ·  h/l Collapse/expand  ·  Space Accept/reset  ·  a/r Accept/reject  ·  A/R Accept/reject all  ·  e Edit  ·  p Apply  ·  [/] Switch batch  ·  PgUp/PgDn Details  ·  Esc Back"
+            "j/k Move  ·  h/l Collapse/expand  ·  Space Accept/reset  ·  a/r Accept/reject  ·  A/R Accept/reject all  ·  e Edit  ·  p Apply  ·  [/] Switch batch  ·  v All proposals/effects  ·  PgUp/PgDn Details  ·  Esc Back"
         }
     }
 
@@ -277,6 +281,10 @@ impl Review {
                 self.details_scroll =
                     (self.details_scroll + 1).min(self.detail_lines().len().saturating_sub(1))
             }
+            KeyCode::Char('v') => {
+                self.show_all_changes = !self.show_all_changes;
+                self.refresh_rows();
+            }
             KeyCode::Char('e') => {
                 if let Some(op) = self.selected() {
                     if let Some(editor) = crate::metadata_editor::MetadataEditor::new(&op.kind) {
@@ -315,6 +323,7 @@ impl Review {
                 );
                 if result.is_ok() && !indices.is_empty() {
                     self.advance_after_review(key);
+                    self.refresh_rows();
                 }
                 self.message = result.err().map(|error| error.to_string());
             }
@@ -368,12 +377,27 @@ impl Review {
             validate_review(conn, &candidate, earlier)?;
         }
         *op = operation_store::save_review(conn, &batch.id, op, kind, status)?;
+        self.refresh_rows();
         Ok(())
+    }
+
+    fn refresh_rows(&mut self) {
+        let focused = self.rows.get(self.cursor).map(|(_, row)| row.clone());
+        let target = self.selected().map(|op| Row::File(op.target.clone()));
+        self.rebuild_rows();
+        self.cursor = focused
+            .iter()
+            .chain(target.iter())
+            .find_map(|focused| self.rows.iter().position(|(_, row)| row == focused))
+            .unwrap_or_else(|| self.cursor.min(self.rows.len().saturating_sub(1)));
+        self.details_scroll = 0;
     }
 
     fn rebuild_rows(&mut self) {
         self.rows.clear();
+        self.title_inputs.clear();
         let Some(batch) = &self.batch else { return };
+        self.title_inputs = renamer_title_inputs(&batch.operations);
         if batch.operations.is_empty() {
             return;
         }
@@ -393,20 +417,83 @@ impl Review {
             });
             groups[file_index].1.push(index);
         }
+        let mut rows = Vec::new();
         tree.visit(&self.collapsed_folders, |depth, entry| match entry {
-            Entry::Folder(path) => self.rows.push((depth + 1, Row::Folder(path.into()))),
+            Entry::Folder(path) => rows.push((depth + 1, Row::Folder(path.into()))),
             Entry::File(index) => {
                 let (path, operations) = &groups[*index];
-                self.rows.push((depth + 1, Row::File((*path).into())));
+                rows.push((depth + 1, Row::File((*path).into())));
                 if !self.collapsed_files.contains(*path) {
-                    self.rows.extend(
+                    let effects = self.effect_indices(batch, operations);
+                    rows.extend(
                         operations
                             .iter()
+                            .filter(|index| self.show_all_changes || effects.contains(index))
                             .map(|&index| (depth + 2, Row::Operation(index))),
                     );
                 }
             }
         });
+        self.rows.extend(rows);
+    }
+
+    fn baseline(&self, op: &Operation) -> Option<&Tags> {
+        self.tags
+            .get(op.file_id.as_ref()?)
+            .filter(|(state, _)| state == &op.expected)
+            .map(|(_, tags)| tags)
+    }
+
+    fn effect_indices(&self, batch: &OperationBatch, indices: &[usize]) -> HashSet<usize> {
+        let mut effects = HashSet::new();
+        // Keep both the accepted outcome and proposals that could still affect it visible.
+        let mut accepted_values = HashMap::new();
+        for accepted_only in [true, false] {
+            let mut last_writer = HashMap::new();
+            for &index in indices {
+                let op = &batch.operations[index];
+                if op.review == ReviewStatus::Rejected
+                    || (accepted_only && op.review != ReviewStatus::Accepted)
+                {
+                    continue;
+                }
+                match &op.kind {
+                    OperationKind::UpdateTags { tags } => {
+                        for (field, values) in tags {
+                            last_writer.insert(field, (index, values.as_slice()));
+                        }
+                    }
+                    OperationKind::RemoveTags { fields } => {
+                        for field in fields {
+                            last_writer.insert(field, (index, &[]));
+                        }
+                    }
+                    _ => {
+                        effects.insert(index);
+                        if let Some(&input) = self.title_inputs.get(&index)
+                            && batch.operations[input].review != ReviewStatus::Rejected
+                        {
+                            effects.insert(input);
+                        }
+                    }
+                }
+            }
+            for (field, (index, values)) in last_writer {
+                let baseline = self.baseline(&batch.operations[index]);
+                let changes_baseline = baseline
+                    .is_none_or(|tags| tags.get(field).map_or(&[][..], Vec::as_slice) != values);
+                if accepted_only {
+                    accepted_values.insert(field, values);
+                }
+                let changes_accepted = accepted_values
+                    .get(field)
+                    .is_some_and(|&accepted| accepted != values);
+                if changes_baseline || changes_accepted {
+                    effects.insert(index);
+                }
+            }
+        }
+        effects
     }
 
     fn tree_key(&mut self, key: KeyCode) {
@@ -604,13 +691,25 @@ impl Review {
                         ReviewStatus::Rejected => ("Rejected", theme.danger),
                         ReviewStatus::Pending => ("Pending", theme.warning),
                     };
-                    vec![
+                    let mut spans = vec![
                         Span::styled(format!("  {status}"), style),
                         Span::styled(
                             format!(" · {} · {}", label(&op.kind), op.producer_id.escape_debug()),
                             theme.muted,
                         ),
-                    ]
+                    ];
+                    if let Some(title_index) = self.title_inputs.get(index) {
+                        let title = &batch.operations[*title_index];
+                        spans.push(Span::styled(
+                            format!(" · title ({}) → rename", apply_label(title)),
+                            if title.review == ReviewStatus::Accepted {
+                                theme.muted
+                            } else {
+                                theme.warning
+                            },
+                        ));
+                    }
+                    spans
                 }
             };
             lines.push(theme.list_row(*depth, index == self.cursor, content));
@@ -628,7 +727,76 @@ impl Review {
         )
     }
 
+    fn file_details(&self, path: &str, batch: &OperationBatch) -> Vec<String> {
+        let indices = self.scope(false);
+        let mut lines = vec![path.escape_debug().to_string()];
+        let baseline = indices
+            .first()
+            .and_then(|&index| self.baseline(&batch.operations[index]));
+        let mut final_tags = Tags::new();
+        let mut final_path = path;
+        let mut artwork = None;
+        for &index in &indices {
+            let op = &batch.operations[index];
+            if op.review == ReviewStatus::Accepted {
+                apply_tag_changes(&mut final_tags, &op.kind);
+                if let Some(path) = destination(&op.kind) {
+                    final_path = path;
+                }
+                if matches!(
+                    op.kind,
+                    OperationKind::UpdateArtwork { .. } | OperationKind::RemoveArtwork {}
+                ) {
+                    artwork = Some(label(&op.kind));
+                }
+            }
+        }
+        lines.push("Accepted effects".into());
+        if final_path != path {
+            lines.push(format!("Filename → {}", final_path.escape_debug()));
+        }
+        for (field, values) in &final_tags {
+            if baseline.is_none_or(|tags| tags.get(field).map_or(&[][..], Vec::as_slice) != values)
+            {
+                lines.push(tag_diff(baseline, field, values));
+            }
+        }
+        if artwork.is_some() {
+            lines.push("Artwork change queued".into());
+        }
+        if lines.len() == 2 {
+            lines.push("No net change".into());
+        }
+        lines.push("Proposed producer steps".into());
+        let mut projected = baseline.cloned().unwrap_or_default();
+        for index in indices {
+            let op = &batch.operations[index];
+            lines.push(format!(
+                "{} · {}",
+                op.producer_id.escape_debug(),
+                apply_label(op)
+            ));
+            if let Some(&input) = self.title_inputs.get(&index) {
+                lines.push(title_read(&batch.operations[input]));
+            }
+            if let Some(path) = destination(&op.kind) {
+                lines.push(format!("To: {}", path.escape_debug()));
+            }
+            let mut changes = Tags::new();
+            apply_tag_changes(&mut changes, &op.kind);
+            for (field, values) in changes {
+                lines.push(tag_diff(baseline.map(|_| &projected), &field, &values));
+            }
+            apply_tag_changes(&mut projected, &op.kind);
+        }
+        lines
+    }
+
     fn detail_lines(&self) -> Vec<String> {
+        if let (Some((_, Row::File(path))), Some(batch)) = (self.rows.get(self.cursor), &self.batch)
+        {
+            return self.file_details(path, batch);
+        }
         let Some(op) = self.selected() else {
             let scope = self.scope(false);
             return if scope.is_empty() {
@@ -644,12 +812,46 @@ impl Review {
             op.target.escape_debug().to_string(),
             format!("Producer: {}", op.producer_id.escape_debug()),
         ];
-        let before = op
-            .file_id
-            .as_ref()
-            .and_then(|id| self.tags.get(id))
-            .filter(|(state, _)| state == &op.expected)
-            .map(|(_, tags)| tags);
+        if let (Some(batch), Some(index)) = (&self.batch, self.selected_index()) {
+            if let Some(title_index) = self.title_inputs.get(&index) {
+                let title = &batch.operations[*title_index];
+                lines.push(title_read(title));
+                lines.push(format!(
+                    "Proposed title ({}, {}) → Rename ({})",
+                    title.producer_id.escape_debug(),
+                    apply_label(title),
+                    apply_label(op),
+                ));
+                lines.push("An accepted rename uses the reviewed destination even if the title edit is skipped.".into());
+            }
+            let mut renames: Vec<_> = self
+                .title_inputs
+                .iter()
+                .filter_map(|(&rename, &title)| (title == index).then_some(rename))
+                .collect();
+            renames.sort_unstable();
+            for rename in renames {
+                lines.push(format!(
+                    "Title ({}) → Rename ({})",
+                    apply_label(op),
+                    apply_label(&batch.operations[rename])
+                ));
+            }
+        }
+        let mut projected = self.baseline(op).cloned();
+        if let (Some(tags), Some(batch), Some(index), Some(file_id)) = (
+            &mut projected,
+            &self.batch,
+            self.selected_index(),
+            &op.file_id,
+        ) {
+            for earlier in &batch.operations[..index] {
+                if earlier.file_id.as_ref() == Some(file_id) {
+                    apply_tag_changes(tags, &earlier.kind);
+                }
+            }
+        }
+        let before = projected.as_ref();
         if let Some(path) = destination(&op.kind) {
             lines.push(format!("To: {}", path.escape_debug()));
         }
@@ -671,6 +873,71 @@ impl Review {
         }
         lines
     }
+}
+
+fn apply_tag_changes(tags: &mut Tags, kind: &OperationKind) {
+    match kind {
+        OperationKind::UpdateTags { tags: updates } => tags.extend(updates.clone()),
+        OperationKind::RemoveTags { fields } => {
+            tags.extend(fields.iter().map(|field| (field.clone(), Vec::new())));
+        }
+        _ => {}
+    }
+}
+
+fn title_read(input: &Operation) -> String {
+    let OperationKind::UpdateTags { tags } = &input.kind else {
+        return String::new();
+    };
+    let title = tags
+        .get("title")
+        .and_then(|values| values.first())
+        .map_or("", String::as_str);
+    format!(
+        "Title input: {} · from {}",
+        title.escape_debug(),
+        input.producer_id.escape_debug()
+    )
+}
+
+fn apply_label(operation: &Operation) -> &'static str {
+    match operation.review {
+        ReviewStatus::Accepted => "queued",
+        ReviewStatus::Rejected => "skipped · rejected",
+        ReviewStatus::Pending => "skipped · pending",
+    }
+}
+
+fn renamer_title_inputs(operations: &[Operation]) -> HashMap<usize, usize> {
+    let mut latest_title = HashMap::new();
+    let mut inputs = HashMap::new();
+    for (index, operation) in operations.iter().enumerate() {
+        let Some(file_id) = operation.file_id.as_deref() else {
+            continue;
+        };
+        match &operation.kind {
+            OperationKind::UpdateTags { tags }
+                if tags.get("title").is_some_and(|values| !values.is_empty()) =>
+            {
+                latest_title.insert(file_id, index);
+            }
+            OperationKind::UpdateTags { tags } if tags.contains_key("title") => {
+                latest_title.remove(file_id);
+            }
+            OperationKind::RemoveTags { fields } if fields.iter().any(|field| field == "title") => {
+                latest_title.remove(file_id);
+            }
+            OperationKind::RenameFile { .. } | OperationKind::MoveFile { .. }
+                if operation.producer_id == "renamer" =>
+            {
+                if let Some(&title) = latest_title.get(file_id) {
+                    inputs.insert(index, title);
+                }
+            }
+            _ => {}
+        }
+    }
+    inputs
 }
 
 fn validate_review(conn: &Connection, candidate: &Operation, earlier: &[Operation]) -> Result<()> {
@@ -786,6 +1053,89 @@ mod tests {
             .unwrap();
         assert_eq!(review.scope(false), vec![1]);
         assert_eq!(review.scope(true), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn temporary_title_is_visible_only_when_it_contributes_to_an_effect() {
+        let expected = ExpectedFileState {
+            size: 0,
+            modified_unix_nanos: 0,
+            content_hash: None,
+        };
+        let operation = |producer: &str, kind| Operation {
+            id: producer.into(),
+            library_id: "music".into(),
+            target: "Track.mp3".into(),
+            file_id: Some("track".into()),
+            producer_id: producer.into(),
+            kind,
+            expected: expected.clone(),
+            review: ReviewStatus::Accepted,
+            execution: tagwise_core::ExecutionStatus::Pending,
+            previous_tags: None,
+            backup_reference: None,
+            conflict: None,
+        };
+        let title = |value: &str| OperationKind::UpdateTags {
+            tags: [("title".into(), vec![value.into()])].into(),
+        };
+        let mut batch = OperationBatch {
+            id: "batch".into(),
+            library_id: "music".into(),
+            status: tagwise_core::BatchStatus::Prepared,
+            operations: vec![
+                operation("add-remix", title("Track (Remix)")),
+                operation("remove-remix", title("Track")),
+            ],
+        };
+        let mut review = Review::new("music".into());
+        review.tags.insert(
+            "track".into(),
+            (
+                expected.clone(),
+                [("title".into(), vec!["Track".into()])].into(),
+            ),
+        );
+        batch.operations[0].review = ReviewStatus::Pending;
+        batch.operations[1].review = ReviewStatus::Pending;
+        assert!(review.effect_indices(&batch, &[0, 1]).is_empty());
+
+        batch.operations[0].review = ReviewStatus::Accepted;
+        assert_eq!(
+            review.effect_indices(&batch, &[0, 1]),
+            HashSet::from([0, 1])
+        );
+
+        batch.operations[1].review = ReviewStatus::Accepted;
+        assert!(review.effect_indices(&batch, &[0, 1]).is_empty());
+
+        batch.operations.insert(
+            1,
+            operation(
+                "renamer",
+                OperationKind::RenameFile {
+                    destination: "Track (Remix).mp3".into(),
+                },
+            ),
+        );
+        review.batch = Some(batch);
+        review.rebuild_rows();
+        assert_eq!(
+            review
+                .rows
+                .iter()
+                .filter_map(|(_, row)| match row {
+                    Row::Operation(index) => Some(*index),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            vec![0, 1],
+        );
+        review.cursor = 1;
+        let details = review.detail_lines().join("\n");
+        assert!(details.contains("Filename → Track (Remix).mp3"));
+        assert!(details.contains("Title input: Track (Remix) · from add-remix"));
+        assert!(details.contains("title: Track (Remix) → Track"));
     }
 
     #[test]

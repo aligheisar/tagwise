@@ -578,8 +578,8 @@ fn main() {{
         data.path(),
         &root,
         &[
-            ("\x1b[?25l", b"\rv"),
-            ("Rejected", b"jjjj"),
+            ("\x1b[?25l", b"\rvv"),
+            ("Rejected", b"jj"),
             ("edited.mp3", b"q"),
         ],
     );
@@ -652,6 +652,7 @@ fn confirms_and_applies_only_accepted_operations_and_reports_conflict() {
         &[
             ("\x1b[?25l", b"\rvp"),
             ("Confirm apply", b"\x1b"),
+            ("Batch", b"v"),
             ("Rejected", b"q"),
         ],
     );
