@@ -10,7 +10,11 @@ use ratatui::text::{Line, Span, Text};
 use rusqlite::Connection;
 use tagwise_producer_manager::{ProducerManager, ProducerStep, Registry};
 
-use crate::{plugins::Plugins, producer_config::Config};
+use crate::{
+    plugins::Plugins,
+    producer_config::{Config, display_value},
+    undo::{Direction, Undo},
+};
 
 pub struct Producers {
     input: Option<String>,
@@ -21,6 +25,7 @@ pub struct Producers {
     ids: Vec<String>,
     cursor: usize,
     steps: Vec<ProducerStep>,
+    undo: Undo<Vec<ProducerStep>>,
     picker: Option<usize>,
     message: Option<String>,
 }
@@ -54,6 +59,7 @@ impl Producers {
             ids: Vec::new(),
             cursor: 0,
             steps: Vec::new(),
+            undo: Undo::default(),
             picker: None,
             message,
         }
@@ -64,6 +70,14 @@ impl Producers {
             || self.config.is_some()
             || self.removing.is_some()
             || self.picker.is_some()
+    }
+
+    pub fn typing(&self) -> bool {
+        self.input.is_some() || self.config.as_ref().is_some_and(Config::typing)
+    }
+
+    pub fn can_remove(&self) -> bool {
+        !self.editing() || (self.picker.is_some() && self.removing.is_none())
     }
 
     pub fn begin_install(&mut self) {
@@ -78,7 +92,9 @@ impl Producers {
 
     pub fn remove_step(&mut self) {
         if self.cursor < self.steps.len() {
+            let before = self.steps.clone();
             self.steps.remove(self.cursor);
+            self.undo.record(before, self.steps.clone());
             self.cursor = self.cursor.min(self.steps.len().saturating_sub(1));
         }
     }
@@ -107,11 +123,13 @@ impl Producers {
         let arguments = self.registry.configuration(conn, &producer_id)?.arguments;
         let instance_id =
             conn.query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?;
+        let before = self.steps.clone();
         self.steps.push(ProducerStep {
             instance_id,
             producer_id,
             arguments,
         });
+        self.undo.record(before, self.steps.clone());
         self.cursor = self.steps.len() - 1;
         self.picker = None;
         self.begin_arguments();
@@ -127,11 +145,12 @@ impl Producers {
             return "Enter Remove producer  ·  Esc Cancel";
         }
         if self.picker.is_some() {
-            return "↑↓ j/k Move  ·  Enter Add  ·  Delete Uninstall  ·  Esc Back";
+            return "↑↓ j/k Move  ·  Enter Add  ·  dd/Delete Uninstall  ·  Esc Back";
         }
-        self.config
-            .as_ref()
-            .map_or("Enter Install  ·  Esc Cancel", Config::shortcuts)
+        self.config.as_ref().map_or(
+            "Enter Install  ·  Ctrl+W Delete word  ·  Esc Cancel",
+            Config::shortcuts,
+        )
     }
 
     pub fn edit(&mut self, key: KeyCode, plugins: &mut Plugins) {
@@ -152,12 +171,14 @@ impl Producers {
         if let Some(config) = &mut self.config {
             if key == KeyCode::Esc && !config.editing() {
                 let config = self.config.take().unwrap();
+                let before = self.steps.clone();
                 if let Some(step) = self
                     .steps
                     .iter_mut()
                     .find(|step| step.instance_id == config.instance_id)
                 {
                     step.arguments = config.values;
+                    self.undo.record(before, self.steps.clone());
                 }
             } else {
                 config.key(key);
@@ -225,6 +246,7 @@ impl Producers {
         let mut refreshed = Self::start(plugins.manager.clone(), plugins.database.clone());
         refreshed.steps = std::mem::take(&mut self.steps);
         refreshed.cursor = self.cursor;
+        refreshed.undo = std::mem::take(&mut self.undo);
         *self = refreshed;
     }
 
@@ -255,9 +277,28 @@ impl Producers {
     }
 
     pub fn key(&mut self, key: KeyCode) {
+        if let Some(direction) = Direction::from_key(key) {
+            if let Some((_, steps)) = self.undo.change(direction) {
+                let focused = self.steps.get(self.cursor);
+                self.cursor = focused
+                    .and_then(|step| {
+                        steps
+                            .iter()
+                            .position(|candidate| candidate.instance_id == step.instance_id)
+                    })
+                    .unwrap_or_else(|| self.cursor.min(steps.len().saturating_sub(1)));
+                self.steps = steps.clone();
+                self.undo.complete(direction);
+                self.message = None;
+            }
+            return;
+        }
+
         let next = destination(self.cursor, self.steps.len(), key);
         if matches!(key, KeyCode::Char('J' | 'K')) && next != self.cursor {
+            let before = self.steps.clone();
             self.steps.swap(self.cursor, next);
+            self.undo.record(before, self.steps.clone());
         }
         self.cursor = next;
     }
@@ -346,19 +387,20 @@ impl Producers {
         if let Some(config) = &self.config {
             return config.inspector();
         }
-        let (id, instance) = if let Some(cursor) = self.picker {
-            (self.ids.get(cursor), None)
-        } else {
-            let step = self.steps.get(self.cursor);
-            (
-                step.map(|step| &step.producer_id),
-                step.map(|step| &step.instance_id),
-            )
+        let step = self
+            .picker
+            .is_none()
+            .then(|| self.steps.get(self.cursor))
+            .flatten();
+        let id = match self.picker {
+            Some(cursor) => self.ids.get(cursor),
+            None => step.map(|step| &step.producer_id),
         };
         let Some(id) = id else {
             return Text::default();
         };
-        let mut details = match self.registry.producers.get(id) {
+        let producer = self.registry.producers.get(id);
+        let mut details = match producer {
             Some(producer) => {
                 let metadata = producer.metadata();
                 format!(
@@ -371,11 +413,42 @@ impl Producers {
             }
             None => format!("{} · Unavailable", id.escape_debug()),
         };
-        if let Some(instance) = instance {
-            details.push_str(&format!("\n\nStep ID {instance}"));
+        if let Some(step) = step {
+            let arguments: Vec<_> = match producer {
+                Some(producer) => producer
+                    .metadata()
+                    .arguments
+                    .iter()
+                    .map(|field| {
+                        let override_value = step.arguments.get(&field.name);
+                        let value = override_value.or(field.value.as_ref());
+                        let suffix = if override_value.is_none() && value.is_some() {
+                            " [default]"
+                        } else {
+                            ""
+                        };
+                        argument_line(&field.name, value, suffix)
+                    })
+                    .collect(),
+                None => step
+                    .arguments
+                    .iter()
+                    .map(|(name, value)| argument_line(name, Some(value), ""))
+                    .collect(),
+            };
+            if !arguments.is_empty() {
+                details.push_str("\n\nArguments\n");
+                details.push_str(&arguments.join("\n"));
+            }
+            details.push_str(&format!("\n\nStep ID {}", step.instance_id));
         }
         Text::from(details)
     }
+}
+
+fn argument_line(name: &str, value: Option<&tagwise_core::ArgumentValue>, suffix: &str) -> String {
+    let value = value.map_or_else(|| "(unset)".into(), display_value);
+    format!("{}: {}{suffix}", name.escape_debug(), value.escape_debug())
 }
 
 #[cfg(test)]

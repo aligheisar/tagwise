@@ -101,8 +101,9 @@ details, press `u` to undo the highlighted operation or `U` to undo the batch's
 remaining applied operations. Both actions require confirmation and record a new
 batch. Rollback checks for conflicts before changing files.
 
-Press `,` from the library picker or overview to open Settings. Choose Fast or
-Verify content scan mode, and turn the workspace inspector on or off. Press
+Press `,` while browsing Libraries, Overview, Review, History, or Producers to
+open Settings. Choose Fast or Verify content scan mode, and turn the workspace
+inspector on or off. Press
 `d` to restore defaults or `Esc` to go back. Changes save immediately.
 
 The Rust TUI writes its log to

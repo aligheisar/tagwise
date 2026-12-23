@@ -380,7 +380,9 @@ fn adds_duplicate_producer_steps_from_an_empty_selection() {
             ("Alpha Producer", b"\r"),
             ("Enter Configure", b"a"),
             ("Alpha Producer", b"\r"),
-            ("Enter Configure", b"q"),
+            ("2. Alpha Producer", b","),
+            ("Scan mode:", b"\x1b"),
+            ("2. Alpha Producer", b"q"),
         ],
     );
     let screen = String::from_utf8_lossy(&output);

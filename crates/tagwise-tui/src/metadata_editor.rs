@@ -67,11 +67,11 @@ impl MetadataEditor {
 
     pub fn shortcuts(&self) -> &'static str {
         if self.input.is_some() {
-            "Enter Confirm text  ·  Delete Clear text  ·  Esc Cancel text"
+            "Enter Confirm text  ·  Ctrl+W Delete word  ·  Delete Clear text  ·  Esc Cancel text"
         } else if matches!(self.fields, Fields::Destination(_)) {
-            "Enter Edit value  ·  Esc Close"
+            "Enter Edit value  ·  u/R Undo/redo  ·  Esc Close"
         } else {
-            "j/k Move  ·  g/G First/last  ·  f Edit field  ·  Enter Edit value  ·  n Add field  ·  + Add value  ·  Delete Remove row  ·  Esc Close"
+            "j/k Move  ·  gg/G First/last  ·  f Edit field  ·  Enter Edit value  ·  n Add field  ·  + Add value  ·  dd/Delete Remove row  ·  u/R Undo/redo  ·  Esc Close"
         }
     }
 
@@ -155,6 +155,12 @@ impl MetadataEditor {
     fn remove_row(&mut self) {
         self.rows.remove(self.cursor);
         self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
+    }
+
+    pub fn refreshed(&self, kind: &OperationKind) -> Option<Self> {
+        let mut editor = Self::new(kind)?;
+        editor.cursor = self.cursor.min(editor.rows.len().saturating_sub(1));
+        Some(editor)
     }
 
     pub fn is_destination(&self) -> bool {

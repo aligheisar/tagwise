@@ -11,8 +11,10 @@ mod producers;
 mod review;
 mod scan;
 mod settings;
+mod shortcuts;
 mod theme;
 mod tree;
+mod undo;
 mod welcome;
 mod workspace;
 
@@ -79,6 +81,7 @@ fn run() -> Result<()> {
             .startup_library()
             .map(|id| scan::Scan::start(plugins.database.clone(), id, preferences.scan_mode()));
         let mut help = false;
+        let mut shortcuts = shortcuts::Shortcuts::default();
         let mut producers: Option<producers::Producers> = None;
         let mut cached_producers = None;
         let mut review: Option<review::Review> = None;
@@ -135,6 +138,9 @@ fn run() -> Result<()> {
                 || producers
                     .as_ref()
                     .is_some_and(producers::Producers::loading);
+            if working {
+                shortcuts.clear();
+            }
             let until_folder_check = next_folder_check.saturating_duration_since(Instant::now());
             let timeout = if working {
                 until_folder_check.min(Duration::from_millis(25))
@@ -163,10 +169,28 @@ fn run() -> Result<()> {
                     .as_ref()
                     .is_some_and(producers::Producers::editing)
             {
+                shortcuts.clear();
                 help = true;
                 continue;
             }
-            // Number keys switch top-level views only when no operation or editor is active.
+            let (typing, remove) = if settings.is_some() || history.is_some() || apply.is_some() {
+                (false, false)
+            } else if let Some(screen) = &review {
+                (screen.typing(), screen.can_remove_row())
+            } else if scan.is_some() {
+                (false, false)
+            } else if let Some(screen) = &producers {
+                (screen.typing(), screen.can_remove())
+            } else if overview.is_some() {
+                (false, false)
+            } else {
+                (welcome.typing(), !welcome.editing())
+            };
+            let Some(code) = shortcuts.key(key, typing, remove, working) else {
+                continue;
+            };
+            let key = crossterm::event::KeyEvent { code, ..key };
+            // Global navigation is available while browsing.
             let can_navigate = !welcome.editing()
                 && !review.as_ref().is_some_and(|s| s.editing() || s.running())
                 && !producers
@@ -222,12 +246,8 @@ fn run() -> Result<()> {
                     _ => screen.key(key.code, &plugins.conn, &mut preferences),
                 }
             } else if key.code == KeyCode::Char(',')
-                && apply.is_none()
-                && review.is_none()
-                && scan.is_none()
-                && producers.is_none()
-                && history.is_none()
-                && !welcome.editing()
+                && can_navigate
+                && !history.as_ref().is_some_and(history::History::confirming)
             {
                 settings = Some(settings::Settings::new(
                     preferences,
@@ -253,9 +273,7 @@ fn run() -> Result<()> {
                 } else if !screen.running() {
                     match key.code {
                         KeyCode::Char('q') => break,
-                        KeyCode::Char('g' | 'G') | KeyCode::Home | KeyCode::End => {
-                            screen.jump(key.code)
-                        }
+                        KeyCode::Char('G') | KeyCode::Home | KeyCode::End => screen.jump(key.code),
                         KeyCode::Up | KeyCode::Char('k') => screen.scroll(false),
                         KeyCode::Down | KeyCode::Char('j') => screen.scroll(true),
                         KeyCode::Enter | KeyCode::Esc => {

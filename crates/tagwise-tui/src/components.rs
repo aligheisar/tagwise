@@ -31,7 +31,7 @@ impl TextInput {
         match key {
             KeyCode::Esc => return Edit::Cancel,
             KeyCode::Enter => return Edit::Confirm(&self.value),
-            KeyCode::Char(c) if !self.accepts(c) => {}
+            KeyCode::Char(c) if key != crate::shortcuts::DELETE_WORD && !self.accepts(c) => {}
             key => edit_text(&mut self.value, key),
         }
         Edit::Pending
@@ -133,6 +133,11 @@ pub fn edit_text(value: &mut String, key: KeyCode) {
             value.pop();
         }
         KeyCode::Delete => value.clear(),
+        crate::shortcuts::DELETE_WORD => {
+            let without_space = value.trim_end_matches(char::is_whitespace);
+            let remaining = without_space.trim_end_matches(|c: char| !c.is_whitespace());
+            value.truncate(remaining.len());
+        }
         KeyCode::Char(character) => value.push(character),
         _ => {}
     }

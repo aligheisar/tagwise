@@ -18,6 +18,7 @@ use tagwise_producer_manager::{ProducerStep, Registry};
 use crate::{
     theme::Theme,
     tree::{self, Entry, Tree},
+    undo::{Direction, Undo},
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -28,6 +29,7 @@ enum Row {
 }
 
 type GeneratedBatch = (String, Vec<String>);
+type ReviewChanges = Vec<(usize, Operation)>;
 
 pub struct Review {
     library: String,
@@ -43,6 +45,7 @@ pub struct Review {
     cursor: usize,
     details_scroll: usize,
     metadata_editor: Option<crate::metadata_editor::MetadataEditor>,
+    undo: HashMap<String, Undo<ReviewChanges>>,
     message: Option<String>,
 }
 
@@ -62,6 +65,7 @@ impl Review {
             cursor: 0,
             details_scroll: 0,
             metadata_editor: None,
+            undo: HashMap::new(),
             message: None,
         }
     }
@@ -117,6 +121,18 @@ impl Review {
     }
     pub fn editing(&self) -> bool {
         self.metadata_editor.is_some()
+    }
+
+    pub fn typing(&self) -> bool {
+        self.metadata_editor
+            .as_ref()
+            .is_some_and(crate::metadata_editor::MetadataEditor::typing)
+    }
+
+    pub fn can_remove_row(&self) -> bool {
+        self.metadata_editor
+            .as_ref()
+            .is_some_and(|editor| !editor.is_destination())
     }
 
     pub fn update(&mut self, conn: &Connection) {
@@ -182,11 +198,20 @@ impl Review {
         } else if let Some(editor) = &self.metadata_editor {
             editor.shortcuts()
         } else {
-            "j/k Move  ·  h/l Collapse/expand  ·  Space Accept/reset  ·  a/r Accept/reject  ·  A/R Accept/reject all  ·  e Edit  ·  p Apply  ·  [/] Switch batch  ·  v All proposals/effects  ·  PgUp/PgDn Details  ·  Esc Back"
+            "j/k Move  ·  h/l Collapse/expand  ·  Space Accept/reset  ·  a/r Accept/reject  ·  A/D Accept/reject all  ·  u/R Undo/redo  ·  e Edit  ·  p Apply  ·  [/] Switch batch  ·  v All proposals/effects  ·  PgUp/PgDn Details  ·  , Settings  ·  Esc Back"
         }
     }
 
     pub fn key(&mut self, key: KeyCode, conn: &mut Connection) {
+        if !self.typing()
+            && let Some(direction) = Direction::from_key(key)
+        {
+            self.message = self
+                .restore_review(conn, direction)
+                .err()
+                .map(|error| error.to_string());
+            return;
+        }
         if let Some(mut editor) = self.metadata_editor.take() {
             if key == KeyCode::Esc && !editor.typing() {
                 self.message = None;
@@ -270,11 +295,11 @@ impl Review {
                     self.message = Some("Artwork proposals can be accepted or rejected".into());
                 }
             }
-            KeyCode::Char(' ' | 'a' | 'r' | 'A' | 'R') => {
-                let indices = self.scope(matches!(key, KeyCode::Char('A' | 'R')));
+            KeyCode::Char(' ' | 'a' | 'r' | 'A' | 'D') => {
+                let indices = self.scope(matches!(key, KeyCode::Char('A' | 'D')));
                 let Some(batch) = &self.batch else { return };
                 let status = match key {
-                    KeyCode::Char('r' | 'R') => ReviewStatus::Rejected,
+                    KeyCode::Char('r' | 'D') => ReviewStatus::Rejected,
                     KeyCode::Char(' ')
                         if indices.iter().all(|index| {
                             batch.operations[*index].review == ReviewStatus::Accepted
@@ -288,7 +313,7 @@ impl Review {
                     conn,
                     &indices,
                     status,
-                    matches!(key, KeyCode::Char('A' | 'R')),
+                    matches!(key, KeyCode::Char('A' | 'D')),
                 );
                 if result.is_ok() && !indices.is_empty() {
                     self.advance_after_review(key);
@@ -345,7 +370,12 @@ impl Review {
             candidate.kind = kind.clone();
             validate_review(conn, &candidate, earlier)?;
         }
-        *op = operation_store::save_review(conn, &batch.id, op, kind, status)?;
+        let updated = operation_store::save_review(conn, &batch.id, op, kind, status)?;
+        let before = std::mem::replace(op, updated.clone());
+        self.undo
+            .entry(batch.id.clone())
+            .or_default()
+            .record(vec![(index, before)], vec![(index, updated)]);
         self.refresh_rows();
         Ok(())
     }
@@ -547,8 +577,72 @@ impl Review {
             ));
         }
         tx.commit()?;
-        for (index, op) in updated {
-            batch.operations[index] = op;
+        let before = updated
+            .iter()
+            .map(|(index, _)| (*index, batch.operations[*index].clone()))
+            .collect();
+        for (index, op) in &updated {
+            batch.operations[*index] = op.clone();
+        }
+        self.undo
+            .entry(batch.id.clone())
+            .or_default()
+            .record(before, updated);
+        Ok(())
+    }
+
+    fn restore_review(&mut self, conn: &mut Connection, direction: Direction) -> Result<()> {
+        let selection = self.selected_index();
+        let Some(batch) = &mut self.batch else {
+            return Ok(());
+        };
+        let Some(history) = self.undo.get_mut(&batch.id) else {
+            return Ok(());
+        };
+        let Some((expected, target)) = history.change(direction) else {
+            return Ok(());
+        };
+        let tx = conn.transaction()?;
+        anyhow::ensure!(
+            operation_store::load(&tx, &batch.id)?.as_ref() == Some(batch),
+            "Batch changed; reopen review"
+        );
+        for ((index, original), (_, restored)) in expected.iter().zip(target) {
+            anyhow::ensure!(
+                batch.operations.get(*index) == Some(original),
+                "Proposal changed since this action"
+            );
+            if original.kind != restored.kind {
+                validate_review(&tx, restored, &batch.operations[..*index])?;
+            }
+            operation_store::save_review(
+                &tx,
+                &batch.id,
+                original,
+                restored.kind.clone(),
+                restored.review.clone(),
+            )?;
+        }
+        tx.commit()?;
+        let edited_selection = expected
+            .iter()
+            .zip(target)
+            .any(|((index, before), (_, after))| {
+                selection == Some(*index) && before.kind != after.kind
+            });
+        for (index, op) in target {
+            batch.operations[*index] = op.clone();
+        }
+        history.complete(direction);
+        self.refresh_rows();
+        if let Some(editor) = self.metadata_editor.take()
+            && self.selected_index() == selection
+        {
+            self.metadata_editor = if edited_selection {
+                self.selected().and_then(|op| editor.refreshed(&op.kind))
+            } else {
+                Some(editor)
+            };
         }
         Ok(())
     }
@@ -958,6 +1052,82 @@ fn destination(kind: &OperationKind) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn undo_and_redo_persist_proposal_edits_and_bulk_decisions() {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("tagwise.sqlite3");
+        let music = root.path().join("Music");
+        std::fs::create_dir(&music).unwrap();
+        let audio = include_bytes!("../../tagwise-metadata/tests/fixtures/silence.mp3");
+        std::fs::write(music.join("track.mp3"), audio).unwrap();
+        let mut conn = tagwise_database::open(db).unwrap();
+        tagwise_database::LibraryService::new(&mut conn)
+            .register("music", "Music", &music, "now")
+            .unwrap();
+        conn.execute(
+            "INSERT INTO producers(id,name,version) VALUES ('test','Test','1')",
+            [],
+        )
+        .unwrap();
+        tagwise_database::synchronize(&mut conn, "music", &tagwise_metadata::LoftyMetadata, |_| {})
+            .unwrap();
+        let file = tagwise_database::indexed_files(&conn, "music")
+            .unwrap()
+            .remove(0);
+        let kind = OperationKind::UpdateTags {
+            tags: [("artist".into(), vec!["First".into(), "Second".into()])].into(),
+        };
+        let op = tagwise_operations::propose_indexed_file(
+            &conn,
+            "music",
+            &file.id,
+            &file.path,
+            "test",
+            kind.clone(),
+        )
+        .unwrap();
+        let batch = OperationBatch {
+            id: "batch".into(),
+            library_id: "music".into(),
+            status: tagwise_core::BatchStatus::Prepared,
+            operations: vec![op],
+        };
+        operation_store::prepare(&mut conn, &batch, "now").unwrap();
+        let stored = |conn: &Connection| {
+            operation_store::load(conn, "batch")
+                .unwrap()
+                .unwrap()
+                .operations
+                .remove(0)
+        };
+
+        let mut review = Review::open(&conn, "music".into());
+        review.cursor = review
+            .rows
+            .iter()
+            .position(|(_, row)| *row == Row::Operation(0))
+            .unwrap();
+        for key in [KeyCode::Char('e'), KeyCode::Char('G'), KeyCode::Delete] {
+            review.key(key, &mut conn);
+        }
+        let edited = OperationKind::UpdateTags {
+            tags: [("artist".into(), vec!["First".into()])].into(),
+        };
+        assert_eq!(stored(&conn).kind, edited);
+        review.key(KeyCode::Char('u'), &mut conn);
+        assert_eq!(stored(&conn).kind, kind);
+        review.key(KeyCode::Char('R'), &mut conn);
+        assert_eq!(stored(&conn).kind, edited);
+        review.key(KeyCode::Esc, &mut conn);
+
+        review.key(KeyCode::Char('D'), &mut conn);
+        assert_eq!(stored(&conn).review, ReviewStatus::Rejected);
+        review.key(KeyCode::Char('u'), &mut conn);
+        assert_eq!(stored(&conn).review, ReviewStatus::Pending);
+        review.key(KeyCode::Char('R'), &mut conn);
+        assert_eq!(stored(&conn).review, ReviewStatus::Rejected);
+    }
 
     #[test]
     fn tag_diff_distinguishes_one_value_from_multiple_values() {
