@@ -45,7 +45,7 @@ fn real_audio_round_trip_workflow() {
                         set("title", &["First"]),
                         set("album", &["Album"]),
                         set("artist", &["Alice", "Bob"]),
-                        set("album_artist", &["Carol", "Dan"]),
+                        set("albumartist", &["Carol", "Dan"]),
                     ],
                     artwork: ArtworkEdit::Replace(art()),
                 },
@@ -324,7 +324,7 @@ fn track_and_disc_totals_round_trip_with_numbers() {
 }
 
 #[test]
-fn rejects_ambiguous_secondary_tag_edits() {
+fn synchronizes_secondary_id3v1_fields() {
     use lofty::config::WriteOptions;
     use lofty::id3::v1::Id3v1Tag;
     use lofty::tag::{Accessor, TagExt};
@@ -333,23 +333,70 @@ fn rejects_ambiguous_secondary_tag_edits() {
     let output = dir.path().join("output.mp3");
     fs::copy(fixture("mp3"), &input).unwrap();
     let mut tag = Id3v1Tag::default();
+    tag.set_title("Old title".into());
     tag.set_artist("Old artist".into());
+    tag.set_album("Old album".into());
+    tag.set_comment("Old comment".into());
+    tag.track_number = Some(2);
+    tag.genre = Some(17);
     tag.year = Some(2020);
     tag.save_to_path(&input, WriteOptions::default()).unwrap();
     let before = fs::read(&input).unwrap();
-    let result = LoftyMetadata.write_copy(
-        &input,
-        &output,
-        &MetadataEdit {
-            tags: vec![set("artist", &["New artist"])],
-            ..Default::default()
-        },
-    );
-    assert!(
-        matches!(result, Err(MetadataError::InvalidEdit(_))),
-        "{result:?}"
-    );
-    assert!(!output.exists());
+    let fields = [
+        ("title", "New title"),
+        ("artist", "New artist"),
+        ("album", "New album"),
+        ("comment", "New comment"),
+        ("track", "4"),
+        ("genre", "Jazz"),
+        ("date", "2024"),
+    ];
+    LoftyMetadata
+        .write_copy(
+            &input,
+            &output,
+            &MetadataEdit {
+                tags: fields
+                    .iter()
+                    .map(|(field, value)| set(field, &[*value]))
+                    .collect(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let tags = LoftyMetadata.read(&output).unwrap().tags;
+    for (field, value) in fields {
+        assert_eq!(tags[field], [value], "{field}");
+    }
+    let removed = dir.path().join("removed.mp3");
+    LoftyMetadata
+        .write_copy(
+            &output,
+            &removed,
+            &MetadataEdit {
+                tags: ["title", "artist", "album", "comment", "track", "genre"]
+                    .into_iter()
+                    .map(|field| TagEdit::Remove {
+                        field: field.into(),
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let rejected = dir.path().join("rejected.mp3");
+    assert!(matches!(
+        LoftyMetadata.write_copy(
+            &input,
+            &rejected,
+            &MetadataEdit {
+                tags: vec![set("artist", &["First", "Second"])],
+                ..Default::default()
+            }
+        ),
+        Err(MetadataError::InvalidEdit(_))
+    ));
+    assert!(!rejected.exists());
     assert_eq!(fs::read(input).unwrap(), before);
 }
 
@@ -441,6 +488,40 @@ fn unknown_mp4_atom_survives_an_unrelated_edit() {
             .data()
             .any(|d| d == &AtomData::UTF8("untouched".into()))
     );
+}
+
+#[test]
+fn repairs_blank_id3v1_year_when_setting_date() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("blank-year.mp3");
+    let output = dir.path().join("output.mp3");
+    let mut bytes = fs::read(fixture("mp3")).unwrap();
+    let mut footer = [0; 128];
+    footer[..3].copy_from_slice(b"TAG");
+    footer[33..39].copy_from_slice(b"Artist");
+    bytes.extend_from_slice(&footer);
+    fs::write(&input, &bytes).unwrap();
+
+    assert!(matches!(
+        LoftyMetadata.write_copy(&input, &output, &MetadataEdit::default()),
+        Err(MetadataError::Parse(_))
+    ));
+    LoftyMetadata
+        .write_copy(
+            &input,
+            &output,
+            &MetadataEdit {
+                tags: vec![set("year", &["2024"])],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    assert_eq!(LoftyMetadata.read(&output).unwrap().tags["date"], ["2024"]);
+    assert_eq!(fs::read(input).unwrap(), bytes);
+    let output = fs::read(output).unwrap();
+    footer[93..97].copy_from_slice(b"2024");
+    assert_eq!(&output[output.len() - 128..], &footer);
 }
 
 #[test]

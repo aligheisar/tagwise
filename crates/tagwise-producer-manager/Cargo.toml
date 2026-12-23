@@ -21,5 +21,4 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 
-[dev-dependencies]
 tagwise-metadata = { path = "../tagwise-metadata" }

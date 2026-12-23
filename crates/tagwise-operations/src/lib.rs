@@ -1588,31 +1588,6 @@ fn edit_metadata(
         _ => return Err(ValidationError::Invalid("not a metadata operation".into())),
     }
     let original = undo_original(conn, &op.id)?;
-    if let Some(original) = &original {
-        let fields: Vec<&String> = match &original.kind {
-            OperationKind::UpdateTags { tags } => tags.keys().collect(),
-            OperationKind::RemoveTags { fields } => fields.iter().collect(),
-            _ => Vec::new(),
-        };
-        if !fields.is_empty() {
-            let previous = original
-                .previous_tags
-                .as_ref()
-                .ok_or_else(|| ValidationError::Invalid("prior tag values are missing".into()))?;
-            edit.tags = fields
-                .into_iter()
-                .map(|field| match previous.get(field) {
-                    Some(values) => TagEdit::Set {
-                        field: field.clone(),
-                        values: values.clone(),
-                    },
-                    None => TagEdit::Remove {
-                        field: field.clone(),
-                    },
-                })
-                .collect();
-        }
-    }
     let relative = Path::new(&op.target);
     let root = registered_root(&root_guard.path)?;
     let parent = parent_fd(&root, relative)?;
@@ -1646,7 +1621,31 @@ fn edit_metadata(
         .prefix(".tagwise-")
         .tempdir_in(&parent_path)?;
     let staged = temporary.path().join("replacement");
-    if let Some(original) = original.as_ref().filter(|original| {
+    if let Some(original) = &original
+        && matches!(
+            original.kind,
+            OperationKind::UpdateTags { .. } | OperationKind::RemoveTags { .. }
+        )
+        && let Some(retained) = &original.backup_reference
+    {
+        use std::io::{Seek, SeekFrom};
+        // The primary tag snapshot cannot reproduce distinct legacy tag values.
+        let mut prior = open_regular_nofollow(Path::new(retained))?;
+        if capture_open_file(&prior)? != original.expected {
+            return Err(ValidationError::Invalid(
+                "retained original does not match the pre-apply checkpoint".into(),
+            ));
+        }
+        prior.seek(SeekFrom::Start(0))?;
+        let mut output = File::create_new(&staged)?;
+        io::copy(&mut prior, &mut output)?;
+        output.sync_all()?;
+        if capture_state(&staged, true)?.content_hash != original.expected.content_hash {
+            return Err(ValidationError::Invalid(
+                "retained original changed during undo staging".into(),
+            ));
+        }
+    } else if let Some(original) = original.as_ref().filter(|original| {
         matches!(
             original.kind,
             OperationKind::UpdateArtwork { .. } | OperationKind::RemoveArtwork {}
@@ -1654,34 +1653,38 @@ fn edit_metadata(
     }) {
         stage_artwork_restore(conn, original, &staged)?;
     } else {
+        if let Some(original) = &original {
+            let fields: Vec<&String> = match &original.kind {
+                OperationKind::UpdateTags { tags } => tags.keys().collect(),
+                OperationKind::RemoveTags { fields } => fields.iter().collect(),
+                _ => Vec::new(),
+            };
+            if !fields.is_empty() {
+                let previous = original.previous_tags.as_ref().ok_or_else(|| {
+                    ValidationError::Invalid("prior tag values are missing".into())
+                })?;
+                edit.tags = fields
+                    .into_iter()
+                    .map(|field| {
+                        match tagwise_metadata::canonical_field(field)
+                            .ok()
+                            .and_then(|name| previous.get(name))
+                        {
+                            Some(values) => TagEdit::Set {
+                                field: field.clone(),
+                                values: values.clone(),
+                            },
+                            None => TagEdit::Remove {
+                                field: field.clone(),
+                            },
+                        }
+                    })
+                    .collect();
+            }
+        }
         LoftyMetadata
             .write_copy(&source, &staged, &edit)
             .map_err(|e| ValidationError::Invalid(e.to_string()))?;
-    }
-    if let Some(original) = &original
-        && matches!(
-            original.kind,
-            OperationKind::UpdateTags { .. } | OperationKind::RemoveTags { .. }
-        )
-        && capture_state(&staged, true)?.content_hash != original.expected.content_hash
-        && let Some(retained) = &original.backup_reference
-    {
-        // A metadata writer can reorder equivalent frames. Prefer the
-        // verified original when available so an earlier undo can still
-        // check its exact content checkpoint.
-        let mut prior = open_regular_nofollow(Path::new(retained))?;
-        if capture_open_file(&prior)? == original.expected {
-            use std::io::{Seek, SeekFrom};
-            prior.seek(SeekFrom::Start(0))?;
-            let mut output = File::options().write(true).truncate(true).open(&staged)?;
-            io::copy(&mut prior, &mut output)?;
-            output.sync_all()?;
-            if capture_state(&staged, true)?.content_hash != original.expected.content_hash {
-                return Err(ValidationError::Invalid(
-                    "retained original changed during undo staging".into(),
-                ));
-            }
-        }
     }
     let attributes = preserve_file_attributes(&source, &staged).map_err(|error| {
         ValidationError::Invalid(format!("cannot preserve filesystem attributes: {error}"))
