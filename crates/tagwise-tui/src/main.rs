@@ -221,7 +221,7 @@ fn run() -> Result<()> {
                         key if screen.editing() => screen.key(key, &mut plugins.conn),
                         KeyCode::Char('q') => break,
                         KeyCode::Esc | KeyCode::Char('b') => review = None,
-                        KeyCode::Char('a') => {
+                        KeyCode::Char('p') => {
                             apply = screen.batch_to_apply().map(apply::Apply::new);
                         }
                         _ => screen.key(key.code, &mut plugins.conn),

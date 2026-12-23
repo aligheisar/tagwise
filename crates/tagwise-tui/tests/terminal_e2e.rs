@@ -553,7 +553,7 @@ fn main() {{
             ("▸", b"l"),
             ("Pending", b"jj"),
             ("proposed.mp3", b"e\x1b[3~second.mp3\r"),
-            ("exists", b"\x1b[3~edited.mp3\r jjrK"),
+            ("exists", b"\x1b[3~edited.mp3\r jjr"),
             ("Title", b"q"),
         ],
     );
@@ -562,13 +562,13 @@ fn main() {{
     assert_eq!(ids.len(), 1);
     let batch = operation_store::load(&conn, &ids[0]).unwrap().unwrap();
     assert_eq!(
-        batch.operations[1].kind,
+        batch.operations[0].kind,
         OperationKind::RenameFile {
             destination: "edited.mp3".into()
         }
     );
-    assert_eq!(batch.operations[1].review, ReviewStatus::Accepted);
-    assert_eq!(batch.operations[0].review, ReviewStatus::Rejected);
+    assert_eq!(batch.operations[0].review, ReviewStatus::Accepted);
+    assert_eq!(batch.operations[1].review, ReviewStatus::Rejected);
     assert_eq!(std::fs::read(root.join("first.mp3")).unwrap(), audio);
     assert_eq!(std::fs::read(root.join("second.mp3")).unwrap(), audio);
     assert!(!root.join("edited.mp3").exists());
@@ -650,7 +650,7 @@ fn confirms_and_applies_only_accepted_operations_and_reports_conflict() {
         data.path(),
         &root,
         &[
-            ("\x1b[?25l", b"\rva"),
+            ("\x1b[?25l", b"\rvp"),
             ("Confirm apply", b"\x1b"),
             ("Rejected", b"q"),
         ],
@@ -667,7 +667,7 @@ fn confirms_and_applies_only_accepted_operations_and_reports_conflict() {
         data.path(),
         &root,
         &[
-            ("\x1b[?25l", b"\rva"),
+            ("\x1b[?25l", b"\rvp"),
             ("Confirm apply", b"\r"),
             ("issues", b"\r"),
             ("applied.mp3", b"H\rj"),
