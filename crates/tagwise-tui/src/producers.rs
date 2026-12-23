@@ -113,10 +113,7 @@ impl Producers {
                 KeyCode::Esc => self.removing = None,
                 KeyCode::Enter => match self.registry.uninstall(id) {
                     Ok(()) => {
-                        *self = Self::start(
-                            plugins.manager.clone(),
-                            plugins.database.clone(),
-                        )
+                        *self = Self::start(plugins.manager.clone(), plugins.database.clone())
                     }
                     Err(error) => {
                         self.removing = None;
@@ -164,12 +161,7 @@ impl Producers {
             }
             KeyCode::Char(character) => value.push(character),
             KeyCode::Enter => match plugins.manager.install(Path::new(value.trim())) {
-                Ok(()) => {
-                    *self = Self::start(
-                        plugins.manager.clone(),
-                        plugins.database.clone(),
-                    )
-                }
+                Ok(()) => *self = Self::start(plugins.manager.clone(), plugins.database.clone()),
                 Err(error) => self.message = Some(error.to_string()),
             },
             _ => {}
@@ -198,10 +190,7 @@ impl Producers {
 
     pub fn refresh(&mut self, plugins: &Plugins) {
         let focused_id = self.ids.get(self.cursor).cloned();
-        *self = Self::start(
-            plugins.manager.clone(),
-            plugins.database.clone(),
-        );
+        *self = Self::start(plugins.manager.clone(), plugins.database.clone());
         self.focused_id = focused_id;
     }
 
