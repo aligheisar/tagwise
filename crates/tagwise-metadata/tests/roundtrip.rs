@@ -502,10 +502,27 @@ fn repairs_blank_id3v1_year_when_setting_date() {
     bytes.extend_from_slice(&footer);
     fs::write(&input, &bytes).unwrap();
 
-    assert!(matches!(
-        LoftyMetadata.write_copy(&input, &output, &MetadataEdit::default()),
-        Err(MetadataError::Parse(_))
-    ));
+    let artist_output = dir.path().join("artist.mp3");
+    LoftyMetadata
+        .write_copy(
+            &input,
+            &artist_output,
+            &MetadataEdit {
+                tags: vec![set("artist", &["ali, reza"])],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        LoftyMetadata.read(&artist_output).unwrap().tags["artist"],
+        ["ali, reza"]
+    );
+    let artist_bytes = fs::read(artist_output).unwrap();
+    let mut expected_footer = footer;
+    expected_footer[33..63].fill(0);
+    expected_footer[33..42].copy_from_slice(b"ali, reza");
+    assert_eq!(&artist_bytes[artist_bytes.len() - 128..], &expected_footer);
+
     LoftyMetadata
         .write_copy(
             &input,

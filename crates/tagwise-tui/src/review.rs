@@ -687,20 +687,22 @@ fn tag_diff(before: Option<&Tags>, field: &str, values: &[String]) -> String {
     let old = match before {
         Some(tags) => tags
             .get(field)
-            .map_or_else(|| "(unset)".into(), |values| values.join(", ")),
+            .map_or_else(|| "(unset)".into(), |values| display_tag_values(values)),
         None => "(unavailable)".into(),
     };
     let after = if values.is_empty() {
         "(remove)".into()
     } else {
-        values.join(", ")
+        display_tag_values(values)
     };
-    format!(
-        "{}: {} → {}",
-        field.escape_debug(),
-        old.escape_debug(),
-        after.escape_debug()
-    )
+    format!("{}: {old} → {after}", field.escape_debug())
+}
+
+fn display_tag_values(values: &[String]) -> String {
+    match values {
+        [value] => format!("{value:?}"),
+        _ => format!("{values:?}"),
+    }
 }
 
 fn label(kind: &OperationKind) -> &'static str {
@@ -737,6 +739,16 @@ fn edited_kind(kind: &OperationKind, value: &str) -> Result<OperationKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tag_diff_distinguishes_one_value_from_multiple_values() {
+        let before = Tags::from([("artist".into(), vec!["ali, reza".into()])]);
+
+        assert_eq!(
+            tag_diff(Some(&before), "artist", &["ali".into(), "reza".into()]),
+            r#"artist: "ali, reza" → ["ali", "reza"]"#
+        );
+    }
 
     #[test]
     fn review_scope_covers_nested_folders_files_and_all_operations() {
