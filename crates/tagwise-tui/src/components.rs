@@ -1,7 +1,14 @@
 use crossterm::event::KeyCode;
-use ratatui::text::{Line, Span, Text};
+use ratatui::{
+    style::Modifier,
+    text::{Line, Span, Text},
+};
 
-use crate::{list, theme::Theme};
+use crate::{
+    list,
+    shortcuts::{DELETE_WORD, NEXT_WORD, PREVIOUS_WORD},
+    theme::Theme,
+};
 
 pub enum Edit<T> {
     Pending,
@@ -20,33 +27,122 @@ pub enum InputKind {
 pub struct TextInput {
     value: String,
     kind: InputKind,
+    cursor: usize,
 }
 
 impl TextInput {
     pub fn new(value: String, kind: InputKind) -> Self {
-        Self { value, kind }
+        let cursor = value.len();
+        Self {
+            value,
+            kind,
+            cursor,
+        }
     }
 
     pub fn key(&mut self, key: KeyCode) -> Edit<&str> {
         match key {
             KeyCode::Esc => return Edit::Cancel,
             KeyCode::Enter => return Edit::Confirm(&self.value),
-            KeyCode::Char(c) if key != crate::shortcuts::DELETE_WORD && !self.accepts(c) => {}
-            key => edit_text(&mut self.value, key),
+            key => self.edit(key),
         }
         Edit::Pending
+    }
+
+    pub fn value(&self) -> &str {
+        &self.value
+    }
+
+    fn edit(&mut self, key: KeyCode) {
+        match key {
+            KeyCode::Left => {
+                self.cursor = self
+                    .value
+                    .floor_char_boundary(self.cursor.saturating_sub(1))
+            }
+            KeyCode::Right => {
+                self.cursor = self
+                    .value
+                    .ceil_char_boundary((self.cursor + 1).min(self.value.len()))
+            }
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = self.value.len(),
+            KeyCode::Backspace => {
+                let start = self
+                    .value
+                    .floor_char_boundary(self.cursor.saturating_sub(1));
+                self.value.drain(start..self.cursor);
+                self.cursor = start;
+            }
+            KeyCode::Delete => {
+                self.value.clear();
+                self.cursor = 0;
+            }
+            PREVIOUS_WORD => self.cursor = self.previous_word(),
+            NEXT_WORD => {
+                let after = &self.value[self.cursor..];
+                let remaining = after.trim_start_matches(|c: char| !c.is_whitespace());
+                self.cursor = self.value.len() - remaining.trim_start().len();
+            }
+            DELETE_WORD => {
+                let start = self.previous_word();
+                self.value.drain(start..self.cursor);
+                self.cursor = start;
+            }
+            KeyCode::Char(character) if self.accepts(character) => {
+                self.value.insert(self.cursor, character);
+                self.cursor += character.len_utf8();
+            }
+            _ => {}
+        }
+    }
+
+    fn previous_word(&self) -> usize {
+        self.value[..self.cursor]
+            .trim_end()
+            .trim_end_matches(|c: char| !c.is_whitespace())
+            .len()
     }
 
     fn accepts(&self, c: char) -> bool {
         match self.kind {
             InputKind::Text => true,
-            InputKind::Integer => c.is_ascii_digit() || (c == '-' && self.value.is_empty()),
+            InputKind::Integer => {
+                (c.is_ascii_digit() && (self.cursor > 0 || !self.value.starts_with('-')))
+                    || (c == '-' && self.cursor == 0 && !self.value.starts_with('-'))
+            }
             InputKind::Number => c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E'),
         }
     }
 
-    pub fn span(&self, theme: &Theme) -> Span<'static> {
-        Span::styled(format!("{}▏", self.value.escape_debug()), theme.accent)
+    pub fn spans(&self, theme: &Theme) -> [Span<'static>; 4] {
+        let display = Span::raw(self.value.escape_debug().to_string());
+        let cursor: usize = self.value[..self.cursor]
+            .escape_debug()
+            .map(char::len_utf8)
+            .sum();
+        let mut start = 0;
+        for grapheme in display.styled_graphemes(theme.accent) {
+            let end = start + grapheme.symbol.len();
+            if end > cursor {
+                return [
+                    Span::styled(display.content[..start].to_owned(), theme.accent),
+                    Span::styled(
+                        grapheme.symbol.to_owned(),
+                        theme.accent.add_modifier(Modifier::REVERSED),
+                    ),
+                    Span::styled(display.content[end..].to_owned(), theme.accent),
+                    Span::raw(" "),
+                ];
+            }
+            start = end;
+        }
+        [
+            display.style(theme.accent),
+            Span::styled("▏", theme.accent),
+            Span::raw(""),
+            Span::raw(""),
+        ]
     }
 }
 
@@ -125,29 +221,6 @@ pub fn checkbox(checked: bool, label: String, theme: &Theme) -> Span<'static> {
     let marker = if checked { "x" } else { " " };
     let style = if checked { theme.success } else { theme.text };
     Span::styled(format!("[{marker}] {label}"), style)
-}
-
-pub fn edit_text(value: &mut String, key: KeyCode) {
-    match key {
-        KeyCode::Backspace => {
-            value.pop();
-        }
-        KeyCode::Delete => value.clear(),
-        crate::shortcuts::DELETE_WORD => {
-            let without_space = value.trim_end_matches(char::is_whitespace);
-            let remaining = without_space.trim_end_matches(|c: char| !c.is_whitespace());
-            value.truncate(remaining.len());
-        }
-        KeyCode::Char(character) => value.push(character),
-        _ => {}
-    }
-}
-
-pub fn input_line(label: &str, value: &str, theme: &Theme) -> Line<'static> {
-    Line::from(vec![
-        Span::styled(label.to_owned(), theme.accent),
-        Span::styled(value.escape_debug().to_string(), theme.text),
-    ])
 }
 
 pub fn confirmation(prompt: String, detail: Option<&str>, theme: &Theme) -> Text<'static> {
@@ -240,4 +313,43 @@ pub fn progress_meter(ratio: f64, theme: &Theme) -> ratatui::widgets::Gauge<'sta
     ratatui::widgets::Gauge::default()
         .gauge_style(theme.accent)
         .ratio(ratio)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_rendering_keeps_text_and_width_fixed() {
+        let theme = Theme::default();
+        let mut input = TextInput::new("a界e\u{301}\t".into(), InputKind::Text);
+        let at_end = Line::from_iter(input.spans(&theme));
+        for _ in 0..5 {
+            input.key(KeyCode::Left);
+            let spans = input.spans(&theme);
+            assert!(spans[1].style.add_modifier.contains(Modifier::REVERSED));
+            let line = Line::from_iter(spans);
+            assert_eq!(line.width(), at_end.width());
+            assert_eq!(line.to_string(), r"a界e\u{301}\t ");
+        }
+    }
+
+    #[test]
+    fn cursor_moves_and_edits_across_multibyte_characters() {
+        let mut input = TextInput::new("aé界".into(), InputKind::Text);
+        for key in [
+            KeyCode::Left,
+            KeyCode::Backspace,
+            KeyCode::Home,
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Char('é'),
+            KeyCode::End,
+            KeyCode::Right,
+            KeyCode::Char('!'),
+        ] {
+            input.key(key);
+        }
+        assert_eq!(input.value(), "aé界!");
+    }
 }

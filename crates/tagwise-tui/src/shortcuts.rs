@@ -1,8 +1,10 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::time::{Duration, Instant};
 
-// Use a control character to carry Ctrl+W through the existing KeyCode handlers.
+// Carry modified editing keys through the existing KeyCode handlers.
 pub const DELETE_WORD: KeyCode = KeyCode::Char('\u{17}');
+pub const PREVIOUS_WORD: KeyCode = KeyCode::Char('\u{02}');
+pub const NEXT_WORD: KeyCode = KeyCode::Char('\u{06}');
 
 #[derive(Default)]
 pub struct Shortcuts {
@@ -26,6 +28,18 @@ impl Shortcuts {
         {
             self.clear();
             return typing.then_some(DELETE_WORD);
+        }
+
+        if typing && key.modifiers == KeyModifiers::CONTROL {
+            let movement = match key.code {
+                KeyCode::Left => Some(PREVIOUS_WORD),
+                KeyCode::Right => Some(NEXT_WORD),
+                _ => None,
+            };
+            if movement.is_some() {
+                self.clear();
+                return movement;
+            }
         }
 
         let prefix = !typing
@@ -89,6 +103,21 @@ mod tests {
                 Some(KeyCode::Char(character))
             );
         }
+    }
+
+    #[test]
+    fn ctrl_arrows_move_between_words_while_typing() {
+        use crate::components::{InputKind, TextInput};
+
+        let mut shortcuts = Shortcuts::default();
+        let mut input = TextInput::new("one  東京 three".into(), InputKind::Text);
+        for code in [KeyCode::Left, KeyCode::Left, KeyCode::Left, KeyCode::Right] {
+            let event = KeyEvent::new(code, KeyModifiers::CONTROL);
+            assert_eq!(shortcuts.key(event, false, false, false), Some(code));
+            input.key(shortcuts.key(event, true, false, false).unwrap());
+        }
+        input.key(KeyCode::Char('!'));
+        assert_eq!(input.value(), "one  !東京 three");
     }
 
     #[test]

@@ -237,7 +237,7 @@ impl Config {
                     lines.push(theme.list_row(
                         0,
                         true,
-                        [Span::raw(format!("{label}: ")), input.span(theme)],
+                        std::iter::once(Span::raw(format!("{label}: "))).chain(input.spans(theme)),
                     ));
                     continue;
                 }

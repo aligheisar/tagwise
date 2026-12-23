@@ -1,3 +1,4 @@
+use crate::components::{InputKind, TextInput};
 use std::{
     collections::HashMap,
     fs,
@@ -23,7 +24,7 @@ pub struct Welcome {
     selected: Option<String>,
     unavailable: HashMap<String, &'static str>,
     cursor: usize,
-    input: Option<String>,
+    input: Option<TextInput>,
     message: String,
     startup: Option<String>,
     removing: bool,
@@ -109,18 +110,21 @@ impl Welcome {
                     self.input = None;
                     self.message.clear();
                 }
-                KeyCode::Backspace | KeyCode::Char(_) => crate::components::edit_text(input, key),
+                KeyCode::Delete => {}
                 KeyCode::Tab => {
-                    if let Some(path) = completions(input).first() {
-                        *input = format!("{path}{}", std::path::MAIN_SEPARATOR);
+                    if let Some(path) = completions(input.value()).first() {
+                        *input = TextInput::new(
+                            format!("{path}{}", std::path::MAIN_SEPARATOR),
+                            InputKind::Text,
+                        );
                     }
                 }
                 KeyCode::Enter => {
-                    let typed = expand_home(input);
-                    let path = if typed.is_dir() || input.is_empty() {
+                    let typed = expand_home(input.value());
+                    let path = if typed.is_dir() || input.value().is_empty() {
                         typed
                     } else {
-                        match completions(input).as_slice() {
+                        match completions(input.value()).as_slice() {
                             [only] => PathBuf::from(only),
                             _ => typed,
                         }
@@ -138,7 +142,9 @@ impl Welcome {
                         Err(error) => self.message = format!("Could not open folder: {error}"),
                     }
                 }
-                _ => {}
+                _ => {
+                    input.key(key);
+                }
             }
             return Action::Stay;
         }
@@ -157,7 +163,7 @@ impl Welcome {
                 }
             }
             KeyCode::Tab | KeyCode::Char('a') => {
-                self.input = Some(String::new());
+                self.input = Some(TextInput::new(String::new(), InputKind::Text));
                 self.message.clear();
             }
 
@@ -238,23 +244,26 @@ impl Welcome {
         }
         let mut lines = vec![Line::styled("TagWise · Welcome", theme.heading)];
         if let Some(input) = &self.input {
-            lines.push(crate::components::input_line(
-                "Library folder: ",
-                input,
-                theme,
+            lines.push(Line::from_iter(
+                std::iter::once(Span::styled("Library folder: ", theme.accent))
+                    .chain(input.spans(theme)),
             ));
-            lines.extend(completions(input).into_iter().take(4).enumerate().map(
-                |(index, path)| {
-                    Line::styled(
-                        format!(
-                            "{} {}",
-                            if index == 0 { "Tab →" } else { "     " },
-                            path.escape_debug()
-                        ),
-                        theme.muted,
-                    )
-                },
-            ));
+            lines.extend(
+                completions(input.value())
+                    .into_iter()
+                    .take(4)
+                    .enumerate()
+                    .map(|(index, path)| {
+                        Line::styled(
+                            format!(
+                                "{} {}",
+                                if index == 0 { "Tab →" } else { "     " },
+                                path.escape_debug()
+                            ),
+                            theme.muted,
+                        )
+                    }),
+            );
         }
         if !self.message.is_empty() {
             lines.push(crate::components::Status::Muted.line(self.message.clone(), theme));
@@ -400,7 +409,7 @@ mod tests {
 
         screen.key(KeyCode::Tab, &mut conn);
         screen.key(KeyCode::Enter, &mut conn);
-        assert_eq!(screen.input.as_deref(), Some(""));
+        assert_eq!(screen.input.as_ref().map(TextInput::value), Some(""));
         assert!(screen.message.contains("Could not open folder"));
         assert!(matches!(screen.key(KeyCode::Esc, &mut conn), Action::Stay));
         assert!(screen.input.is_none());
