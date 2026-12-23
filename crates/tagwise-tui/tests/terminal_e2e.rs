@@ -438,12 +438,11 @@ fn keeps_confirmed_arguments_when_reopening_a_step() {
             ("Typed Producer", b"\r j\r9\r"),
             ("constraints", b"\x7f3\rj j\rMix\r"),
             ("prefix: Mix", b"\r"),
-            ("Mix▏", b"extra"),
-            ("a▏", b"\x1b"),
+            ("Mix▏", b"extraq"),
+            ("q▏", b"\x1b"),
             ("prefix: Mix", b"\x1b"),
             ("Enter Configure", b"\r"),
-            ("Mix", b"\x1b"),
-            ("Enter Configure", b"q"),
+            ("Mix", b"q"),
         ],
     );
 }
@@ -533,7 +532,8 @@ fn main() {{
         &[
             ("\x1b[?25l", b"\rvv"),
             ("Rejected", b"jj"),
-            ("edited.mp3", b"q"),
+            ("edited.mp3", b"e"),
+            ("Destination", b"q"),
         ],
     );
     let screen = String::from_utf8_lossy(&output);

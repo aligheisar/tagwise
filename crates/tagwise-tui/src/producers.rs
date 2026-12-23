@@ -1,3 +1,4 @@
+use crate::components::{InputKind, TextInput};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -17,7 +18,7 @@ use crate::{
 };
 
 pub struct Producers {
-    input: Option<String>,
+    input: Option<TextInput>,
     config: Option<Config>,
     removing: Option<String>,
     worker: Option<JoinHandle<Result<Registry>>>,
@@ -81,7 +82,7 @@ impl Producers {
     }
 
     pub fn begin_install(&mut self) {
-        self.input = Some(String::new());
+        self.input = Some(TextInput::new(String::new(), InputKind::Text));
         self.message = None;
     }
 
@@ -217,12 +218,14 @@ impl Producers {
                 self.input = None;
                 self.message = None;
             }
-            KeyCode::Backspace | KeyCode::Char(_) => crate::components::edit_text(value, key),
-            KeyCode::Enter => match plugins.manager.install(Path::new(value.trim())) {
+            KeyCode::Delete => {}
+            KeyCode::Enter => match plugins.manager.install(Path::new(value.value().trim())) {
                 Ok(()) => self.refresh(plugins),
                 Err(error) => self.message = Some(error.to_string()),
             },
-            _ => {}
+            _ => {
+                value.key(key);
+            }
         }
     }
 
@@ -323,12 +326,8 @@ impl Producers {
         }
         if let Some(value) = &self.input {
             let mut lines: Vec<Line> = lines.into_iter().map(Line::raw).collect();
-            lines.push(crate::components::input_line(
-                "Cargo project directory",
-                "",
-                theme,
-            ));
-            lines.push(crate::components::input_line("", value, theme));
+            lines.push(Line::styled("Cargo project directory", theme.accent));
+            lines.push(Line::from_iter(value.spans(theme)));
             return Text::from(lines);
         }
         if let Some(diagnostic) = self.registry.diagnostics.first() {
