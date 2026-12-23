@@ -108,7 +108,7 @@ fn run() -> Result<()> {
                 review.update(&plugins.conn);
             }
             if let Some(producers) = &mut producers {
-                producers.update(&plugins.conn);
+                producers.update(&plugins);
             }
             if let Some(scan) = &mut scan {
                 scan.update();
@@ -322,24 +322,24 @@ fn run() -> Result<()> {
                         KeyCode::Char('q') if !screen.typing() => break,
                         key if screen.editing() => screen.edit(key, &mut plugins),
                         KeyCode::Esc | KeyCode::Char('b') => cached_producers = producers.take(),
-                        KeyCode::Char('i') => screen.begin_install(),
+                        KeyCode::Char('n') => screen.begin_create(),
                         KeyCode::Delete => screen.remove_step(),
                         KeyCode::Char('x' | 'X') => {
-                            match (
-                                welcome.active_library(),
-                                screen.proposal_source(key.code == KeyCode::Char('X')),
-                            ) {
-                                (Some(library), Ok((registry, steps))) => {
-                                    review = Some(review::Review::generate(
-                                        plugins.database.clone(),
-                                        library.id.clone(),
-                                        registry,
-                                        steps,
-                                    ));
+                            if let Some(library) = welcome.active_library() {
+                                match screen.proposal_source(key.code == KeyCode::Char('X')) {
+                                    Ok(Some((registry, steps))) => {
+                                        review = Some(review::Review::generate(
+                                            plugins.database.clone(),
+                                            library.id.clone(),
+                                            registry,
+                                            steps,
+                                        ));
+                                    }
+                                    Ok(None) => {}
+                                    Err(error) => screen.show_message(&error.to_string()),
                                 }
-                                (None, _) => screen
-                                    .show_message("Open a library before generating proposals"),
-                                (_, Err(error)) => screen.show_message(&error.to_string()),
+                            } else {
+                                screen.show_message("Open a library before generating proposals");
                             }
                         }
                         KeyCode::Char('a') => screen.begin_picker(),

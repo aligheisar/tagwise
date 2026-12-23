@@ -3,6 +3,9 @@ name = "tagwise-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Core types for TagWise audio metadata and operations"
+repository = "https://github.com/aligheisar/tagwise"
+readme = "README.md"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

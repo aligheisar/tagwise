@@ -1,6 +1,5 @@
-use crate::components::{InputKind, TextInput};
 use std::{
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::Arc,
     thread::{self, JoinHandle},
 };
@@ -9,7 +8,8 @@ use anyhow::Result;
 use crossterm::event::KeyCode;
 use ratatui::text::{Line, Span, Text};
 use rusqlite::Connection;
-use tagwise_producer_manager::{ProducerManager, ProducerStep, Registry};
+use tagwise_core::{ArgumentKind, ArgumentValue, ProducerArgument};
+use tagwise_producer_manager::{ProducerManager, ProducerMetadata, ProducerStep, Registry};
 
 use crate::{
     plugins::Plugins,
@@ -18,9 +18,10 @@ use crate::{
 };
 
 pub struct Producers {
-    input: Option<TextInput>,
     config: Option<Config>,
     removing: Option<String>,
+    creation: Option<Config>,
+    creating: Option<JoinHandle<Result<()>>>,
     worker: Option<JoinHandle<Result<Registry>>>,
     registry: Arc<Registry>,
     ids: Vec<String>,
@@ -52,9 +53,10 @@ impl Producers {
             Err(error) => (None, Some(error.to_string())),
         };
         Self {
-            input: None,
             config: None,
             removing: None,
+            creation: None,
+            creating: None,
             worker,
             registry: Arc::new(Registry::default()),
             ids: Vec::new(),
@@ -67,23 +69,51 @@ impl Producers {
     }
 
     pub fn editing(&self) -> bool {
-        self.input.is_some()
-            || self.config.is_some()
+        self.config.is_some()
+            || self.creation.is_some()
             || self.removing.is_some()
             || self.picker.is_some()
     }
 
     pub fn typing(&self) -> bool {
-        self.input.is_some() || self.config.as_ref().is_some_and(Config::typing)
+        self.config.as_ref().is_some_and(Config::typing)
+            || self.creation.as_ref().is_some_and(Config::typing)
     }
 
     pub fn can_remove(&self) -> bool {
-        !self.editing() || (self.picker.is_some() && self.removing.is_none())
+        !self.editing()
+            || (self.picker.is_some() && self.removing.is_none() && self.creation.is_none())
     }
 
-    pub fn begin_install(&mut self) {
-        self.input = Some(TextInput::new(String::new(), InputKind::Text));
-        self.message = None;
+    pub fn begin_create(&mut self) {
+        let fields = [
+            ("Name", "Cargo package and directory name", true),
+            ("ID", "Unique producer ID. Defaults to Name", false),
+            ("Title", "Display title. Defaults to Name", false),
+            ("Description", "Description shown in the inspector", false),
+            ("Version", "Cargo package version. Defaults to 0.1.0", false),
+            ("Tags", "Comma-separated category tags", false),
+            (
+                "Local SDK override",
+                "Leave blank to download from crates.io",
+                false,
+            ),
+        ]
+        .into_iter()
+        .map(|(name, description, required)| ProducerArgument {
+            name: name.into(),
+            description: description.into(),
+            required,
+            kind: ArgumentKind::String { choices: None },
+            value: None,
+        })
+        .collect();
+        self.creation = Some(Config::new(
+            String::new(),
+            "Create custom producer".into(),
+            fields,
+            Default::default(),
+        ));
     }
 
     pub fn begin_picker(&mut self) {
@@ -138,23 +168,73 @@ impl Producers {
     }
 
     pub fn configuring(&self) -> bool {
-        self.config.is_some()
+        self.config.is_some() || self.creation.is_some()
     }
 
     pub fn edit_shortcuts(&self) -> &'static str {
         if self.removing.is_some() {
             return "Enter Remove producer  ·  Esc Cancel";
         }
-        if self.picker.is_some() {
-            return "↑↓ j/k Move  ·  Enter Add  ·  dd/Delete Uninstall  ·  Esc Back";
+        if let Some(form) = &self.creation {
+            return if form.editing() {
+                form.shortcuts()
+            } else {
+                "↑↓ j/k Move  ·  Enter Edit  ·  s Create  ·  Esc Cancel"
+            };
         }
-        self.config.as_ref().map_or(
-            "Enter Install  ·  Ctrl+W Delete word  ·  Esc Cancel",
-            Config::shortcuts,
-        )
+        if self.picker.is_some() {
+            return "↑↓ j/k Move  ·  Enter Add  ·  n Create  ·  dd/Delete Remove  ·  Esc Back";
+        }
+        self.config.as_ref().map_or("", Config::shortcuts)
     }
 
     pub fn edit(&mut self, key: KeyCode, plugins: &mut Plugins) {
+        if let Some(form) = &mut self.creation {
+            match key {
+                KeyCode::Esc if !form.editing() => self.creation = None,
+                KeyCode::Char('s') if !form.editing() => {
+                    let field = |key| match form.values.get(key) {
+                        Some(ArgumentValue::String(value)) => value.trim(),
+                        _ => "",
+                    };
+                    let fallback = |key, default| {
+                        let value = field(key);
+                        if value.is_empty() { default } else { value }
+                    };
+                    let name = field("Name");
+                    let sdk = field("Local SDK override");
+                    let sdk = (!sdk.is_empty()).then(|| PathBuf::from(sdk));
+                    let metadata = ProducerMetadata {
+                        id: fallback("ID", name).into(),
+                        name: name.into(),
+                        title: fallback("Title", name).into(),
+                        description: field("Description").into(),
+                        version: fallback("Version", "0.1.0").into(),
+                        tags: field("Tags")
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|tag| !tag.is_empty())
+                            .map(str::to_owned)
+                            .collect(),
+                        arguments: Vec::new(),
+                    };
+                    if self.registry.producers.contains_key(&metadata.id) {
+                        form.error = Some(format!("Producer ID {:?} already exists", metadata.id));
+                    } else {
+                        let manager = plugins.manager.clone();
+                        match thread::Builder::new()
+                            .name("tagwise-create-producer".into())
+                            .spawn(move || manager.create_project(&metadata, sdk.as_deref()))
+                        {
+                            Ok(worker) => self.creating = Some(worker),
+                            Err(error) => form.error = Some(error.to_string()),
+                        }
+                    }
+                }
+                _ => form.key(key),
+            }
+            return;
+        }
         if let Some(id) = &self.removing {
             match key {
                 KeyCode::Esc => self.removing = None,
@@ -199,6 +279,7 @@ impl Producers {
                         self.show_message(&error.to_string());
                     }
                 }
+                KeyCode::Char('n') => self.begin_create(),
                 KeyCode::Delete => {
                     if let Some(id) = self.ids.get(cursor) {
                         if self.registry.removable(id) {
@@ -210,35 +291,55 @@ impl Producers {
                 }
                 _ => self.picker = Some(destination(cursor, self.ids.len(), key)),
             }
-            return;
-        }
-        let Some(value) = &mut self.input else { return };
-        match key {
-            KeyCode::Esc => {
-                self.input = None;
-                self.message = None;
-            }
-            KeyCode::Delete => {}
-            KeyCode::Enter => match plugins.manager.install(Path::new(value.value().trim())) {
-                Ok(()) => self.refresh(plugins),
-                Err(error) => self.message = Some(error.to_string()),
-            },
-            _ => {
-                value.key(key);
-            }
         }
     }
 
-    pub fn proposal_source(&self, selected: bool) -> Result<(Arc<Registry>, Vec<ProducerStep>)> {
+    fn missing_required_argument<'a>(&'a self, step: &ProducerStep) -> Option<&'a str> {
+        self.registry
+            .producers
+            .get(&step.producer_id)?
+            .metadata()
+            .arguments
+            .iter()
+            .find(|field| {
+                field.required
+                    && match step.arguments.get(&field.name).or(field.value.as_ref()) {
+                        None => true,
+                        Some(ArgumentValue::String(value)) => value.trim().is_empty(),
+                        Some(ArgumentValue::MultiSelect(values)) => values.is_empty(),
+                        _ => false,
+                    }
+            })
+            .map(|field| field.name.as_str())
+    }
+
+    pub fn proposal_source(
+        &mut self,
+        selected: bool,
+    ) -> Result<Option<(Arc<Registry>, Vec<ProducerStep>)>> {
+        let start = if selected { self.cursor } else { 0 };
         let steps = if selected {
-            self.steps.get(self.cursor).cloned().into_iter().collect()
+            self.steps
+                .get(self.cursor)
+                .map_or(&[][..], std::slice::from_ref)
         } else {
-            self.steps.clone()
+            &self.steps
         };
         if steps.is_empty() {
             anyhow::bail!("Add a producer before generating proposals");
         }
-        Ok((Arc::clone(&self.registry), steps))
+        if let Some((index, name)) = steps.iter().enumerate().find_map(|(index, step)| {
+            self.missing_required_argument(step)
+                .map(|name| (index, name.to_owned()))
+        }) {
+            self.cursor = start + index;
+            self.begin_arguments();
+            if let Some(config) = &mut self.config {
+                config.focus_required(&name);
+            }
+            return Ok(None);
+        }
+        Ok(Some((Arc::clone(&self.registry), steps.to_vec())))
     }
 
     pub fn show_message(&mut self, message: &str) {
@@ -249,15 +350,38 @@ impl Producers {
         let mut refreshed = Self::start(plugins.manager.clone(), plugins.database.clone());
         refreshed.steps = std::mem::take(&mut self.steps);
         refreshed.cursor = self.cursor;
+        refreshed.picker = self.picker;
         refreshed.undo = std::mem::take(&mut self.undo);
         *self = refreshed;
     }
 
     pub fn loading(&self) -> bool {
-        self.worker.is_some()
+        self.worker.is_some() || self.creating.is_some()
     }
 
-    pub fn update(&mut self, conn: &Connection) {
+    pub fn update(&mut self, plugins: &Plugins) {
+        if self
+            .creating
+            .as_ref()
+            .is_some_and(|worker| worker.is_finished())
+        {
+            match self.creating.take().unwrap().join() {
+                Ok(Ok(())) => {
+                    self.refresh(plugins);
+                    self.show_message("Custom producer project created");
+                }
+                result => {
+                    let message = match result {
+                        Ok(Err(error)) => error.to_string(),
+                        _ => "Producer creation stopped unexpectedly".into(),
+                    };
+                    if let Some(form) = &mut self.creation {
+                        form.error = Some(message);
+                    }
+                }
+            }
+        }
+        let conn = &plugins.conn;
         if self
             .worker
             .as_ref()
@@ -268,6 +392,9 @@ impl Producers {
                     match registry.ordered_ids(conn) {
                         Ok(ids) => {
                             self.ids = ids;
+                            if let Some(cursor) = &mut self.picker {
+                                *cursor = (*cursor).min(self.ids.len().saturating_sub(1));
+                            }
                         }
                         Err(error) => self.message = Some(error.to_string()),
                     }
@@ -307,10 +434,13 @@ impl Producers {
     }
 
     pub fn view(&self, height: u16, theme: &crate::theme::Theme) -> Text<'static> {
+        if self.creating.is_some() {
+            return Text::from("Creating custom producer…");
+        }
         if self.loading() {
             return Text::from("Discovering producers…");
         }
-        if let Some(config) = &self.config {
+        if let Some(config) = self.creation.as_ref().or(self.config.as_ref()) {
             return config.view(height, theme);
         }
         let mut lines = Vec::new();
@@ -319,16 +449,14 @@ impl Producers {
         }
         if let Some(id) = &self.removing {
             return crate::components::confirmation(
-                format!("Remove {}?", id.escape_debug()),
+                format!(
+                    "Remove {} ({})?",
+                    self.registry.producers[id].metadata().title.escape_debug(),
+                    id.escape_debug()
+                ),
                 None,
                 theme,
             );
-        }
-        if let Some(value) = &self.input {
-            let mut lines: Vec<Line> = lines.into_iter().map(Line::raw).collect();
-            lines.push(Line::styled("Cargo project directory", theme.accent));
-            lines.push(Line::from_iter(value.spans(theme)));
-            return Text::from(lines);
         }
         if let Some(diagnostic) = self.registry.diagnostics.first() {
             lines.push(format!("{} unavailable", self.registry.diagnostics.len()));
@@ -341,19 +469,14 @@ impl Producers {
                 lines.push(crate::components::Status::Muted.line("No producers available", theme));
             }
             for (index, id) in crate::list::visible(&self.ids, cursor, count) {
-                lines.push(
-                    theme.list_row(
-                        0,
-                        index == cursor,
-                        [Span::raw(
-                            self.registry.producers[id]
-                                .metadata()
-                                .title
-                                .escape_debug()
-                                .to_string(),
-                        )],
-                    ),
-                );
+                let title = &self.registry.producers[id].metadata().title;
+                lines.push(self.producer_row(
+                    id,
+                    title.escape_debug().to_string(),
+                    index == cursor,
+                    false,
+                    theme,
+                ));
             }
         } else {
             if self.steps.is_empty() {
@@ -368,22 +491,38 @@ impl Producers {
                     .get(&step.producer_id)
                     .map(|producer| producer.metadata().title.as_str())
                     .unwrap_or(&step.producer_id);
-                lines.push(theme.list_row(
-                    0,
+                lines.push(self.producer_row(
+                    &step.producer_id,
+                    format!("{:>2}. {}", index + 1, title.escape_debug()),
                     index == self.cursor,
-                    [Span::raw(format!(
-                        "{:>2}. {}",
-                        index + 1,
-                        title.escape_debug()
-                    ))],
+                    self.missing_required_argument(step).is_some(),
+                    theme,
                 ));
             }
         }
         Text::from(lines)
     }
 
+    fn producer_row(
+        &self,
+        id: &str,
+        label: String,
+        selected: bool,
+        missing_required: bool,
+        theme: &crate::theme::Theme,
+    ) -> Line<'static> {
+        let mut spans = vec![Span::raw(label)];
+        if self.registry.producers.contains_key(id) && !self.registry.removable(id) {
+            spans.push(Span::styled("  [Built-in]", theme.accent));
+        }
+        if missing_required {
+            spans.push(Span::styled("  [Missing args]", theme.warning));
+        }
+        theme.list_row(0, selected, spans)
+    }
+
     pub fn inspector(&self) -> Text<'static> {
-        if let Some(config) = &self.config {
+        if let Some(config) = self.creation.as_ref().or(self.config.as_ref()) {
             return config.inspector();
         }
         let step = self

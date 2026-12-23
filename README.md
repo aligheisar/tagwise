@@ -57,10 +57,18 @@ producer. Producers with arguments open their configuration page. You can add th
 times and give each step its own arguments.
 
 Use `↑`/`↓` or `j`/`k` to browse steps, uppercase `J`/`K` to reorder them,
-`Enter` to reopen configuration, and `Delete` to remove a step. Use `i` to install
-a local Cargo project, `Delete` inside the picker to uninstall a producer, or
-`r` to refresh discovery. Press `Esc` or `b` to go back. Tagwise keeps the
-step list for the current session.
+`Enter` to reopen configuration, and `Delete` to remove a step. Use `r` to
+refresh discovery. In the picker, press `Delete` on a custom producer, then
+`Enter` to confirm removal or `Esc` to cancel.
+Press `Esc` or `b` to go back. Tagwise keeps the step list for the current session.
+
+Press `n` from the step list or picker to create a custom producer. Edit the
+metadata fields and press `s`. With Rust and Cargo installed, Cargo fetches the
+matching `tagwise-sdk` release from crates.io into its local cache. The optional
+**Local SDK override** can point to `crates/tagwise-sdk` in a checkout when
+developing against unreleased code. TagWise saves the project in the user
+plugin directory and discovers it automatically. Edit the generated
+`src/main.rs` to define arguments and produce proposals.
 
 In producer configuration, use `Enter` or `Space` to edit a field and
 `←`/`→` to cycle a toggle or choice. Press `d` to restore a field's default
@@ -115,7 +123,7 @@ The Rust TUI writes its log to
 | --- | --- | --- |
 | `TAGWISE_DATA_DIR` | `${XDG_DATA_HOME:-~/.local/share}/tagwise` | Directory containing `tagwise.sqlite3` and the plugin build cache. |
 | `TAGWISE_CONFIG_DIR` | `${XDG_CONFIG_HOME:-~/.config}/tagwise` | Base configuration directory. |
-| `TAGWISE_PLUGIN_DIR` | `plugins` under the configuration directory | Installed Cargo producer projects. |
+| `TAGWISE_PLUGIN_DIR` | `plugins` under the configuration directory | Custom Cargo producer projects. |
 | `TAGWISE_FILESYSTEM_CONCURRENCY` | `8` | Maximum concurrent metadata reads during scans (1–256). |
 | `TAGWISE_TAG_WRITE_CONCURRENCY` | `8` | Maximum parallel tag writes within a batch (1–256). |
 | `TAGWISE_TAG_WRITE_BATCH_SIZE` | `128` | Maximum number of tag writes per batch (1–4096). |

@@ -612,37 +612,6 @@ impl ProducerManager {
         registry
     }
 
-    /// Install a standalone Cargo project from a local directory.
-    pub fn install(&self, source: &Path) -> Result<()> {
-        let source = source.canonicalize()?;
-        if !source.join("Cargo.toml").is_file() {
-            return Err(anyhow!("select a directory containing Cargo.toml"));
-        }
-        let name = source
-            .file_name()
-            .ok_or_else(|| anyhow!("plugin directory has no name"))?;
-        fs::create_dir_all(&self.installed)?;
-        let installed = self.installed.canonicalize()?;
-        if installed.starts_with(&source) {
-            return Err(anyhow!("plugin source contains the installation directory"));
-        }
-        let destination = installed.join(name);
-        if destination.exists() {
-            return Err(anyhow!("{} already exists", destination.display()));
-        }
-        let staging = tempfile::tempdir_in(&installed)?;
-        let project = staging.path().join("project");
-        fs::create_dir(&project)?;
-        visit_files(&source, &mut |path| {
-            let output = project.join(path.strip_prefix(&source).expect("path under source"));
-            fs::create_dir_all(output.parent().expect("file has a parent"))?;
-            fs::copy(path, output)?;
-            Ok(())
-        })?;
-        fs::rename(project, destination)?;
-        Ok(())
-    }
-
     fn load(&self, project: &Path) -> Result<ProducerRunner> {
         let manifest = project.canonicalize()?.join("Cargo.toml");
         let project = manifest.parent().unwrap();
@@ -917,7 +886,7 @@ fn cargo_messages(stdout: &[u8]) -> impl Iterator<Item = serde_json::Value> + '_
         .filter_map(|line| serde_json::from_slice(line).ok())
 }
 
-fn checked(command: &mut Command, label: &str) -> Result<Output> {
+pub(crate) fn checked(command: &mut Command, label: &str) -> Result<Output> {
     let output = command
         .stdin(Stdio::null())
         .output()

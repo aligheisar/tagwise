@@ -195,25 +195,16 @@ fn exits_on_escape_and_restores_terminal() {
 }
 
 #[test]
-fn installs_a_project_and_shows_its_manifest_error() {
-    let source = tempfile::tempdir().unwrap();
-    let project = source.path().join("bad-plugin");
-    std::fs::create_dir(&project).unwrap();
-    std::fs::write(project.join("Cargo.toml"), "invalid manifest").unwrap();
+fn discovers_a_custom_project_and_shows_its_manifest_error() {
     let data = tempfile::tempdir().unwrap();
-    let keys = format!("i{}\r", project.display());
-    let output = run_terminal_steps(
+    let project = data.path().join("plugins/bad-plugin");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("Cargo.toml"), "invalid manifest").unwrap();
+    run_terminal_steps(
         data.path(),
         None,
-        &[
-            ("\x1b[?25l", b"p"),
-            ("Press a to add a producer", keys.as_bytes()),
-            ("Cargo.toml:1", b"q"),
-        ],
+        &[("\x1b[?25l", b"p"), ("Cargo.toml:1", b"q")],
     );
-    assert!(data.path().join("plugins/bad-plugin/Cargo.toml").is_file());
-    let screen = String::from_utf8_lossy(&output);
-    assert!(screen.contains("Cargo.toml:1"), "{screen:?}");
 }
 
 #[test]
@@ -443,6 +434,36 @@ fn keeps_confirmed_arguments_when_reopening_a_step() {
             ("prefix: Mix", b"\x1b"),
             ("Enter Configure", b"\r"),
             ("Mix", b"q"),
+        ],
+    );
+}
+
+#[test]
+fn redirects_runs_to_missing_required_arguments() {
+    let data = tempfile::tempdir().unwrap();
+    let library = data.path().join("music");
+    std::fs::create_dir(&library).unwrap();
+    producer_project(
+        data.path(),
+        "required-argument",
+        "Required Argument Producer",
+        serde_json::json!([
+            {"name":"optional","description":"Optional text","required":false,"kind":{"type":"string","choices":null},"value":null},
+            {"name":"artist","description":"Artist name","required":true,"kind":{"type":"string","choices":null},"value":null}
+        ]),
+    );
+    run_from_overview(
+        data.path(),
+        &library,
+        &[
+            ("Browse", b"p"),
+            ("Press a to add a producer", b"a"),
+            ("Required Argument Producer", b"\r"),
+            ("artist*", b"\x1b"),
+            ("[Missing args]", b"x"),
+            ("Required argument", b"\rExample Artist\r"),
+            ("Example Artist", b"\x1b"),
+            ("Enter Configure", b"q"),
         ],
     );
 }

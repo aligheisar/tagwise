@@ -3,8 +3,15 @@
 A producer is a standalone executable. Define metadata and implement
 `tagwise_sdk::Producer`, then call `tagwise_sdk::serve` from `main`.
 
-Add the SDK to your binary's Cargo manifest. For local development, point the
-dependency at your TagWise checkout.
+Add the SDK to your binary's Cargo manifest. Cargo downloads it from crates.io
+and caches it locally.
+
+```toml
+[dependencies]
+tagwise-sdk = "=0.1.1"
+```
+
+To use an unpublished SDK from a local checkout, specify its crate directory.
 
 ```toml
 [dependencies]
@@ -27,14 +34,13 @@ schema, and `run` with a registered, synchronized library and a unique batch ID.
 The caller registers the producer ID for persistence and uses TagWise's
 normal review and execution flow when loading executables directly.
 
-## Install and manage producers
+## Manage producers
 
-Start TagWise with `cargo run -p tagwise-tui`. Press `i` and enter the path
-to a standalone Cargo project to copy it into the plugin directory. You can
-also place the project there manually. Each project needs a `Cargo.toml` and
-one binary, or a `package.default-run` when it has multiple binaries. After
-copying, any relative path dependencies must still resolve. Keep a
-`Cargo.lock` with the project to pin dependencies.
+Press `n` in the Producers screen to create a project in the user plugin
+directory, or place a standalone Cargo project there and press `r` to
+discover it. Each project needs a `Cargo.toml` and one binary, or a
+`package.default-run` when it has multiple binaries. Keep a `Cargo.lock`
+with the project to pin dependencies.
 
 ### Create a producer in your config directory
 
@@ -173,3 +179,20 @@ title. Ordered preview supports file tag and path changes. It creates no review
 batch and writes no media. Use `run-producer` to prepare a review batch for
 an individual producer. Destination conflicts and expected file state are
 checked through the regular proposal and operation flow.
+
+## Publish the SDK
+
+The SDK depends on two TagWise crates. Package and verify them together with
+`cargo package -p tagwise-core -p tagwise-plugin-protocol -p tagwise-sdk`.
+Publish in dependency order and let each release appear in the crates.io index
+before publishing the next.
+
+```sh
+cargo publish -p tagwise-core
+cargo publish -p tagwise-plugin-protocol
+cargo publish -p tagwise-sdk
+```
+
+Publish the matching SDK before distributing a TagWise binary that scaffolds
+projects against it. When releasing a new workspace version, update the
+registry version requirements in the protocol and SDK manifests.
