@@ -171,10 +171,10 @@ impl Producers {
                     self.message = None;
                 }
                 KeyCode::Enter => {
-                    if let Some(id) = self.ids.get(cursor).cloned() {
-                        if let Err(error) = self.add_step(&plugins.conn, id) {
-                            self.show_message(&error.to_string());
-                        }
+                    if let Some(id) = self.ids.get(cursor).cloned()
+                        && let Err(error) = self.add_step(&plugins.conn, id)
+                    {
+                        self.show_message(&error.to_string());
                     }
                 }
                 KeyCode::Delete => {
