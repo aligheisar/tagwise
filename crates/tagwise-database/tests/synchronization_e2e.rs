@@ -1,0 +1,294 @@
+use tagwise_database::{LibraryService, SyncEvent, synchronize};
+use tagwise_metadata::LoftyMetadata;
+
+#[test]
+fn indexes_refreshes_and_preserves_state_on_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("index.sqlite");
+    let music = dir.path().join("music");
+    std::fs::create_dir(&music).unwrap();
+    let fixture = include_bytes!("../../tagwise-metadata/tests/fixtures/silence.mp3");
+    std::fs::write(music.join("a.mp3"), fixture).unwrap();
+    let mut conn = tagwise_database::open(&db).unwrap();
+    LibraryService::new(&mut conn)
+        .register("one", "One", &music, "now")
+        .unwrap();
+    let mut events = Vec::new();
+    synchronize(&mut conn, "one", &LoftyMetadata, |e| events.push(e)).unwrap();
+    assert!(matches!(
+        events.last(),
+        Some(SyncEvent::Finished { indexed: 1, .. })
+    ));
+    events.clear();
+    synchronize(&mut conn, "one", &LoftyMetadata, |e| events.push(e)).unwrap();
+    assert!(matches!(
+        events.last(),
+        Some(SyncEvent::Finished { unchanged: 1, .. })
+    ));
+    std::fs::write(music.join("bad.mp3"), b"not audio").unwrap();
+    std::fs::remove_file(music.join("a.mp3")).unwrap();
+    assert!(synchronize(&mut conn, "one", &LoftyMetadata, |_| {}).is_err());
+    let missing: bool = conn
+        .query_row(
+            "SELECT missing FROM files WHERE library_id='one'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!missing);
+    std::fs::remove_file(music.join("bad.mp3")).unwrap();
+    synchronize(&mut conn, "one", &LoftyMetadata, |_| {}).unwrap();
+    drop(conn);
+    let conn = tagwise_database::open(&db).unwrap();
+    let missing: bool = conn
+        .query_row(
+            "SELECT missing FROM files WHERE library_id='one'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(missing);
+    drop(conn);
+    std::fs::write(music.join("a.mp3"), fixture).unwrap();
+    std::fs::write(music.join("new.mp3"), fixture).unwrap();
+    let mut conn = tagwise_database::open(&db).unwrap();
+    synchronize(&mut conn, "one", &LoftyMetadata, |_| {}).unwrap();
+    let files = tagwise_database::indexed_files(&conn, "one").unwrap();
+    assert_eq!(files.len(), 2);
+    assert!(files.iter().all(|file| !file.missing));
+}
+
+#[test]
+fn changed_files_and_libraries_are_isolated_and_history_is_retained() {
+    use tagwise_metadata::{MetadataEdit, MetadataStore, TagEdit};
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("a");
+    let b = tmp.path().join("b");
+    std::fs::create_dir(&a).unwrap();
+    std::fs::create_dir(&b).unwrap();
+    let original = include_bytes!("../../tagwise-metadata/tests/fixtures/silence.mp3");
+    std::fs::write(a.join("song.mp3"), original).unwrap();
+    std::fs::write(b.join("song.mp3"), original).unwrap();
+    let mut conn = tagwise_database::open_in_memory().unwrap();
+    for (id, root) in [("a", &a), ("b", &b)] {
+        LibraryService::new(&mut conn)
+            .register(id, id, root, "now")
+            .unwrap();
+        synchronize(&mut conn, id, &LoftyMetadata, |_| {}).unwrap();
+    }
+    let a_before = tagwise_database::indexed_files(&conn, "a")
+        .unwrap()
+        .remove(0);
+    let b_before = tagwise_database::indexed_files(&conn, "b")
+        .unwrap()
+        .remove(0);
+    assert_ne!(a_before.id, b_before.id);
+    assert!(
+        a_before
+            .state
+            .content_hash
+            .as_deref()
+            .unwrap()
+            .starts_with("sha256:")
+    );
+    conn.execute("INSERT INTO operation_batches(id,library_id,state,created_at) VALUES ('batch','a','done','now')", []).unwrap();
+    conn.execute("INSERT INTO operations(id,batch_id,file_id,operation_json,review_status,execution_status) VALUES ('op','batch',?1,'{}','accepted','done')", [&a_before.id]).unwrap();
+    let edited = a.join("new.mp3");
+    LoftyMetadata
+        .write_copy(
+            &a.join("song.mp3"),
+            &edited,
+            &MetadataEdit {
+                tags: vec![TagEdit::Set {
+                    field: "title".into(),
+                    values: vec!["Changed".into()],
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    std::fs::rename(edited, a.join("song.mp3")).unwrap();
+    synchronize(&mut conn, "a", &LoftyMetadata, |_| {}).unwrap();
+    let changed = tagwise_database::indexed_files(&conn, "a")
+        .unwrap()
+        .remove(0);
+    assert_eq!(changed.id, a_before.id);
+    assert_eq!(changed.metadata.tags["title"], ["Changed"]);
+    assert_ne!(changed.state.content_hash, a_before.state.content_hash);
+    assert_eq!(
+        tagwise_database::indexed_files(&conn, "b").unwrap(),
+        vec![b_before]
+    );
+    std::fs::remove_file(a.join("song.mp3")).unwrap();
+    synchronize(&mut conn, "a", &LoftyMetadata, |_| {}).unwrap();
+    assert!(tagwise_database::indexed_files(&conn, "a").unwrap()[0].missing);
+    let history_file: String = conn
+        .query_row("SELECT file_id FROM operations WHERE id='op'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(history_file, a_before.id);
+    assert!(!tagwise_database::indexed_files(&conn, "b").unwrap()[0].missing);
+}
+
+#[test]
+fn verify_content_detects_same_size_same_time_replacement() {
+    use std::fs::{File, FileTimes};
+    use tagwise_database::{SyncMode, indexed_files, synchronize_with_mode};
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("song.mp3");
+    std::fs::write(
+        &path,
+        include_bytes!("../../tagwise-metadata/tests/fixtures/silence.mp3"),
+    )
+    .unwrap();
+    let mut conn = tagwise_database::open_in_memory().unwrap();
+    LibraryService::new(&mut conn)
+        .register("a", "A", tmp.path(), "now")
+        .unwrap();
+    synchronize(&mut conn, "a", &LoftyMetadata, |_| {}).unwrap();
+    let before = indexed_files(&conn, "a").unwrap().remove(0);
+    let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+    File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_times(FileTimes::new().set_modified(mtime))
+        .unwrap();
+    let mut events = Vec::new();
+    synchronize_with_mode(
+        &mut conn,
+        "a",
+        &LoftyMetadata,
+        SyncMode::VerifyContent,
+        |e| events.push(e),
+    )
+    .unwrap();
+    let after = indexed_files(&conn, "a").unwrap().remove(0);
+    assert_ne!(before.state.content_hash, after.state.content_hash);
+    assert_eq!(before.state.size, after.state.size);
+    assert_eq!(
+        before.state.modified_unix_nanos,
+        after.state.modified_unix_nanos
+    );
+    assert!(matches!(
+        events.last(),
+        Some(SyncEvent::Finished { indexed: 1, .. })
+    ));
+}
+
+#[test]
+fn interrupted_transaction_rolls_back_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fixture = include_bytes!("../../tagwise-metadata/tests/fixtures/silence.mp3");
+    std::fs::write(tmp.path().join("a.mp3"), fixture).unwrap();
+    std::fs::write(tmp.path().join("b.mp3"), fixture).unwrap();
+    let mut conn = tagwise_database::open_in_memory().unwrap();
+    LibraryService::new(&mut conn)
+        .register("a", "A", tmp.path(), "now")
+        .unwrap();
+    let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        synchronize(&mut conn, "a", &LoftyMetadata, |event| {
+            if let SyncEvent::Reading(path) = event
+                && path.ends_with("b.mp3")
+            {
+                panic!("interrupted");
+            }
+        })
+        .unwrap();
+    }));
+    assert!(interrupted.is_err());
+    assert!(
+        tagwise_database::indexed_files(&conn, "a")
+            .unwrap()
+            .is_empty()
+    );
+    synchronize(&mut conn, "a", &LoftyMetadata, |_| {}).unwrap();
+    assert_eq!(
+        tagwise_database::indexed_files(&conn, "a").unwrap().len(),
+        2
+    );
+}
+
+#[test]
+#[ignore = "requires TAGWISE_E2E_LIBRARY pointing to a real music library"]
+fn real_library_synchronization() {
+    let root = std::env::var_os("TAGWISE_E2E_LIBRARY").expect("set TAGWISE_E2E_LIBRARY");
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path().join("index.sqlite");
+    let mut conn = tagwise_database::open(&db).unwrap();
+    LibraryService::new(&mut conn)
+        .register("real", "Real", std::path::Path::new(&root), "now")
+        .unwrap();
+    synchronize(&mut conn, "real", &LoftyMetadata, |_| {}).unwrap();
+    let files = tagwise_database::indexed_files(&conn, "real").unwrap();
+    assert!(!files.is_empty());
+    assert!(files.iter().all(|f| f.state.content_hash.is_some()));
+    let mut events = Vec::new();
+    synchronize(&mut conn, "real", &LoftyMetadata, |e| events.push(e)).unwrap();
+    assert!(
+        matches!(events.last(), Some(SyncEvent::Finished { indexed: 0, unchanged, .. }) if *unchanged == files.len())
+    );
+    drop(conn);
+    let conn = tagwise_database::open(db).unwrap();
+    assert_eq!(
+        tagwise_database::indexed_files(&conn, "real").unwrap(),
+        files
+    );
+    eprintln!("Indexed {} real files", files.len());
+}
+
+#[test]
+fn migrates_version_two_and_populates_missing_hash() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join("song.mp3"),
+        include_bytes!("../../tagwise-metadata/tests/fixtures/silence.mp3"),
+    )
+    .unwrap();
+    let mut conn = tagwise_database::open_in_memory().unwrap();
+    LibraryService::new(&mut conn)
+        .register("a", "A", tmp.path(), "now")
+        .unwrap();
+    synchronize(&mut conn, "a", &LoftyMetadata, |_| {}).unwrap();
+    let id = tagwise_database::indexed_files(&conn, "a").unwrap()[0]
+        .id
+        .clone();
+    conn.execute_batch("DROP TABLE file_content_hashes; PRAGMA user_version=2;")
+        .unwrap();
+    tagwise_database::migrate(&mut conn).unwrap();
+    let old = tagwise_database::indexed_files(&conn, "a").unwrap();
+    assert!(old[0].state.content_hash.is_none());
+    synchronize(&mut conn, "a", &LoftyMetadata, |_| {}).unwrap();
+    let new = tagwise_database::indexed_files(&conn, "a").unwrap();
+    assert_eq!(new[0].id, id);
+    assert!(new[0].state.content_hash.is_some());
+}
+
+#[test]
+fn indexes_a_file_with_malformed_id3v1_year_without_modifying_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("malformed.mp3");
+    let mut bytes = include_bytes!("../../tagwise-metadata/tests/fixtures/silence.mp3").to_vec();
+    let mut tag = [0u8; 128];
+    tag[..3].copy_from_slice(b"TAG");
+    tag[93..97].copy_from_slice(b"bad!");
+    bytes.extend_from_slice(&tag);
+    std::fs::write(&path, &bytes).unwrap();
+    let mut conn = tagwise_database::open_in_memory().unwrap();
+    LibraryService::new(&mut conn)
+        .register("music", "Music", tmp.path(), "now")
+        .unwrap();
+    synchronize(&mut conn, "music", &LoftyMetadata, |_| {}).unwrap();
+    assert_eq!(
+        tagwise_database::indexed_files(&conn, "music")
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+}

@@ -1,0 +1,11 @@
+[package]
+name = "tagwise-metadata"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lofty = "0.26"
+tagwise-core = { path = "../tagwise-core" }
+thiserror.workspace = true
+tempfile = "3"

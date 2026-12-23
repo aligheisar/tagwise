@@ -1,0 +1,22 @@
+[workspace]
+members = ["crates/tagwise-builtins", "plugins/*", "crates/tagwise-core", "crates/tagwise-sdk", "crates/tagwise-producer-manager", "crates/tagwise-plugin-protocol", "crates/tagwise-metadata", "crates/tagwise-database", "crates/tagwise-filesystem", "crates/tagwise-operations", "crates/tagwise-tui", "examples/artist-tag-producer", "examples/all-fields-producer"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+rayon = "1"
+crossterm = "0.28"
+ratatui = "0.29"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+# Keep streaming file verification fast when running the TUI with cargo run.
+[profile.dev.package.sha2]
+opt-level = 3

@@ -1,0 +1,8 @@
+[package]
+name = "tagwise-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tagwise-plugin-protocol = { path = "../tagwise-plugin-protocol" }

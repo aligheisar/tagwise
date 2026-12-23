@@ -1,0 +1,292 @@
+//! Discovery, compilation, and execution of local Rust producers.
+mod process;
+mod registry;
+
+pub use registry::{PluginDiagnostic, ProducerConfig, ProducerManager, Registry};
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
+
+use rusqlite::Connection;
+use tagwise_core::{BatchStatus, OperationBatch};
+use tagwise_operations::ProposalPreflight;
+use tagwise_plugin_protocol::{
+    Arguments, DEFAULT_TIMEOUT, Diagnostic, FileSnapshot, LibrarySnapshot, ProducerMetadata,
+    ProducerOutput, ProposalTarget, Request, Response,
+};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Protocol(#[from] tagwise_plugin_protocol::Error),
+    #[error("producer process I/O: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("producer exceeded its {0:?} timeout")]
+    Timeout(Duration),
+    #[error("producer exited with {status}: {stderr}")]
+    Exit {
+        status: std::process::ExitStatus,
+        stderr: String,
+    },
+    #[error("producer reported: {0}")]
+    Producer(String),
+    #[error("producer returned {0} for the wrong request")]
+    UnexpectedResponse(&'static str),
+    #[error("could not load producer library snapshot: {0}")]
+    Database(#[from] tagwise_database::DatabaseError),
+    #[error("invalid producer proposal: {0}")]
+    Proposal(String),
+    #[error("invalid producer proposal {index}: {source}")]
+    Operation {
+        index: usize,
+        source: tagwise_operations::ExecuteError,
+    },
+}
+
+pub struct ProducerRun {
+    pub batch: OperationBatch,
+    pub diagnostics: Vec<Diagnostic>,
+    pub stderr: String,
+}
+
+enum Backend {
+    Process {
+        executable: std::path::PathBuf,
+        timeout: Duration,
+    },
+    Builtin(tagwise_builtins::Builtin),
+}
+
+pub struct ProducerRunner {
+    backend: Backend,
+    metadata: ProducerMetadata,
+}
+
+pub type ExecutableProducer = ProducerRunner;
+
+impl ProducerRunner {
+    fn builtin(builtin: tagwise_builtins::Builtin) -> Self {
+        use tagwise_sdk::Producer;
+        Self {
+            backend: Backend::Builtin(builtin),
+            metadata: builtin.metadata(),
+        }
+    }
+
+    pub fn load(executable: &Path) -> Result<Self, Error> {
+        Self::load_with_timeout(executable, DEFAULT_TIMEOUT)
+    }
+
+    pub fn load_with_timeout(executable: &Path, timeout: Duration) -> Result<Self, Error> {
+        Self::describe(executable, timeout)
+    }
+
+    fn describe(path: &Path, timeout: Duration) -> Result<Self, Error> {
+        let executable = path.canonicalize()?;
+        let (response, _) = process::exchange(
+            &mut Command::new(&executable),
+            timeout,
+            &Request::Describe {},
+        )?;
+        let Response::Metadata { metadata } = response else {
+            return Err(Error::UnexpectedResponse("output"));
+        };
+        metadata.validate()?;
+        Ok(Self {
+            backend: Backend::Process {
+                executable,
+                timeout,
+            },
+            metadata,
+        })
+    }
+
+    pub fn metadata(&self) -> &ProducerMetadata {
+        &self.metadata
+    }
+
+    fn request(
+        &self,
+        library: LibrarySnapshot,
+        arguments: Arguments,
+    ) -> Result<(ProducerOutput, String), Error> {
+        let (executable, timeout) = match &self.backend {
+            Backend::Process {
+                executable,
+                timeout,
+            } => (executable, *timeout),
+            Backend::Builtin(builtin) => {
+                use tagwise_sdk::Producer;
+                let started = std::time::Instant::now();
+                let result = builtin.run(library, arguments);
+                tracing::info!(target: "tagwise::producer", producer = %self.metadata.id, duration_ms = started.elapsed().as_secs_f64() * 1000.0, success = result.is_ok(), "built-in producer finished");
+                return result
+                    .map(|output| (output, String::new()))
+                    .map_err(Error::Producer);
+            }
+        };
+        let request = Request::Run { library, arguments };
+        let mut command = Command::new(executable);
+        let started = std::time::Instant::now();
+        let result = process::exchange(&mut command, timeout, &request);
+        tracing::info!(target: "tagwise::producer", producer = %self.metadata.id, duration_ms = started.elapsed().as_secs_f64() * 1000.0, success = result.is_ok(), "producer process finished");
+        let (response, stderr) = result?;
+        match response {
+            Response::Output { output } => Ok((output, stderr)),
+            _ => Err(Error::UnexpectedResponse("metadata")),
+        }
+    }
+
+    /// Build a pending batch in memory. The caller supplies a unique batch ID
+    /// and controls review and persistence through the normal operation flow.
+    pub fn run(
+        &self,
+        conn: &mut Connection,
+        library_id: &str,
+        batch_id: &str,
+        arguments: Arguments,
+    ) -> Result<ProducerRun, Error> {
+        self.run_with_preflight(
+            conn,
+            library_id,
+            batch_id,
+            arguments,
+            ProposalPreflight::VerifyContent,
+        )
+    }
+
+    fn run_with_preflight(
+        &self,
+        conn: &mut Connection,
+        library_id: &str,
+        batch_id: &str,
+        arguments: Arguments,
+        preflight: ProposalPreflight,
+    ) -> Result<ProducerRun, Error> {
+        if batch_id.trim().is_empty() {
+            return Err(Error::Proposal("batch ID is empty".into()));
+        }
+        let arguments = self.metadata.resolve_arguments(arguments)?;
+        let library = tagwise_database::LibraryService::new(conn)
+            .get(library_id)?
+            .ok_or_else(|| Error::Proposal("library is not registered".into()))?;
+        let files = tagwise_database::indexed_files_for_tags(conn, library_id)?;
+        let files: HashMap<_, _> = files
+            .iter()
+            .filter(|file| !file.missing)
+            .map(|file| (file.id.as_str(), file))
+            .collect();
+        let directories: HashSet<_> = files
+            .values()
+            .flat_map(|file| Path::new(&file.path).ancestors().skip(1))
+            .filter(|path| !path.as_os_str().is_empty())
+            .collect();
+        let snapshot = snapshot(library, files.values().copied());
+        let (output, stderr) = self.request(snapshot, arguments)?;
+        let operations = if output
+            .proposals
+            .iter()
+            .all(|proposal| matches!(proposal.target, ProposalTarget::File { .. }))
+        {
+            let proposals = output
+                .proposals
+                .into_iter()
+                .enumerate()
+                .map(|(index, proposal)| {
+                    let ProposalTarget::File { id } = proposal.target else {
+                        unreachable!()
+                    };
+                    let file = files.get(id.as_str()).ok_or_else(|| {
+                        Error::Proposal(format!(
+                            "proposal {index} references file {id:?} outside the snapshot"
+                        ))
+                    })?;
+                    Ok((*file, format!("{batch_id}:{index}"), proposal.kind, None))
+                })
+                .collect::<Result<Vec<_>, Error>>()?;
+            tagwise_operations::validate_file_proposals(
+                conn,
+                library_id,
+                &self.metadata.id,
+                preflight,
+                proposals,
+            )
+            .map_err(|(index, source)| Error::Operation { index, source })?
+        } else {
+            let mut operations = Vec::with_capacity(output.proposals.len());
+            for (index, proposal) in output.proposals.into_iter().enumerate() {
+                let operation_id = format!("{batch_id}:{index}");
+                let result = match proposal.target {
+                    ProposalTarget::File { id } => {
+                        let file = files.get(id.as_str()).ok_or_else(|| {
+                            Error::Proposal(format!(
+                                "proposal {index} references file {id:?} outside the snapshot"
+                            ))
+                        })?;
+                        tagwise_operations::validate_indexed_proposal(
+                            conn,
+                            file,
+                            &operation_id,
+                            &self.metadata.id,
+                            proposal.kind,
+                        )
+                    }
+                    ProposalTarget::Directory { path } => {
+                        if !directories.contains(Path::new(&path)) {
+                            return Err(Error::Proposal(format!(
+                                "proposal {index} references directory {path:?} outside the snapshot"
+                            )));
+                        }
+                        tagwise_operations::propose_directory(
+                            conn,
+                            library_id,
+                            &path,
+                            &operation_id,
+                            &self.metadata.id,
+                            proposal.kind,
+                        )
+                    }
+                };
+                operations.push(result.map_err(|source| Error::Operation { index, source })?);
+            }
+            operations
+        };
+        let batch = OperationBatch {
+            id: batch_id.into(),
+            library_id: library_id.into(),
+            status: BatchStatus::Prepared,
+            operations,
+        };
+        batch
+            .validate()
+            .map_err(|error| Error::Proposal(error.into()))?;
+        Ok(ProducerRun {
+            batch,
+            diagnostics: output.diagnostics,
+            stderr,
+        })
+    }
+}
+
+fn snapshot<'a>(
+    library: tagwise_database::RegisteredLibrary,
+    files: impl IntoIterator<Item = &'a tagwise_core::IndexedFile>,
+) -> LibrarySnapshot {
+    let mut files: Vec<_> = files
+        .into_iter()
+        .filter(|file| !file.missing)
+        .map(|file| FileSnapshot {
+            id: file.id.clone(),
+            path: file.path.clone(),
+            tags: file.metadata.tags.clone(),
+        })
+        .collect();
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    LibrarySnapshot {
+        id: library.id,
+        name: library.name,
+        files,
+    }
+}
