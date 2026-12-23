@@ -794,6 +794,13 @@ fn browses_history_and_rolls_back_one_operation_then_the_batch() {
             .iter()
             .all(|op| op.execution == ExecutionStatus::Reverted)
     );
+    let sources = operation_store::rollback_sources(&conn, "music").unwrap();
+    assert_eq!(sources.len(), 2);
+    for (rollback_id, original_id) in sources {
+        assert_eq!(original_id, "history-original");
+        let originals = operation_store::rollback_originals(&conn, &rollback_id).unwrap();
+        assert_eq!(originals.len(), 1);
+    }
     assert_eq!(
         operation_store::recorded_batches(&conn, "music")
             .unwrap()

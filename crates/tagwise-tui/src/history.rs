@@ -1,20 +1,34 @@
 use std::{
+    collections::BTreeMap,
     path::PathBuf,
     thread::{self, JoinHandle},
 };
 
 use anyhow::{Result, anyhow};
 use crossterm::event::KeyCode;
-use ratatui::text::{Line, Span, Text};
+use ratatui::{
+    style::Style,
+    text::{Line, Span, Text},
+};
+
+use crate::theme::Theme;
 use rusqlite::Connection;
-use tagwise_core::{BatchStatus, ExecutionStatus, OperationBatch, OperationKind};
+use tagwise_core::{BatchStatus, ExecutionStatus, Operation, OperationBatch, OperationKind};
 use tagwise_database::operation_store::{self, HistoryEvent};
+
+struct BatchDetail {
+    batch: OperationBatch,
+    events: Vec<HistoryEvent>,
+    originals: BTreeMap<String, Operation>,
+}
 
 pub struct History {
     library: String,
     batches: Vec<(String, String, String)>,
+    outcomes: BTreeMap<String, Vec<(String, usize)>>,
     batch_cursor: usize,
-    detail: Option<(OperationBatch, Vec<HistoryEvent>)>,
+    detail: Option<BatchDetail>,
+    rollback_sources: BTreeMap<String, String>,
     cursor: usize,
     scroll: usize,
     confirmation: Option<bool>,
@@ -24,13 +38,29 @@ pub struct History {
 
 impl History {
     pub fn open(conn: &Connection, library: String) -> Self {
-        let (batches, message) = match operation_store::recorded_batches(conn, &library) {
+        let (batches, mut message) = match operation_store::recorded_batches(conn, &library) {
             Ok(batches) => (batches, None),
             Err(error) => (Vec::new(), Some(error.to_string())),
+        };
+        let rollback_sources = match operation_store::rollback_sources(conn, &library) {
+            Ok(sources) => sources,
+            Err(error) => {
+                message = Some(error.to_string());
+                BTreeMap::new()
+            }
+        };
+        let outcomes = match operation_store::batch_outcomes(conn, &library) {
+            Ok(outcomes) => outcomes,
+            Err(error) => {
+                message = Some(error.to_string());
+                BTreeMap::new()
+            }
         };
         Self {
             library,
             batches,
+            outcomes,
+            rollback_sources,
             batch_cursor: 0,
             detail: None,
             cursor: 0,
@@ -81,7 +111,11 @@ impl History {
         let result = (|| -> Result<_> {
             let batch = operation_store::load(conn, id)?
                 .ok_or_else(|| anyhow!("batch no longer exists"))?;
-            Ok((batch, operation_store::history(conn, id)?))
+            Ok(BatchDetail {
+                batch,
+                events: operation_store::history(conn, id)?,
+                originals: operation_store::rollback_originals(conn, id)?,
+            })
         })();
         match result {
             Ok(detail) => {
@@ -99,9 +133,9 @@ impl History {
         } else if self.confirmation.is_some() {
             "Enter Confirm rollback  ·  Esc Cancel"
         } else if self.detail.is_some() {
-            "↑↓ j/k Move  ·  u Undo operation  ·  U Undo batch  ·  PgUp/PgDn Details  ·  Esc Back"
+            "↑↓ j/k Move  ·  u Undo operation  ·  U Undo batch  ·  PgUp/PgDn Details  ·  r Select source  ·  Esc Back"
         } else {
-            "↑↓ j/k Move  ·  Enter Open batch  ·  Esc Overview  ·  q Quit"
+            "↑↓ j/k Move  ·  Enter Open batch  ·  r Select source  ·  PgUp/PgDn Details  ·  Esc Overview  ·  q Quit"
         }
     }
 
@@ -121,7 +155,7 @@ impl History {
             }
             return false;
         }
-        let (cursor, count) = if let Some((batch, _)) = &self.detail {
+        let (cursor, count) = if let Some(BatchDetail { batch, .. }) = &self.detail {
             (&mut self.cursor, batch.operations.len())
         } else {
             (&mut self.batch_cursor, self.batches.len())
@@ -148,6 +182,17 @@ impl History {
                 self.message = None;
                 self.open_batch(conn);
             }
+            KeyCode::Char('r') => {
+                if let Some((id, _, _)) = self.batches.get(self.batch_cursor)
+                    && let Some(source) = self.rollback_sources.get(id)
+                    && let Some(index) = self.batches.iter().position(|(id, _, _)| id == source)
+                {
+                    self.batch_cursor = index;
+                    self.message = None;
+                    self.detail = None;
+                    self.scroll = 0;
+                }
+            }
             KeyCode::Esc | KeyCode::Char('b') => {
                 if self.detail.take().is_none() {
                     return true;
@@ -156,7 +201,7 @@ impl History {
                 self.scroll = 0;
             }
             KeyCode::Char('u' | 'U') => {
-                if let Some((batch, _)) = &self.detail {
+                if let Some(BatchDetail { batch, .. }) = &self.detail {
                     let single = key == KeyCode::Char('u');
                     let eligible = batch.status != BatchStatus::Applying
                         && batch.operations.iter().enumerate().any(|(index, op)| {
@@ -177,7 +222,8 @@ impl History {
     }
 
     fn start_rollback(&mut self, database: PathBuf, single: bool) {
-        let (batch, _) = self.detail.as_ref().expect("confirmation requires a batch");
+        let BatchDetail { batch, .. } =
+            self.detail.as_ref().expect("confirmation requires a batch");
         let id = batch.id.clone();
         let operation = single.then(|| batch.operations[self.cursor].id.clone());
         let spawn = thread::Builder::new()
@@ -220,25 +266,27 @@ impl History {
             .map(|message| Line::styled(message.escape_debug().to_string(), theme.warning))
             .collect::<Vec<_>>();
         let count = usize::from(height).saturating_sub(lines.len() + 1);
-        if let Some((batch, _)) = &self.detail {
-            lines.push(Line::styled(
-                format!(
-                    "Batch {:.8} · {:?}",
-                    batch.id.escape_debug().to_string(),
-                    batch.status
+        if let Some(BatchDetail { batch, .. }) = &self.detail {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("Batch {:.8}", batch.id.escape_debug().to_string()),
+                    theme.heading,
                 ),
-                theme.heading,
-            ));
+                self.rollback_label(&batch.id, theme),
+                Span::styled(format!(" · {:?}", batch.status), theme.heading),
+            ]));
             let start = (self.cursor + 1).saturating_sub(count);
             for (index, op) in batch.operations.iter().enumerate().skip(start).take(count) {
                 lines.push(theme.list_row(
                     0,
                     index == self.cursor,
-                    [Span::raw(format!(
-                        "{:?} · {}",
-                        op.execution,
-                        op.target.escape_debug()
-                    ))],
+                    [
+                        Span::styled(
+                            format!("{:?}", op.execution),
+                            execution_style(&op.execution, theme),
+                        ),
+                        Span::raw(format!(" · {}", op.target.escape_debug())),
+                    ],
                 ));
             }
         } else {
@@ -257,84 +305,226 @@ impl History {
                 lines.push(theme.list_row(
                     0,
                     index == self.batch_cursor,
-                    [Span::raw(format!(
-                        "{:.8} · {} · {}",
-                        id.escape_debug().to_string(),
-                        state.replace('_', " "),
-                        created.escape_debug()
-                    ))],
+                    [
+                        Span::raw(format!("{:.8}", id.escape_debug().to_string())),
+                        self.rollback_label(id, theme),
+                        Span::raw(" · "),
+                        Span::styled(state.replace('_', " "), batch_style(state, theme)),
+                        Span::raw(format!(" · {}", created.escape_debug())),
+                    ],
                 ));
             }
         }
         Text::from(lines)
     }
 
+    fn rollback_label(&self, id: &str, theme: &Theme) -> Span<'static> {
+        self.rollback_sources.get(id).map_or_else(
+            || Span::raw(""),
+            |source| {
+                Span::styled(
+                    format!("  ↶ Rollback of {:.8}", source.escape_debug().to_string()),
+                    theme.rollback,
+                )
+            },
+        )
+    }
+
+    fn rollback_references(&self, id: &str) -> impl Iterator<Item = String> + '_ {
+        let id = id.to_owned();
+        self.batches.iter().filter_map(move |(rollback, state, _)| {
+            (self.rollback_sources.get(rollback) == Some(&id)).then(|| {
+                format!(
+                    "↶ Rollback · {} · {}",
+                    state.replace('_', " "),
+                    rollback.escape_debug()
+                )
+            })
+        })
+    }
+
     fn details(&self) -> Vec<String> {
-        if let Some((batch, events)) = &self.detail {
+        if let Some(BatchDetail {
+            batch,
+            events,
+            originals,
+        }) = &self.detail
+        {
             let Some(op) = batch.operations.get(self.cursor) else {
                 return Vec::new();
             };
-            let mut lines = vec![
-                op.target.escape_debug().to_string(),
-                format!("{:?} · {:?}", op.review, op.execution),
-                format!("Producer: {}", op.producer_id.escape_debug()),
-            ];
-            let change = match &op.kind {
-                OperationKind::RenameFile { destination }
-                | OperationKind::RenameDirectory { destination } => {
-                    format!("Rename to {}", destination.escape_debug())
-                }
-                OperationKind::MoveFile { destination }
-                | OperationKind::MoveDirectory { destination } => {
-                    format!("Move to {}", destination.escape_debug())
-                }
-                OperationKind::UpdateTags { tags } => format!("Update {} tags", tags.len()),
-                OperationKind::RemoveTags { fields } => format!("Remove {} tags", fields.len()),
-                OperationKind::UpdateArtwork { .. } => "Update artwork".into(),
-                OperationKind::RemoveArtwork {} => "Remove artwork".into(),
-            };
-            lines.push(change);
-            if let Some(conflict) = &op.conflict {
-                lines.push(conflict.reason.escape_debug().to_string());
+            let mut lines = vec![op.target.escape_debug().to_string()];
+            lines.extend(operation_diff(op, originals.get(&op.id)));
+            let reason = op
+                .conflict
+                .as_ref()
+                .map(|conflict| conflict.reason.as_str());
+            if let Some(reason) = reason {
+                lines.push(format!("Conflict: {}", reason.escape_debug()));
             }
             for event in events.iter().filter(|event| event.operation_id == op.id) {
-                lines.push(format!(
-                    "{} · {}",
-                    event.created_at.escape_debug(),
-                    event.event.escape_debug()
-                ));
-                if let Some(detail) = event
+                if let Some(message) = event
                     .details
                     .get("message")
                     .and_then(|value| value.as_str())
-                    .filter(|value| !value.is_empty())
+                    .filter(|message| !message.is_empty() && Some(*message) != reason)
                 {
-                    lines.push(detail.escape_debug().to_string());
+                    lines.push(message.escape_debug().to_string());
                 }
             }
+            if let Some(source) = self.rollback_sources.get(&batch.id) {
+                lines.push(format!("↶ Source batch {}", source.escape_debug()));
+            }
+            lines.extend(self.rollback_references(&batch.id));
             lines
-        } else if let Some((id, state, _)) = self.batches.get(self.batch_cursor) {
-            vec![
-                id.escape_debug().to_string(),
+        } else if let Some((id, state, created)) = self.batches.get(self.batch_cursor) {
+            let mut lines = vec![
+                format!("Created {}", created.escape_debug()),
                 if state == "applying" {
                     "Interrupted or in progress".into()
                 } else {
                     state.replace('_', " ")
                 },
-            ]
+            ];
+            if let Some(source) = self.rollback_sources.get(id) {
+                lines.push(format!("↶ Source batch · {}", source.escape_debug()));
+            }
+            if let Some(outcomes) = self.outcomes.get(id) {
+                let total: usize = outcomes.iter().map(|(_, count)| count).sum();
+                lines.push(format!("Operations · {total}"));
+                lines.extend(
+                    outcomes
+                        .iter()
+                        .map(|(state, count)| format!("  {count} {}", state.replace('_', " "))),
+                );
+            }
+            lines.extend(self.rollback_references(id));
+            lines
         } else {
             Vec::new()
         }
     }
 
-    pub fn inspector(&self) -> Text<'static> {
+    pub fn inspector(&self, theme: &Theme) -> Text<'static> {
         Text::from(
             self.details()
                 .into_iter()
                 .skip(self.scroll)
-                .collect::<Vec<_>>()
-                .join("\n"),
+                .map(|line| {
+                    let style = if line.starts_with("- ") {
+                        theme.danger
+                    } else if line.starts_with("+ ") {
+                        theme.folder
+                    } else if line.starts_with("↶ ") {
+                        theme.rollback
+                    } else {
+                        theme.text
+                    };
+                    Line::styled(line, style)
+                })
+                .collect::<Vec<_>>(),
         )
+    }
+}
+
+fn execution_style(status: &ExecutionStatus, theme: &Theme) -> Style {
+    match status {
+        ExecutionStatus::Applied => theme.success,
+        ExecutionStatus::Failed | ExecutionStatus::Conflict => theme.danger,
+        ExecutionStatus::Applying | ExecutionStatus::Uncertain => theme.warning,
+        ExecutionStatus::Reverted => theme.rollback,
+        ExecutionStatus::Pending => theme.muted,
+    }
+}
+
+fn batch_style(status: &str, theme: &Theme) -> Style {
+    match status {
+        "applied" => theme.success,
+        "failed" => theme.danger,
+        "applying" | "partially_applied" | "partially_reverted" => theme.warning,
+        "reverted" => theme.rollback,
+        _ => theme.muted,
+    }
+}
+
+fn operation_diff(op: &Operation, original: Option<&Operation>) -> Vec<String> {
+    let (label, destination) = match &op.kind {
+        OperationKind::RenameFile { destination } => ("Rename file", Some(destination)),
+        OperationKind::MoveFile { destination } => ("Move file", Some(destination)),
+        OperationKind::RenameDirectory { destination } => ("Rename directory", Some(destination)),
+        OperationKind::MoveDirectory { destination } => ("Move directory", Some(destination)),
+        OperationKind::UpdateTags { .. } => ("Update tags", None),
+        OperationKind::RemoveTags { .. } => ("Remove tags", None),
+        OperationKind::UpdateArtwork { .. } => ("Update artwork", None),
+        OperationKind::RemoveArtwork {} => ("Remove artwork", None),
+    };
+    let mut lines = vec![if original.is_some() {
+        format!("↶ Undo {}", label.to_lowercase())
+    } else {
+        label.into()
+    }];
+    if !matches!(
+        op.execution,
+        ExecutionStatus::Applied | ExecutionStatus::Reverted
+    ) {
+        lines.push("Planned change".into());
+    }
+    if let Some(destination) = destination {
+        lines.push(format!("- {}", op.target.escape_debug()));
+        lines.push(format!("+ {}", destination.escape_debug()));
+        return lines;
+    }
+
+    let fields = match &op.kind {
+        OperationKind::UpdateTags { tags } => tags
+            .iter()
+            .map(|(field, values)| (field, values.as_slice()))
+            .collect(),
+        OperationKind::RemoveTags { fields } => fields
+            .iter()
+            .map(|field| (field, &[][..]))
+            .collect::<Vec<_>>(),
+        _ => {
+            lines.push("- Artwork details unavailable in recorded history".into());
+            lines.push(match (&op.kind, original) {
+                (_, Some(_)) => "+ Restore artwork from the original file backup".into(),
+                (OperationKind::UpdateArtwork { artwork }, None) => format!(
+                    "+ {} · {} bytes · description {:?}",
+                    artwork.mime_type.escape_debug(),
+                    artwork.data.len(),
+                    artwork.description
+                ),
+                _ => "+ (no artwork)".into(),
+            });
+            return lines;
+        }
+    };
+    for (field, proposed) in fields {
+        let name = tagwise_metadata::canonical_field(field).unwrap_or(field);
+        let before = op.previous_tags.as_ref();
+        let after = match original {
+            Some(original) => tag_values(original.previous_tags.as_ref(), name),
+            None => format_tag_values(proposed),
+        };
+        lines.push(format!("  {}", name.escape_debug()));
+        lines.push(format!("- {}", tag_values(before, name)));
+        lines.push(format!("+ {after}"));
+    }
+    lines
+}
+
+fn tag_values(tags: Option<&tagwise_core::Tags>, field: &str) -> String {
+    tags.map_or_else(
+        || "(unavailable)".into(),
+        |tags| format_tag_values(tags.get(field).map(Vec::as_slice).unwrap_or_default()),
+    )
+}
+
+fn format_tag_values(values: &[String]) -> String {
+    match values {
+        [] => "(absent)".into(),
+        [value] => format!("{value:?}"),
+        _ => format!("{values:?}"),
     }
 }
 
@@ -364,6 +554,6 @@ mod tests {
         );
         history.key(KeyCode::Down, &conn, std::path::Path::new(""));
         history.key(KeyCode::Enter, &conn, std::path::Path::new(""));
-        assert_eq!(history.detail.unwrap().0.id, "older");
+        assert_eq!(history.detail.unwrap().batch.id, "older");
     }
 }
