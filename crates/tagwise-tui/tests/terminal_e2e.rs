@@ -832,11 +832,7 @@ fn saves_preferences_and_uses_them_after_restart() {
     let before = indexed_files(&conn, "music").unwrap().remove(0).state;
     drop(conn);
 
-    run_from_overview(
-        data.path(),
-        &root,
-        &[("\x1b[?25l", b", j "), ("ff", b"q")],
-    );
+    run_from_overview(data.path(), &root, &[("\x1b[?25l", b", j "), ("ff", b"q")]);
     let mtime = std::fs::metadata(&audio).unwrap().modified().unwrap();
     *bytes.last_mut().unwrap() ^= 1;
     std::fs::write(&audio, &bytes).unwrap();
