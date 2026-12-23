@@ -36,5 +36,3 @@ changes. Reading and indexing do not modify the source file.
 ## Deferred compatibility work
 
 Some MP3s store a blank four-byte year in ID3v1. When an edit supplies a four-digit year, Tagwise updates those four bytes in the staged copy and then parses and verifies the file in strict mode. Edits without a replacement year and files with nonblank malformed years still return a parse error.
-
-During Phase 13 real-library compatibility work, investigate supporting edits to these files while preserving the original ID3v1 bytes and other metadata. Use synthetic fixtures and temporary copies, and retain the current safe rejection unless preservation can be verified. Do not repair or remove a tag silently.

@@ -1,4 +1,1 @@
-{
-  "js/ts.tsdk.path": "node_modules/typescript/lib",
-  "cSpell.words": ["flac", "opentui", "Renamer", "taglib", "tagwise"]
-}
+{"cSpell.words": ["clippy", "flac", "ratatui", "Renamer", "tagwise"]}

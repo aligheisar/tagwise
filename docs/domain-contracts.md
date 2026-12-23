@@ -1,6 +1,6 @@
 # Core domain contracts
 
-`tagwise-core` contains Serde models independent of the UI, database, and metadata implementation. Producers propose operations; these models do not perform filesystem changes. The models are preliminary internal contracts; the versioned plugin protocol and compatibility policy are phase 9 work.
+`tagwise-core` contains Serde models independent of the UI, database, and metadata implementation. Producers propose operations; these models do not perform filesystem changes. See the [producer SDK guide](producer-sdk.md) for the versioned plugin protocol.
 
 ## Identity and serialization
 
@@ -14,6 +14,6 @@ Paths are UTF-8 strings. This initial contract cannot represent non-UTF-8 filesy
 
 Argument validation enforces required values, types, integer bounds and string choices. Operations require nonblank identity and target fields, meaningful tag changes, nonempty artwork, and nonempty distinct destinations. Conflict details are required for conflict execution status and must match the operation's expected state. Review and execution status are separate. Prior tags and backup references are optional because proposals may not have been applied yet.
 
-These checks are structural, not filesystem authorization: a valid operation can still contain an absolute path, traversal, a symlink, a collision, or stale state. The filesystem and operation layers must resolve paths against the registered root, check file and directory semantics, compare expected state immediately before execution, and avoid overwriting existing destinations. Those behaviors belong to phases 4 and 7. Missing files and conflicts must be retained for later history rather than silently discarded. No phase 2 code changes files.
+These checks are structural, not filesystem authorization: a valid operation can still contain an absolute path, traversal, a symlink, a collision, or stale state. The filesystem and operation layers must resolve paths against the registered root, check file and directory semantics, compare expected state immediately before execution, and avoid overwriting existing destinations. Missing files and conflicts must be retained for later history rather than silently discarded.
 
-Phase 3 must map these models to versioned SQLite migrations and enforce persistent identity and referential integrity; it must not rely on deserialization or these structural checks as a replacement for database constraints.
+The SQLite layer uses versioned migrations and enforces persistent identity and referential integrity with database constraints.

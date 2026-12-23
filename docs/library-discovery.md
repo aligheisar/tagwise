@@ -71,7 +71,7 @@ The external test stores scan records in a temporary database and does not
 write to the library. It requires readable UTF-8 paths, modification times at or
 after the Unix epoch, and at least one supported audio candidate.
 
-To index and reopen a real library with the phase 6 end-to-end test:
+To index and reopen a real library with the end-to-end test:
 
 ```sh
 TAGWISE_E2E_LIBRARY=/path/to/music cargo test -p tagwise-database --test synchronization_e2e real_library_synchronization -- --ignored --nocapture

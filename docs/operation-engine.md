@@ -12,9 +12,9 @@ A real-file copy test can be run with `TAGWISE_E2E_AUDIO=/path/to/audio cargo te
 
 A supplied real MP3 exposed an ID3 URL preservation issue in Lofty’s generic writer. The adapter normalizes URL items in its temporary write representation and verifies the re-read values against the original tag. The real-file copy test now succeeds for a composer edit. For MP3s with an edited field in both ID3v2 and ID3v1, the writer verifies the edit in both tags before installing the staged file.
 
-Metadata installation checks the open source file's identity, content and attributes immediately before exchange and verifies the displaced and installed files afterward. It does not use file leases or signal handlers. These checks do not guarantee isolation from concurrent external writers. An uncertain result is recorded as uncertain when possible, preserves its journaled staging path, and leaves the batch applying to block further batches for that library until reconciliation. If SQLite cannot record the result, the operation remains applying. Full reconciliation belongs to Phase 8.
+Metadata installation checks the open source file's identity, content and attributes immediately before exchange and verifies the displaced and installed files afterward. It does not use file leases or signal handlers. These checks do not guarantee isolation from concurrent external writers. An uncertain result is recorded as uncertain when possible, preserves its journaled staging path, and leaves the batch applying to block further batches for that library until reconciliation. If SQLite cannot record the result, the operation remains applying.
 
-Phase 8 is responsible for reconciliation and inspection of interrupted or uncertain operations, backup management and retention, and undo and rollback. Do not delete retained files while their purpose remains unresolved. Producer integration and user-facing workflows belong to later phases. Power-loss durability across all filesystems and coordination across separate databases are outside the Phase 7 contract.
+Do not delete retained files while their purpose remains unresolved. The operation engine makes no guarantee of power-loss durability across all filesystems or coordination across separate databases.
 
 ## History, undo, and restart
 
