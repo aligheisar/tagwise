@@ -9,16 +9,22 @@ use crate::{
     theme::Theme,
 };
 
+enum Fields {
+    Values,
+    Names,
+    Destination(OperationKind),
+}
+
 pub struct MetadataEditor {
     rows: Vec<(String, Option<String>)>,
     cursor: usize,
     input: Option<(bool, TextInput)>,
-    remove: bool,
+    fields: Fields,
 }
 
 impl MetadataEditor {
     pub fn new(kind: &OperationKind) -> Option<Self> {
-        let (rows, remove) = match kind {
+        let (rows, fields) = match kind {
             OperationKind::UpdateTags { tags } => (
                 tags.iter()
                     .flat_map(|(name, values)| {
@@ -32,11 +38,18 @@ impl MetadataEditor {
                         }
                     })
                     .collect(),
-                false,
+                Fields::Values,
             ),
             OperationKind::RemoveTags { fields } => (
                 fields.iter().map(|field| (field.clone(), None)).collect(),
-                true,
+                Fields::Names,
+            ),
+            OperationKind::RenameFile { destination }
+            | OperationKind::MoveFile { destination }
+            | OperationKind::RenameDirectory { destination }
+            | OperationKind::MoveDirectory { destination } => (
+                vec![("Destination".into(), Some(destination.clone()))],
+                Fields::Destination(kind.clone()),
             ),
             _ => return None,
         };
@@ -44,13 +57,15 @@ impl MetadataEditor {
             rows,
             cursor: 0,
             input: None,
-            remove,
+            fields,
         })
     }
 
     pub fn shortcuts(&self) -> &'static str {
         if self.input.is_some() {
             "Enter Confirm text  ·  Delete Clear text  ·  Esc Cancel text"
+        } else if matches!(self.fields, Fields::Destination(_)) {
+            "Enter Edit value  ·  s Save  ·  Esc Cancel"
         } else {
             "j/k Move  ·  g/G First/last  ·  f Edit field  ·  Enter Edit value  ·  n Add field  ·  + Add value  ·  Delete Remove row  ·  s Save  ·  Esc Cancel"
         }
@@ -79,20 +94,26 @@ impl MetadataEditor {
             return Ok(None);
         }
         match key {
-            KeyCode::Char('n') => {
+            KeyCode::Char('n') if !matches!(self.fields, Fields::Destination(_)) => {
                 self.cursor = self.rows.len();
                 self.rows.push((String::new(), None));
                 self.input = Some((true, TextInput::new(String::new(), InputKind::Text)));
             }
-            KeyCode::Char('+') if !self.remove && !self.rows.is_empty() => {
+            KeyCode::Char('+')
+                if matches!(self.fields, Fields::Values) && !self.rows.is_empty() =>
+            {
                 let name = self.rows[self.cursor].0.clone();
                 self.cursor += 1;
                 self.rows.insert(self.cursor, (name, None));
                 self.input = Some((false, TextInput::new(String::new(), InputKind::Text)));
             }
-            KeyCode::Char('f') | KeyCode::Enter if !self.rows.is_empty() => {
+            KeyCode::Char('f') | KeyCode::Enter
+                if !self.rows.is_empty()
+                    && (key == KeyCode::Enter
+                        || !matches!(self.fields, Fields::Destination(_))) =>
+            {
                 let (name, value) = &self.rows[self.cursor];
-                let field = self.remove || key == KeyCode::Char('f');
+                let field = matches!(self.fields, Fields::Names) || key == KeyCode::Char('f');
                 self.input = Some((
                     field,
                     TextInput::new(
@@ -105,7 +126,9 @@ impl MetadataEditor {
                     ),
                 ));
             }
-            KeyCode::Delete if !self.rows.is_empty() => {
+            KeyCode::Delete
+                if !self.rows.is_empty() && !matches!(self.fields, Fields::Destination(_)) =>
+            {
                 self.rows.remove(self.cursor);
                 self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
             }
@@ -115,20 +138,36 @@ impl MetadataEditor {
                         && self.rows.iter().all(|(name, _)| !name.trim().is_empty()),
                     "Add a name for every field before saving"
                 );
-                let kind = if self.remove {
-                    let mut fields: Vec<_> =
-                        self.rows.iter().map(|(name, _)| name.clone()).collect();
-                    fields.sort();
-                    fields.dedup();
-                    OperationKind::RemoveTags { fields }
-                } else {
-                    let mut tags = Tags::new();
-                    for (name, value) in &self.rows {
-                        tags.entry(name.clone())
-                            .or_default()
-                            .extend(value.iter().cloned());
+                let kind = match &self.fields {
+                    Fields::Destination(kind) => {
+                        let mut kind = kind.clone();
+                        match &mut kind {
+                            OperationKind::RenameFile { destination }
+                            | OperationKind::MoveFile { destination }
+                            | OperationKind::RenameDirectory { destination }
+                            | OperationKind::MoveDirectory { destination } => {
+                                *destination = self.rows[0].1.clone().unwrap_or_default();
+                            }
+                            _ => unreachable!("destination editor requires a rename or move"),
+                        }
+                        kind
                     }
-                    OperationKind::UpdateTags { tags }
+                    Fields::Names => {
+                        let mut fields: Vec<_> =
+                            self.rows.iter().map(|(name, _)| name.clone()).collect();
+                        fields.sort();
+                        fields.dedup();
+                        OperationKind::RemoveTags { fields }
+                    }
+                    Fields::Values => {
+                        let mut tags = Tags::new();
+                        for (name, value) in &self.rows {
+                            tags.entry(name.clone())
+                                .or_default()
+                                .extend(value.iter().cloned());
+                        }
+                        OperationKind::UpdateTags { tags }
+                    }
                 };
                 return Ok(Some(kind));
             }
@@ -157,7 +196,7 @@ impl MetadataEditor {
                     _ => Span::styled(field.escape_debug().to_string(), theme.folder),
                 };
                 let mut row = vec![name];
-                if !self.remove {
+                if !matches!(self.fields, Fields::Names) {
                     row.push(Span::raw("  "));
                     row.push(match draft {
                         Some((false, input)) => input.span(theme),
@@ -180,6 +219,40 @@ impl MetadataEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edits_rename_destination_through_the_shared_value_row() {
+        let kind = OperationKind::RenameFile {
+            destination: "old.mp3".into(),
+        };
+        let mut editor = MetadataEditor::new(&kind).unwrap();
+        for key in [
+            KeyCode::Delete,
+            KeyCode::Char('n'),
+            KeyCode::Char('f'),
+            KeyCode::Char('+'),
+        ] {
+            assert!(editor.key(key).unwrap().is_none());
+        }
+        let rows = editor.lines(0, 4, &Theme::default());
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].to_string().contains("Destination  old.mp3"));
+
+        for key in [
+            KeyCode::Enter,
+            KeyCode::Delete,
+            KeyCode::Char('x'),
+            KeyCode::Enter,
+        ] {
+            assert!(editor.key(key).unwrap().is_none());
+        }
+        assert_eq!(
+            editor.key(KeyCode::Char('s')).unwrap(),
+            Some(OperationKind::RenameFile {
+                destination: "x".into(),
+            })
+        );
+    }
 
     #[test]
     fn edits_one_value_without_replacing_the_rest_of_the_array() {
