@@ -16,7 +16,11 @@ mod tree;
 mod welcome;
 mod workspace;
 
-use std::{io, path::Path, time::Duration};
+use std::{
+    io,
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use anyhow::Result;
 use crossterm::{
@@ -81,7 +85,16 @@ fn run() -> Result<()> {
         let mut apply: Option<apply::Apply> = None;
         let mut history: Option<history::History> = None;
         let mut settings: Option<settings::Settings> = None;
+        let folder_check_interval = Duration::from_secs(2);
+        let mut next_folder_check = Instant::now() + folder_check_interval;
         loop {
+            if Instant::now() >= next_folder_check {
+                welcome.refresh_folders();
+                if welcome.active_library().is_none() {
+                    overview = None;
+                }
+                next_folder_check = Instant::now() + folder_check_interval;
+            }
             if let Some(history) = &mut history {
                 history.update(&plugins.conn);
             }
@@ -116,15 +129,20 @@ fn run() -> Result<()> {
                     },
                 )
             })?;
-            if (history.as_ref().is_some_and(history::History::running)
+            let working = history.as_ref().is_some_and(history::History::running)
                 || apply.as_ref().is_some_and(apply::Apply::running)
                 || review.as_ref().is_some_and(review::Review::running)
                 || scan.as_ref().is_some_and(scan::Scan::running)
                 || producers
                     .as_ref()
-                    .is_some_and(producers::Producers::loading))
-                && !event::poll(Duration::from_millis(25))?
-            {
+                    .is_some_and(producers::Producers::loading);
+            let until_folder_check = next_folder_check.saturating_duration_since(Instant::now());
+            let timeout = if working {
+                until_folder_check.min(Duration::from_millis(25))
+            } else {
+                until_folder_check
+            };
+            if !event::poll(timeout)? {
                 continue;
             }
             let Event::Key(key) = event::read()? else {
@@ -360,10 +378,8 @@ fn run() -> Result<()> {
                             )
                         }));
                     }
-                    welcome::Action::Overview => {
-                        if let Some(library) = welcome.active_library() {
-                            overview = Some(overview::Overview::load(&plugins.conn, library));
-                        }
+                    welcome::Action::History(id) => {
+                        history = Some(history::History::open(&plugins.conn, id));
                     }
                     welcome::Action::Scan => {
                         if let Some(library) = welcome.active_library() {
