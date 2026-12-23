@@ -4,7 +4,7 @@ use crossterm::event::KeyCode;
 use ratatui::text::{Line, Span, Text};
 use rusqlite::Connection;
 use tagwise_core::IndexedFile;
-use tagwise_database::{RegisteredLibrary, indexed_files};
+use tagwise_database::{RegisteredLibrary, indexed_file_summaries};
 
 use crate::{
     theme::Theme,
@@ -18,7 +18,7 @@ enum Row {
 
 pub struct Overview {
     root: String,
-    files: Vec<IndexedFile>,
+    files: Vec<(IndexedFile, usize)>,
     missing: usize,
     tree: Tree<usize>,
     rows: Vec<(usize, Row)>,
@@ -29,13 +29,13 @@ pub struct Overview {
 
 impl Overview {
     pub fn load(conn: &Connection, library: &RegisteredLibrary) -> Self {
-        let (files, error) = match indexed_files(conn, &library.id) {
+        let (files, error) = match indexed_file_summaries(conn, &library.id) {
             Ok(files) => (files, None),
             Err(error) => (Vec::new(), Some(error.to_string())),
         };
-        let missing = files.iter().filter(|file| file.missing).count();
+        let missing = files.iter().filter(|(file, _)| file.missing).count();
         let mut tree = Tree::default();
-        for (index, file) in files.iter().enumerate() {
+        for (index, (file, _)) in files.iter().enumerate() {
             tree.push(&file.path, index);
         }
         let mut overview = Self {
@@ -142,7 +142,7 @@ impl Overview {
                     theme.folder,
                 )],
                 Row::File(index) => {
-                    let file = &self.files[*index];
+                    let (file, _) = &self.files[*index];
                     let mut spans = vec![Span::styled(
                         format!("  {}", tree::name(&file.path).escape_debug()),
                         theme.file,
@@ -159,7 +159,7 @@ impl Overview {
     }
 
     pub fn inspector(&self) -> Text<'static> {
-        let file = match self.rows.get(self.cursor) {
+        let (file, artwork_count) = match self.rows.get(self.cursor) {
             Some((_, Row::File(index))) => &self.files[*index],
             Some((_, Row::Folder(path))) => return Text::from(format!("{}/", path.escape_debug())),
             None => {
@@ -168,11 +168,7 @@ impl Overview {
         };
         let mut lines = vec![
             file.path.escape_debug().to_string(),
-            format!(
-                "{} bytes  ·  {} artwork",
-                file.state.size,
-                file.metadata.artwork.len()
-            ),
+            format!("{} bytes  ·  {} artwork", file.state.size, artwork_count),
         ];
         for (key, values) in &file.metadata.tags {
             lines.push(format!(

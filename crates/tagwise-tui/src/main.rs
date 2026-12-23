@@ -77,6 +77,7 @@ fn run() -> Result<()> {
         let mut help = false;
         let mut import = None::<legacy::Import>;
         let mut producers: Option<producers::Producers> = None;
+        let mut cached_producers = None;
         let mut review: Option<review::Review> = None;
         let mut apply: Option<apply::Apply> = None;
         let mut history: Option<history::History> = None;
@@ -131,7 +132,7 @@ fn run() -> Result<()> {
                 || producers
                     .as_ref()
                     .is_some_and(producers::Producers::loading))
-                && !event::poll(Duration::from_millis(100))?
+                && !event::poll(Duration::from_millis(25))?
             {
                 continue;
             }
@@ -206,7 +207,7 @@ fn run() -> Result<()> {
                         KeyCode::Enter | KeyCode::Esc => {
                             apply = None;
                             review = None;
-                            producers = None;
+                            cached_producers = producers.take().or(cached_producers);
                             if let Some(library) = welcome.active_library() {
                                 overview = Some(overview::Overview::load(&plugins.conn, library));
                             }
@@ -248,7 +249,7 @@ fn run() -> Result<()> {
                     match key.code {
                         key if screen.editing() => screen.edit(key, &mut plugins),
                         KeyCode::Char('q') => break,
-                        KeyCode::Esc | KeyCode::Char('b') => producers = None,
+                        KeyCode::Esc | KeyCode::Char('b') => cached_producers = producers.take(),
                         KeyCode::Char('i') => screen.begin_install(),
                         KeyCode::Delete => screen.begin_remove(),
                         KeyCode::Char('x' | 'X') => {
@@ -282,11 +283,13 @@ fn run() -> Result<()> {
                     KeyCode::Char('q') => break,
                     KeyCode::Esc | KeyCode::Char('b') => overview = None,
                     KeyCode::Char('p') => {
-                        producers = Some(producers::Producers::start(
-                            plugins.manager.clone(),
-                            plugins.database.clone(),
-                            plugins.legacy.clone(),
-                        ));
+                        producers = Some(cached_producers.take().unwrap_or_else(|| {
+                            producers::Producers::start(
+                                plugins.manager.clone(),
+                                plugins.database.clone(),
+                                plugins.legacy.clone(),
+                            )
+                        }));
                     }
                     KeyCode::Char('H') => {
                         if let Some(library) = welcome.active_library() {
@@ -314,11 +317,13 @@ fn run() -> Result<()> {
                 match welcome.key(key.code, &mut plugins.conn) {
                     welcome::Action::Quit => break,
                     welcome::Action::Producers => {
-                        producers = Some(producers::Producers::start(
-                            plugins.manager.clone(),
-                            plugins.database.clone(),
-                            plugins.legacy.clone(),
-                        ));
+                        producers = Some(cached_producers.take().unwrap_or_else(|| {
+                            producers::Producers::start(
+                                plugins.manager.clone(),
+                                plugins.database.clone(),
+                                plugins.legacy.clone(),
+                            )
+                        }));
                     }
                     welcome::Action::Overview => {
                         if let Some(library) = welcome.active_library() {

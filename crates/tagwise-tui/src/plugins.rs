@@ -1,7 +1,4 @@
-use std::{
-    env, fs,
-    path::{Path, PathBuf},
-};
+use std::{env, fs, path::PathBuf};
 
 use anyhow::{Result, anyhow};
 use rusqlite::Connection;
@@ -38,10 +35,6 @@ impl Plugins {
         if let Some(paths) = env::var_os("TAGWISE_BUILTIN_PLUGIN_DIRS") {
             built_in.extend(env::split_paths(&paths));
         }
-        let source_plugins = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
-        if !built_in.iter().any(|path| path.is_dir()) && source_plugins.is_dir() {
-            built_in.push(source_plugins);
-        }
         let manager = ProducerManager {
             installed: env::var_os("TAGWISE_PLUGIN_DIR")
                 .map_or_else(|| config.join("plugins"), PathBuf::from),
@@ -59,17 +52,21 @@ impl Plugins {
     }
 
     pub fn prepare(&mut self, id: &str, library: &str, batch: &str) -> Result<()> {
-        let registry = self.manager.refresh(&self.conn);
+        let registry = self.manager.refresh_with_bundled(&self.conn, None);
         for diagnostic in &registry.diagnostics {
             eprintln!("{}: {}", diagnostic.path.display(), diagnostic.message);
         }
-        let run = registry.run(&mut self.conn, id, library, batch)?;
+        let run = crate::logging::timed("run producer and validate proposals", || {
+            registry.run(&mut self.conn, id, library, batch)
+        })?;
         let timestamp: String =
             self.conn
                 .query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", [], |row| {
                     row.get(0)
                 })?;
-        tagwise_database::operation_store::prepare(&mut self.conn, &run.batch, &timestamp)?;
+        crate::logging::timed("save operation batch", || {
+            tagwise_database::operation_store::prepare(&mut self.conn, &run.batch, &timestamp)
+        })?;
         if !run.stderr.is_empty() {
             eprintln!("{}", run.stderr);
         }
@@ -84,11 +81,13 @@ impl Plugins {
     }
 
     pub fn preview(&mut self, library: &str, ids: &[String]) -> Result<()> {
-        let registry = self.manager.refresh(&self.conn);
+        let registry = self.manager.refresh_with_bundled(&self.conn, None);
         for diagnostic in &registry.diagnostics {
             eprintln!("{}: {}", diagnostic.path.display(), diagnostic.message);
         }
-        let projection = registry.preview_ordered(&mut self.conn, ids, library)?;
+        let projection = crate::logging::timed("preview producer changes", || {
+            registry.preview_ordered(&mut self.conn, ids, library)
+        })?;
         println!("{}", serde_json::to_string_pretty(&projection)?);
         Ok(())
     }

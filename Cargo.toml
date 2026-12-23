@@ -9,9 +9,14 @@ license = "MIT"
 
 [workspace.dependencies]
 anyhow = "1"
+rayon = "1"
 crossterm = "0.28"
 ratatui = "0.29"
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
+
+# Keep streaming file verification fast when running the TUI with cargo run.
+[profile.dev.package.sha2]
+opt-level = 3

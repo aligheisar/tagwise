@@ -12,7 +12,7 @@ use rusqlite::Connection;
 use tagwise_core::{
     ExpectedFileState, Operation, OperationBatch, OperationKind, ReviewStatus, Tags,
 };
-use tagwise_database::{indexed_files, operation_store};
+use tagwise_database::{indexed_files_for_tags, operation_store};
 use tagwise_producer_manager::Registry;
 
 use crate::{
@@ -87,21 +87,28 @@ impl Review {
         let spawn = thread::Builder::new()
             .name("tagwise-proposals".into())
             .spawn(move || {
-                let mut conn = tagwise_database::open(database)?;
-                let (batch_id, timestamp): (String, String) = conn.query_row(
-                    "SELECT lower(hex(randomblob(16))), strftime('%Y-%m-%dT%H:%M:%fZ','now')",
-                    [],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )?;
-                let run = registry.run_ordered(&mut conn, &ids, &library, &batch_id)?;
-                operation_store::prepare(&mut conn, &run.batch, &timestamp)?;
-                let diagnostics = run
-                    .diagnostics
-                    .iter()
-                    .map(|diagnostic| format!("{diagnostic:?}"))
-                    .chain((!run.stderr.is_empty()).then_some(run.stderr))
-                    .collect();
-                Ok((batch_id, diagnostics))
+                crate::logging::timed("generate operations", || {
+                    let mut conn = tagwise_database::open(database)?;
+                    let (batch_id, timestamp): (String, String) = conn.query_row(
+                        "SELECT lower(hex(randomblob(16))), strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )?;
+                    let run =
+                        crate::logging::timed("run producers and preflight proposals", || {
+                            registry.run_for_review(&mut conn, &ids, &library, &batch_id)
+                        })?;
+                    crate::logging::timed("save operation batch", || {
+                        operation_store::prepare(&mut conn, &run.batch, &timestamp)
+                    })?;
+                    let diagnostics = run
+                        .diagnostics
+                        .iter()
+                        .map(|diagnostic| format!("{diagnostic:?}"))
+                        .chain((!run.stderr.is_empty()).then_some(run.stderr))
+                        .collect();
+                    Ok((batch_id, diagnostics))
+                })
             });
         match spawn {
             Ok(worker) => screen.generation = Some(worker),
@@ -137,7 +144,7 @@ impl Review {
     }
 
     fn load(&mut self, conn: &Connection, id: Option<&str>) {
-        let result = (|| -> Result<()> {
+        let result = crate::logging::timed("load review batch", || -> Result<()> {
             self.batches = operation_store::prepared_batches(conn, &self.library)?;
             if let Some(id) = id.or_else(|| self.batches.first().map(String::as_str)) {
                 let batch = operation_store::load(conn, id)?
@@ -148,13 +155,13 @@ impl Review {
                     return Err(anyhow!("batch is no longer available for review"));
                 }
                 self.batch = Some(batch);
-                self.tags = indexed_files(conn, &self.library)?
+                self.tags = indexed_files_for_tags(conn, &self.library)?
                     .into_iter()
                     .map(|file| (file.id, (file.state, file.metadata.tags)))
                     .collect();
             }
             Ok(())
-        })();
+        });
         self.rebuild_rows();
         self.cursor = 0;
         self.details_scroll = 0;

@@ -337,6 +337,16 @@ fn validate_with_vacancy(
     operation: &Operation,
     vacated: Option<&ExpectedFileState>,
 ) -> Result<ValidatedOperation, ValidationError> {
+    validate_operation(root, library_id, operation, vacated, true)
+}
+
+fn validate_operation(
+    root: &Path,
+    library_id: &str,
+    operation: &Operation,
+    vacated: Option<&ExpectedFileState>,
+    verify_content: bool,
+) -> Result<ValidatedOperation, ValidationError> {
     operation
         .validate()
         .map_err(|e| ValidationError::Invalid(e.into()))?;
@@ -375,7 +385,11 @@ fn validate_with_vacancy(
             "file operations require a SHA-256 content hash".into(),
         ));
     }
-    let actual = match capture_expected_state(&source, &operation.expected) {
+    let actual = match if verify_content || directory {
+        capture_expected_state(&source, &operation.expected)
+    } else {
+        capture_state(&source, false)
+    } {
         Ok(state) => state,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return Err(ValidationError::Conflict(Conflict {
@@ -386,7 +400,10 @@ fn validate_with_vacancy(
         }
         Err(e) => return Err(classify_path_error(e, operation, "source")),
     };
-    if actual != operation.expected {
+    if actual.size != operation.expected.size
+        || actual.modified_unix_nanos != operation.expected.modified_unix_nanos
+        || ((verify_content || directory) && actual.content_hash != operation.expected.content_hash)
+    {
         return Err(ValidationError::Conflict(Conflict {
             reason: "source has changed".into(),
             expected: operation.expected.clone(),
@@ -558,6 +575,66 @@ pub fn validate_projected_proposal(
         .map_err(|error| ExecuteError::Invalid(error.to_string()))?;
     op.review = ReviewStatus::Pending;
     Ok(op)
+}
+
+/// Select the preflight for pending proposals. Approval and execution
+/// independently verify the full content hash.
+#[derive(Clone, Copy)]
+pub enum ProposalPreflight {
+    VerifyContent,
+    CheckFileAttributes,
+}
+
+/// Check a group of indexed file proposals before exposing the batch for review.
+pub fn validate_file_proposals(
+    conn: &rusqlite::Connection,
+    library_id: &str,
+    producer_id: &str,
+    preflight: ProposalPreflight,
+    proposals: Vec<(
+        &tagwise_core::IndexedFile,
+        String,
+        OperationKind,
+        Option<&ExpectedFileState>,
+    )>,
+) -> Result<Vec<Operation>, (usize, ExecuteError)> {
+    use rayon::prelude::*;
+
+    if proposals.is_empty() {
+        return Ok(Vec::new());
+    }
+    let guard = registered_guard(conn, library_id).map_err(|error| (0, error))?;
+    let validate = |(file, id, kind, vacated): (
+        &tagwise_core::IndexedFile,
+        String,
+        OperationKind,
+        Option<&ExpectedFileState>,
+    )| {
+        let mut op = indexed_file_proposal(file, &id, producer_id, kind)?;
+        op.review = ReviewStatus::Accepted;
+        validate_operation(
+            &guard.path,
+            library_id,
+            &op,
+            vacated,
+            matches!(preflight, ProposalPreflight::VerifyContent),
+        )
+        .map_err(|error| ExecuteError::Invalid(error.to_string()))?;
+        op.review = ReviewStatus::Pending;
+        Ok(op)
+    };
+    let results: Vec<_> = match preflight {
+        ProposalPreflight::VerifyContent => proposals.into_par_iter().map(validate).collect(),
+        ProposalPreflight::CheckFileAttributes => proposals.into_iter().map(validate).collect(),
+    };
+    guard
+        .check()
+        .map_err(|error| (0, ExecuteError::Invalid(error.to_string())))?;
+    results
+        .into_iter()
+        .enumerate()
+        .map(|(index, result)| result.map_err(|error| (index, error)))
+        .collect()
 }
 
 /// Capture a full directory-tree baseline when constructing a directory

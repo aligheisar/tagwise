@@ -51,26 +51,28 @@ impl Scan {
         let spawn = thread::Builder::new()
             .name("tagwise-scan".into())
             .spawn(move || {
-                let mut conn = tagwise_database::open(database)?;
-                let concurrency =
-                    crate::settings::read_limit("TAGWISE_FILESYSTEM_CONCURRENCY", 32, 256)
-                        .map_err(|error| {
-                            tagwise_database::DatabaseError::Invalid(error.to_string())
-                        })?;
-                tracing::info!(%library, concurrency, "scan started");
-                let result = tagwise_database::synchronize_cancellable(
-                    &mut conn,
-                    &library,
-                    &tagwise_metadata::LoftyMetadata,
-                    mode,
-                    concurrency,
-                    || requested.load(Ordering::Relaxed),
-                    &mut |event| {
-                        shared.lock().unwrap().record(event);
-                    },
-                );
-                tracing::info!(%library, ?result, "scan finished");
-                result
+                crate::logging::timed("scan", || {
+                    let mut conn = tagwise_database::open(database)?;
+                    let concurrency =
+                        crate::settings::read_limit("TAGWISE_FILESYSTEM_CONCURRENCY", 8, 256)
+                            .map_err(|error| {
+                                tagwise_database::DatabaseError::Invalid(error.to_string())
+                            })?;
+                    tracing::info!(%library, concurrency, "scan started");
+                    let result = tagwise_database::synchronize_cancellable(
+                        &mut conn,
+                        &library,
+                        &tagwise_metadata::LoftyMetadata,
+                        mode,
+                        concurrency,
+                        || requested.load(Ordering::Relaxed),
+                        &mut |event| {
+                            shared.lock().unwrap().record(event);
+                        },
+                    );
+                    tracing::info!(%library, ?result, "scan finished");
+                    result
+                })
             });
         let (worker, error) = match spawn {
             Ok(worker) => (Some(worker), None),

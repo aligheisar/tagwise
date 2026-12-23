@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+rayon.workspace = true
+tracing.workspace = true
 rusqlite.workspace = true
 thiserror.workspace = true
 tagwise-filesystem = { path = "../tagwise-filesystem" }

@@ -10,9 +10,10 @@ use std::{
 use rusqlite::{Connection, params};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use tagwise_operations::ProposalPreflight;
 use tagwise_plugin_protocol::{Arguments, LibrarySnapshot, OperationKind, ProposalTarget, VERSION};
 
-use crate::{ExecutableProducer, ProducerRun};
+use crate::{Backend, ProducerRun, ProducerRunner};
 
 use anyhow::{Result, anyhow};
 
@@ -27,7 +28,7 @@ pub struct ProducerManager {
 
 #[derive(Default)]
 pub struct Registry {
-    pub producers: BTreeMap<String, ExecutableProducer>,
+    pub producers: BTreeMap<String, ProducerRunner>,
     pub diagnostics: Vec<PluginDiagnostic>,
     removable: BTreeMap<String, PathBuf>,
 }
@@ -184,7 +185,15 @@ impl Registry {
         ids: &[String],
         library_id: &str,
     ) -> Result<LibrarySnapshot> {
-        Ok(self.project_ordered(conn, ids, library_id, None)?.0)
+        Ok(self
+            .project_ordered(
+                conn,
+                ids,
+                library_id,
+                None,
+                ProposalPreflight::VerifyContent,
+            )?
+            .0)
     }
 
     pub fn run_ordered(
@@ -197,8 +206,42 @@ impl Registry {
         if let [id] = ids {
             return self.run(conn, id, library_id, batch_id);
         }
-        let (_, run) = self.project_ordered(conn, ids, library_id, Some(batch_id))?;
+        let (_, run) = self.project_ordered(
+            conn,
+            ids,
+            library_id,
+            Some(batch_id),
+            ProposalPreflight::VerifyContent,
+        )?;
         Ok(run)
+    }
+
+    /// Prepare an interactive review. File proposals use the indexed hash as
+    /// their baseline and get full content verification when accepted.
+    pub fn run_for_review(
+        &self,
+        conn: &mut Connection,
+        ids: &[String],
+        library_id: &str,
+        batch_id: &str,
+    ) -> Result<ProducerRun> {
+        let preflight = ProposalPreflight::CheckFileAttributes;
+        if let [id] = ids {
+            let config = self.configuration(conn, id)?;
+            if !config.enabled {
+                return Err(anyhow!("producer {id:?} is disabled"));
+            }
+            return Ok(self.get(id)?.run_with_preflight(
+                conn,
+                library_id,
+                batch_id,
+                config.arguments,
+                preflight,
+            )?);
+        }
+        Ok(self
+            .project_ordered(conn, ids, library_id, Some(batch_id), preflight)?
+            .1)
     }
 
     pub fn enabled_ids(&self, conn: &Connection) -> Result<Vec<String>> {
@@ -217,6 +260,7 @@ impl Registry {
         ids: &[String],
         library_id: &str,
         batch_id: Option<&str>,
+        preflight: ProposalPreflight,
     ) -> Result<(LibrarySnapshot, ProducerRun)> {
         let producers = ids
             .iter()
@@ -233,7 +277,7 @@ impl Registry {
         let library = tagwise_database::LibraryService::new(conn)
             .get(library_id)?
             .ok_or_else(|| anyhow!("library is not registered"))?;
-        let files = tagwise_database::indexed_files(conn, library_id)?;
+        let files = tagwise_database::indexed_files_for_tags(conn, library_id)?;
         let indexed: HashMap<_, _> = files.iter().map(|file| (file.id.as_str(), file)).collect();
         let root = library.root.clone();
         let originals: HashMap<_, _> = files
@@ -247,6 +291,11 @@ impl Registry {
             .iter()
             .enumerate()
             .map(|(index, file)| (file.id.clone(), index))
+            .collect();
+        let mut occupied: std::collections::HashSet<_> = projection
+            .files
+            .iter()
+            .map(|file| file.path.clone())
             .collect();
         let mut run = ProducerRun {
             batch: tagwise_core::OperationBatch {
@@ -269,6 +318,7 @@ impl Registry {
                 let _ = writeln!(run.stderr, "{}: {stderr}", metadata.title);
             }
             let mut input_tags = HashMap::new();
+            let mut validations = Vec::new();
             for proposal in output.proposals {
                 let ProposalTarget::File { id } = proposal.target else {
                     return Err(anyhow!(
@@ -314,11 +364,7 @@ impl Registry {
                     {
                         return Err(anyhow!("rename must remain in the same directory"));
                     }
-                    if projection
-                        .files
-                        .iter()
-                        .any(|file| file.path == *destination)
-                    {
+                    if occupied.contains(destination) {
                         return Err(anyhow!(
                             "projected destination {destination:?} already exists"
                         ));
@@ -339,17 +385,11 @@ impl Registry {
                     };
                 }
                 if let Some(batch_id) = batch_id {
-                    let operation_id = format!("{batch_id}:{}", run.batch.operations.len());
-                    let operation = tagwise_operations::validate_projected_proposal(
-                        conn,
-                        indexed[id.as_str()],
-                        &operation_id,
-                        &metadata.id,
-                        kind.clone(),
-                        vacated,
-                    )
-                    .map_err(|error| anyhow!("{}: {error}", metadata.title))?;
-                    run.batch.operations.push(operation);
+                    let operation_id = format!(
+                        "{batch_id}:{}",
+                        run.batch.operations.len() + validations.len()
+                    );
+                    validations.push((indexed[id.as_str()], operation_id, kind.clone(), vacated));
                 }
                 let file = &mut projection.files[index];
                 match kind {
@@ -369,12 +409,24 @@ impl Registry {
                     }
                     OperationKind::RenameFile { destination }
                     | OperationKind::MoveFile { destination } => {
+                        occupied.remove(&file.path);
+                        occupied.insert(destination.clone());
                         file.path = destination;
                     }
                     OperationKind::UpdateArtwork { .. } | OperationKind::RemoveArtwork {} => {}
                     _ => return Err(anyhow!("directory operations require a directory target")),
                 }
             }
+            run.batch.operations.extend(
+                tagwise_operations::validate_file_proposals(
+                    conn,
+                    library_id,
+                    &metadata.id,
+                    preflight,
+                    validations,
+                )
+                .map_err(|(_, error)| anyhow!("{}: {error}", metadata.title))?,
+            );
         }
         if batch_id.is_some() {
             run.batch.validate().map_err(anyhow::Error::msg)?;
@@ -399,7 +451,7 @@ impl Registry {
         Ok(())
     }
 
-    fn get(&self, id: &str) -> Result<&ExecutableProducer> {
+    fn get(&self, id: &str) -> Result<&ProducerRunner> {
         self.producers
             .get(id)
             .ok_or_else(|| anyhow!("producer {id:?} is unavailable"))
@@ -421,27 +473,51 @@ impl ProducerManager {
         self.refresh_with_legacy(conn, None)
     }
 
+    pub fn refresh_with_bundled(&self, conn: &Connection, legacy: Option<&Path>) -> Registry {
+        self.refresh_registry(
+            conn,
+            legacy,
+            !self.built_in.iter().any(|root| root.is_dir()),
+        )
+    }
+
     pub fn refresh_with_legacy(&self, conn: &Connection, legacy: Option<&Path>) -> Registry {
+        self.refresh_registry(conn, legacy, false)
+    }
+
+    fn refresh_registry(
+        &self,
+        conn: &Connection,
+        legacy: Option<&Path>,
+        bundled: bool,
+    ) -> Registry {
+        let started = std::time::Instant::now();
         let mut registry = Registry::default();
         for (root, removable) in std::iter::once((&self.installed, true))
             .chain(self.built_in.iter().map(|root| (root, false)))
         {
             match discover(root) {
                 Ok(projects) => {
-                    for project in projects {
-                        let result = self.load(&project).and_then(|producer| {
-                            register(
-                                conn,
-                                &mut registry,
-                                producer,
-                                removable.then(|| project.clone()),
-                            )
-                        });
-                        if let Err(error) = result {
-                            registry.diagnostics.push(PluginDiagnostic {
-                                path: project,
-                                message: error.to_string(),
+                    use rayon::prelude::*;
+
+                    for batch in projects.chunks(4) {
+                        let loaded: Vec<_> =
+                            batch.par_iter().map(|project| self.load(project)).collect();
+                        for (project, loaded) in batch.iter().zip(loaded) {
+                            let result = loaded.and_then(|producer| {
+                                register(
+                                    conn,
+                                    &mut registry,
+                                    producer,
+                                    removable.then(|| project.clone()),
+                                )
                             });
+                            if let Err(error) = result {
+                                registry.diagnostics.push(PluginDiagnostic {
+                                    path: project.clone(),
+                                    message: error.to_string(),
+                                });
+                            }
                         }
                     }
                 }
@@ -451,11 +527,33 @@ impl ProducerManager {
                 }),
             }
         }
+        if bundled {
+            use tagwise_builtins::Builtin::*;
+            for builtin in [
+                SplitArtistTags,
+                CombineArtistTags,
+                SetAlbumArtist,
+                RemixTag,
+                RemoveRemixTag,
+                Renamer,
+            ] {
+                let producer = ProducerRunner::builtin(builtin);
+                let id = producer.metadata().id.clone();
+                if !registry.producers.contains_key(&id)
+                    && let Err(error) = register(conn, &mut registry, producer, None)
+                {
+                    registry.diagnostics.push(PluginDiagnostic {
+                        path: PathBuf::from(id),
+                        message: error.to_string(),
+                    });
+                }
+            }
+        }
         if let Some(root) = legacy {
             match discover_legacy(root) {
                 Ok(modules) => {
                     for module in modules {
-                        let result = ExecutableProducer::legacy(&module)
+                        let result = ProducerRunner::legacy(&module)
                             .map_err(anyhow::Error::from)
                             .and_then(|producer| {
                                 register(conn, &mut registry, producer, Some(module.clone()))
@@ -474,6 +572,7 @@ impl ProducerManager {
                 }),
             }
         }
+        tracing::info!(target: "tagwise::producer", diagnostics = registry.diagnostics.len(), duration_ms = started.elapsed().as_secs_f64() * 1000.0, "producer discovery finished");
         registry
     }
 
@@ -508,7 +607,7 @@ impl ProducerManager {
         Ok(())
     }
 
-    fn load(&self, project: &Path) -> Result<ExecutableProducer> {
+    fn load(&self, project: &Path) -> Result<ProducerRunner> {
         let manifest = project.canonicalize()?.join("Cargo.toml");
         let project = manifest.parent().unwrap();
         let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
@@ -564,7 +663,7 @@ impl ProducerManager {
         let key = fingerprint(&metadata, &manifest, &compiler.stdout, &target, &builds)?;
         let artifact = builds.join(format!("{key}{}", std::env::consts::EXE_SUFFIX));
         if artifact.is_file() {
-            return Ok(ExecutableProducer::load(&artifact)?);
+            return Ok(ProducerRunner::load(&artifact)?);
         }
         let target_dir = tempfile::tempdir_in(&builds)?;
         let output = checked(
@@ -605,14 +704,16 @@ impl ProducerManager {
         temporary.flush()?;
         // Close the writable descriptor before describing the executable.
         let temporary = temporary.into_temp_path();
-        let mut producer = ExecutableProducer::load(&temporary)?;
+        let mut producer = ProducerRunner::load(&temporary)?;
         if fingerprint(&metadata, &manifest, &compiler.stdout, &target, &builds)? != key {
             return Err(anyhow!(
                 "plugin source changed during compilation; refresh to retry"
             ));
         }
         temporary.persist(&artifact)?;
-        producer.executable = artifact;
+        if let Backend::Process { executable, .. } = &mut producer.backend {
+            *executable = artifact;
+        }
         Ok(producer)
     }
 }
@@ -641,7 +742,7 @@ struct CargoTarget {
 fn register(
     conn: &Connection,
     registry: &mut Registry,
-    producer: ExecutableProducer,
+    producer: ProducerRunner,
     source: Option<PathBuf>,
 ) -> Result<()> {
     let metadata = producer.metadata();
