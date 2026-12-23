@@ -1,6 +1,8 @@
 //! Discovery, compilation, and execution of local Rust producers.
 mod process;
 mod registry;
+mod scaffold;
+pub use tagwise_plugin_protocol::ProducerMetadata;
 
 pub use registry::{PluginDiagnostic, ProducerConfig, ProducerManager, ProducerStep, Registry};
 
@@ -13,8 +15,8 @@ use rusqlite::Connection;
 use tagwise_core::{BatchStatus, OperationBatch};
 use tagwise_operations::ProposalPreflight;
 use tagwise_plugin_protocol::{
-    Arguments, DEFAULT_TIMEOUT, Diagnostic, FileSnapshot, LibrarySnapshot, ProducerMetadata,
-    ProducerOutput, ProposalTarget, Request, Response,
+    Arguments, DEFAULT_TIMEOUT, Diagnostic, FileSnapshot, LibrarySnapshot, ProducerOutput,
+    ProposalTarget, Request, Response,
 };
 
 #[derive(Debug, thiserror::Error)]

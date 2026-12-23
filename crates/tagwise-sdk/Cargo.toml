@@ -3,6 +3,9 @@ name = "tagwise-sdk"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Rust SDK for writing TagWise producer plugins"
+repository = "https://github.com/aligheisar/tagwise"
+readme = "README.md"
 
 [dependencies]
-tagwise-plugin-protocol = { path = "../tagwise-plugin-protocol" }
+tagwise-plugin-protocol = { version = "=0.1.1", path = "../tagwise-plugin-protocol" }

@@ -108,7 +108,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         } else if producers.editing() {
             producers.edit_shortcuts()
         } else {
-            "↑↓ j/k Move  ·  J/K Reorder  ·  a Add producer  ·  Enter Configure  ·  x Run steps  ·  X Run selected  ·  i Install  ·  dd/Delete Remove step  ·  u/R Undo/redo  ·  r Refresh  ·  , Settings  ·  Esc/b Back  ·  q Quit"
+            "↑↓ j/k Move  ·  J/K Reorder  ·  a Add producer  ·  Enter Configure  ·  x Run steps  ·  X Run selected  ·  n Create custom  ·  dd/Delete Remove step  ·  u/R Undo/redo  ·  r Refresh  ·  , Settings  ·  Esc/b Back  ·  q Quit"
         }
     } else if overview.is_some() {
         "j/k Browse  ·  h/l Collapse/expand  ·  s Scan  ·  p Producers  ·  v Review  ·  H History  ·  , Settings  ·  Esc/b Libraries  ·  q Quit"

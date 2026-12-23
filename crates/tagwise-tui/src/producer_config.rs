@@ -45,6 +45,15 @@ impl Config {
         }
     }
 
+    pub fn focus_required(&mut self, name: &str) {
+        if let Some(index) = self.fields.iter().position(|field| field.name == name) {
+            self.cursor = index;
+            self.error = Some(format!(
+                "Required argument {name:?} is empty. Press Enter to edit."
+            ));
+        }
+    }
+
     pub fn typing(&self) -> bool {
         self.input.is_some()
     }

@@ -45,11 +45,8 @@ fn cargo_discovery_cache_execution_and_removal() {
         builds: root.join("builds"),
         cargo: "cargo".into(),
     };
-    let source = root.join("local");
-    project(&source);
-    manager.install(&source).unwrap();
-    assert!(manager.install(&source).is_err());
     let installed = manager.installed.join("local");
+    project(&installed);
     let bad = builtin.join("bad-manifest");
     fs::create_dir_all(&bad).unwrap();
     fs::write(bad.join("Cargo.toml"), "not a manifest").unwrap();
@@ -330,4 +327,51 @@ fn ordered_review_allows_vacated_destinations_and_filters_repeated_tags() {
         ["Ordered title"]
     );
     assert_eq!(fs::read(music.join("b.mp3")).unwrap(), audio);
+}
+
+#[test]
+fn scaffolded_project_is_discovered_and_can_be_removed() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = ProducerManager {
+        installed: temp.path().join("plugins"),
+        built_in: Vec::new(),
+        builds: temp.path().join("builds"),
+        cargo: "cargo".into(),
+    };
+    let conn = tagwise_database::open(temp.path().join("test.sqlite")).unwrap();
+    let sdk = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tagwise-sdk");
+    let mut metadata = tagwise_plugin_protocol::ProducerMetadata {
+        id: "custom.example".into(),
+        name: "example".into(),
+        title: "My \"custom\" producer".into(),
+        description: "A starter producer".into(),
+        version: "0.1.0".into(),
+        tags: vec!["custom".into()],
+        arguments: Vec::new(),
+    };
+
+    let name = std::mem::replace(&mut metadata.name, "../escape".into());
+    assert!(manager.create_project(&metadata, Some(&sdk)).is_err());
+    metadata.name = name;
+    manager.create_project(&metadata, Some(&sdk)).unwrap();
+    assert!(manager.create_project(&metadata, Some(&sdk)).is_err());
+
+    let registry = manager.refresh(&conn);
+    assert!(
+        registry.diagnostics.is_empty(),
+        "{:?}",
+        registry
+            .diagnostics
+            .iter()
+            .map(|d| &d.message)
+            .collect::<Vec<_>>()
+    );
+    let producer = &registry.producers[&metadata.id];
+    assert_eq!(
+        serde_json::to_value(producer.metadata()).unwrap(),
+        serde_json::to_value(&metadata).unwrap()
+    );
+    assert!(registry.removable(&metadata.id));
+    registry.uninstall(&metadata.id).unwrap();
+    assert!(!manager.refresh(&conn).producers.contains_key(&metadata.id));
 }

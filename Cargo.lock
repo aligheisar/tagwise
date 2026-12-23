@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "all-fields-producer"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "tagwise-core",
  "tagwise-database",
@@ -57,7 +57,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "artist-tag-producer"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rusqlite",
  "tagwise-core",
@@ -129,7 +129,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "combine-artist-tags"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "tagwise-builtins",
  "tagwise-sdk",
@@ -731,7 +731,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "remix-tag"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "tagwise-builtins",
  "tagwise-sdk",
@@ -739,7 +739,7 @@ dependencies = [
 
 [[package]]
 name = "remove-remix-tag"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "tagwise-builtins",
  "tagwise-sdk",
@@ -747,7 +747,7 @@ dependencies = [
 
 [[package]]
 name = "renamer"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "tagwise-builtins",
  "tagwise-sdk",
@@ -856,7 +856,7 @@ dependencies = [
 
 [[package]]
 name = "set-album-artist"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "tagwise-builtins",
  "tagwise-sdk",
@@ -933,7 +933,7 @@ checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
 name = "split-artist-tags"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "tagwise-builtins",
  "tagwise-sdk",
@@ -997,14 +997,14 @@ dependencies = [
 
 [[package]]
 name = "tagwise-builtins"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "tagwise-sdk",
 ]
 
 [[package]]
 name = "tagwise-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1012,7 +1012,7 @@ dependencies = [
 
 [[package]]
 name = "tagwise-database"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rayon",
  "rusqlite",
@@ -1029,14 +1029,14 @@ dependencies = [
 
 [[package]]
 name = "tagwise-filesystem"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "tempfile",
 ]
 
 [[package]]
 name = "tagwise-metadata"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "lofty",
  "tagwise-core",
@@ -1046,7 +1046,7 @@ dependencies = [
 
 [[package]]
 name = "tagwise-operations"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rayon",
  "rusqlite",
@@ -1063,7 +1063,7 @@ dependencies = [
 
 [[package]]
 name = "tagwise-plugin-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1073,7 +1073,7 @@ dependencies = [
 
 [[package]]
 name = "tagwise-producer-manager"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "rayon",
@@ -1095,14 +1095,14 @@ dependencies = [
 
 [[package]]
 name = "tagwise-sdk"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "tagwise-plugin-protocol",
 ]
 
 [[package]]
 name = "tagwise-tui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "crossterm",
