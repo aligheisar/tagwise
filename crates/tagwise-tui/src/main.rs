@@ -161,6 +161,56 @@ fn run() -> Result<()> {
                 help = true;
                 continue;
             }
+            // Number keys switch top-level views only when no operation or editor is active.
+            let can_navigate = !welcome.editing()
+                && !review.as_ref().is_some_and(|s| s.editing() || s.running())
+                && !producers
+                    .as_ref()
+                    .is_some_and(|s| s.editing() || s.loading())
+                && !history.as_ref().is_some_and(history::History::running)
+                && apply.is_none()
+                && scan.is_none();
+            if can_navigate && matches!(key.code, KeyCode::Char('1'..='5')) {
+                let target = key.code;
+                if matches!(target, KeyCode::Char('2' | '3' | '4'))
+                    && welcome.active_library().is_none()
+                {
+                    continue;
+                }
+                settings = None;
+                history = None;
+                review = None;
+                cached_producers = producers.take().or(cached_producers);
+                match target {
+                    KeyCode::Char('1') => overview = None,
+                    KeyCode::Char('2') => {
+                        overview = welcome
+                            .active_library()
+                            .map(|library| overview::Overview::load(&plugins.conn, library));
+                    }
+                    KeyCode::Char('3') => {
+                        review = welcome
+                            .active_library()
+                            .map(|library| review::Review::open(&plugins.conn, library.id.clone()));
+                    }
+                    KeyCode::Char('4') => {
+                        history = welcome.active_library().map(|library| {
+                            history::History::open(&plugins.conn, library.id.clone())
+                        });
+                    }
+                    KeyCode::Char('5') => {
+                        producers = Some(cached_producers.take().unwrap_or_else(|| {
+                            producers::Producers::start(
+                                plugins.manager.clone(),
+                                plugins.database.clone(),
+                                plugins.legacy.clone(),
+                            )
+                        }));
+                    }
+                    _ => unreachable!(),
+                }
+                continue;
+            }
             if let Some(screen) = &mut settings {
                 match key.code {
                     KeyCode::Char('q') => break,

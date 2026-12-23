@@ -53,6 +53,8 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         "Review"
     } else if producers.is_some() {
         "Producers"
+    } else if overview.is_some() {
+        "Overview"
     } else {
         "Libraries"
     };
@@ -159,23 +161,47 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
     if rail_visible {
         let nav = vec![
             Line::styled(
-                " Libraries",
-                if producers.is_some() || settings.is_some() {
-                    theme.muted
-                } else {
-                    theme.accent
-                },
-            ),
-            Line::styled(
-                " Producers",
-                if producers.is_some() {
+                " 1 Libraries",
+                if section == "Libraries" {
                     theme.accent
                 } else {
                     theme.muted
                 },
             ),
             Line::styled(
-                " Settings",
+                " 2 Overview",
+                if section == "Overview" {
+                    theme.accent
+                } else {
+                    theme.muted
+                },
+            ),
+            Line::styled(
+                " 3 Review",
+                if section == "Review" {
+                    theme.accent
+                } else {
+                    theme.muted
+                },
+            ),
+            Line::styled(
+                " 4 History",
+                if section == "History" {
+                    theme.accent
+                } else {
+                    theme.muted
+                },
+            ),
+            Line::styled(
+                " 5 Producers",
+                if section == "Producers" {
+                    theme.accent
+                } else {
+                    theme.muted
+                },
+            ),
+            Line::styled(
+                " , Settings",
                 if settings.is_some() {
                     theme.accent
                 } else {
