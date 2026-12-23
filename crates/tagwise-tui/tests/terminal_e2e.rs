@@ -449,8 +449,10 @@ fn persists_confirmed_producer_arguments_without_a_save_key() {
             ("\x1b[?25l", b"p"),
             ("Typed", b"a j\r9\r"),
             ("constraints", b"\x7f3\rj j\rMix\r"),
-            ("Mix", b"\rextra\x1b"),
-            ("d Reset", b"\x1b"),
+            ("prefix: Mix", b"\r"),
+            ("Editing prefix", b"extra"),
+            ("a▏", b"\x1b"),
+            ("prefix: Mix", b"\x1b"),
             ("Status", b"q"),
         ],
     );
