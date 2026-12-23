@@ -89,7 +89,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         _ => Status::Working,
     };
     let shortcuts = if settings.is_some() {
-        "↑↓ j/k Move  ·  Enter/Space Change  ·  d Defaults  ·  Esc Back"
+        "↑↓ j/k Move  ·  Enter/Space Change  ·  d Defaults  ·  u/R Undo/redo  ·  Esc Back"
     } else if let Some(history) = history {
         history.shortcuts()
     } else if let Some(apply) = apply {
@@ -108,7 +108,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         } else if producers.editing() {
             producers.edit_shortcuts()
         } else {
-            "↑↓ j/k Move  ·  J/K Reorder  ·  a Add producer  ·  Enter Configure  ·  x Run steps  ·  X Run selected  ·  i Install  ·  Delete Remove step  ·  r Refresh  ·  Esc/b Back  ·  q Quit"
+            "↑↓ j/k Move  ·  J/K Reorder  ·  a Add producer  ·  Enter Configure  ·  x Run steps  ·  X Run selected  ·  i Install  ·  dd/Delete Remove step  ·  u/R Undo/redo  ·  r Refresh  ·  , Settings  ·  Esc/b Back  ·  q Quit"
         }
     } else if overview.is_some() {
         "j/k Browse  ·  h/l Collapse/expand  ·  s Scan  ·  p Producers  ·  v Review  ·  H History  ·  , Settings  ·  Esc/b Libraries  ·  q Quit"
@@ -325,7 +325,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         .areas(overlay);
         frame.render_widget(Clear, overlay);
         frame.render_widget(
-            shortcuts.help("Use h/l or ←/→ to collapse and expand tree branches. Enter toggles the selected branch.\nSpace and r act on the selected folder, file or operation in Review.\ng/G jumps to the first/last item. [/] switches saved review batches. Esc or ? closes help.", theme), overlay,
+            shortcuts.help("Use h/l or ←/→ to collapse and expand tree branches. Enter toggles the selected branch.\nSpace and r act on the selected folder, file or operation in Review.\ngg/G jumps to the first/last item. [/] switches saved review batches. Esc or ? closes help.", theme), overlay,
         );
     }
 }

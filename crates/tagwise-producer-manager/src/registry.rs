@@ -44,7 +44,7 @@ pub struct ProducerConfig {
     pub arguments: Arguments,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ProducerStep {
     pub instance_id: String,
     pub producer_id: String,

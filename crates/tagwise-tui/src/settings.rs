@@ -68,6 +68,7 @@ impl Preferences {
 
 pub struct Settings {
     current: Preferences,
+    undo: crate::undo::Undo<Preferences>,
     cursor: usize,
     message: Option<String>,
 }
@@ -76,6 +77,7 @@ impl Settings {
     pub fn new(preferences: Preferences, message: Option<String>) -> Self {
         Self {
             current: preferences,
+            undo: crate::undo::Undo::default(),
             cursor: 0,
             message,
         }
@@ -86,6 +88,7 @@ impl Settings {
             self.cursor = position;
             return;
         }
+        let direction = crate::undo::Direction::from_key(key);
         let mut next = self.current;
         match key {
             KeyCode::Up | KeyCode::Char('k') => {
@@ -104,10 +107,22 @@ impl Settings {
                 }
             }
             KeyCode::Char('d') => next = Preferences::default(),
+            KeyCode::Char('u' | 'R') => {
+                let direction = direction.expect("undo or redo key");
+                let Some((_, target)) = self.undo.change(direction) else {
+                    return;
+                };
+                next = *target;
+            }
             _ => return,
         }
         match next.save(conn) {
             Ok(()) => {
+                if let Some(direction) = direction {
+                    self.undo.complete(direction);
+                } else {
+                    self.undo.record(self.current, next);
+                }
                 self.current = next;
                 *preferences = next;
                 self.message = None;
@@ -164,7 +179,13 @@ mod tests {
         assert_eq!(preferences.scan_mode(), SyncMode::VerifyContent);
         assert!(!preferences.show_inspector);
         assert_eq!(Preferences::load(&conn).unwrap(), preferences);
+        let modified = preferences;
         screen.key(KeyCode::Char('d'), &conn, &mut preferences);
         assert_eq!(Preferences::load(&conn).unwrap(), Preferences::default());
+        screen.key(KeyCode::Char('u'), &conn, &mut preferences);
+        assert_eq!(preferences, modified);
+        assert_eq!(Preferences::load(&conn).unwrap(), modified);
+        screen.key(KeyCode::Char('R'), &conn, &mut preferences);
+        assert_eq!(preferences, Preferences::default());
     }
 }

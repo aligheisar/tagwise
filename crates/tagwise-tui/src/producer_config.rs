@@ -9,6 +9,7 @@ use crate::{
     components::{Edit, InputKind, MultiSelect, TextInput, checkbox, cycle_choice},
     list,
     theme::Theme,
+    undo::{Direction, Undo},
 };
 
 pub struct Config {
@@ -17,6 +18,7 @@ pub struct Config {
     fields: Vec<ProducerArgument>,
     pub values: BTreeMap<String, ArgumentValue>,
     cursor: usize,
+    undo: Undo<BTreeMap<String, ArgumentValue>>,
     input: Option<TextInput>,
     choices: Option<MultiSelect<String>>,
     pub error: Option<String>,
@@ -36,10 +38,15 @@ impl Config {
             fields,
             values,
             cursor: 0,
+            undo: Undo::default(),
             input: None,
             choices: None,
             error: None,
         }
+    }
+
+    pub fn typing(&self) -> bool {
+        self.input.is_some()
     }
 
     pub fn editing(&self) -> bool {
@@ -54,13 +61,36 @@ impl Config {
         if self.choices.is_some() {
             "↑↓ j/k Move  ·  Space Toggle  ·  Enter Confirm  ·  Esc Cancel edit"
         } else if self.editing() {
-            "Enter Set value  ·  Delete Clear text  ·  Esc Cancel edit"
+            "Enter Set value  ·  Ctrl+W Delete word  ·  Delete Clear text  ·  Esc Cancel edit"
         } else {
-            "↑↓ j/k Move  ·  Enter/Space Edit  ·  ←/→ Cycle  ·  d Reset  ·  Esc Back"
+            "↑↓ j/k Move  ·  Enter/Space Edit  ·  ←/→ Cycle  ·  d Reset  ·  u/R Undo/redo  ·  Esc Back"
         }
     }
 
     pub fn key(&mut self, key: KeyCode) {
+        if !self.editing()
+            && let Some(direction) = Direction::from_key(key)
+        {
+            if let Some((_, values)) = self.undo.change(direction) {
+                self.values = values.clone();
+                self.undo.complete(direction);
+                self.error = None;
+            }
+            return;
+        }
+
+        let can_change = matches!(
+            key,
+            KeyCode::Enter | KeyCode::Left | KeyCode::Right | KeyCode::Char(' ' | 'd')
+        );
+        let before = can_change.then(|| self.values.clone());
+        self.edit_key(key);
+        if let Some(before) = before {
+            self.undo.record(before, self.values.clone());
+        }
+    }
+
+    fn edit_key(&mut self, key: KeyCode) {
         if let Some(editor) = &mut self.choices {
             let field = &self.fields[self.cursor];
             let ArgumentKind::MultiSelect { choices } = &field.kind else {
@@ -256,7 +286,7 @@ impl Config {
     }
 }
 
-fn display_value(value: &ArgumentValue) -> String {
+pub fn display_value(value: &ArgumentValue) -> String {
     match value {
         ArgumentValue::Boolean(value) => value.to_string(),
         ArgumentValue::Number(value) => value.to_string(),
@@ -316,6 +346,15 @@ mod tests {
         }
         assert_eq!(config.values["separators"], expected);
         config.key(KeyCode::Char('d'));
+        assert!(config.values.is_empty());
+
+        config.key(KeyCode::Char('u'));
+        assert_eq!(config.values["separators"], expected);
+        config.key(KeyCode::Char('u'));
+        assert!(config.values.is_empty());
+        config.key(KeyCode::Char('R'));
+        assert_eq!(config.values["separators"], expected);
+        config.key(KeyCode::Char('R'));
         assert!(config.values.is_empty());
     }
 

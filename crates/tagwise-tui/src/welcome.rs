@@ -214,6 +214,10 @@ impl Welcome {
         ))
     }
 
+    pub fn typing(&self) -> bool {
+        self.input.is_some()
+    }
+
     pub fn editing(&self) -> bool {
         self.input.is_some() || self.removing
     }
@@ -222,9 +226,9 @@ impl Welcome {
         if self.removing {
             "Enter Remove library  ·  Esc Cancel"
         } else if self.input.is_some() {
-            "Tab Complete folder  ·  Enter Scan  ·  Esc Cancel"
+            "Tab Complete folder  ·  Ctrl+W Delete word  ·  Enter Scan  ·  Esc Cancel"
         } else {
-            "↑↓ j/k Move  ·  Enter Open  ·  H History  ·  a/Tab Add folder  ·  Delete Remove  ·  p Producers  ·  , Settings  ·  q Quit"
+            "↑↓ j/k Move  ·  Enter Open  ·  H History  ·  a/Tab Add folder  ·  dd/Delete Remove  ·  p Producers  ·  , Settings  ·  q Quit"
         }
     }
 

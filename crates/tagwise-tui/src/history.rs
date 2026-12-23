@@ -127,15 +127,19 @@ impl History {
         }
     }
 
+    pub fn confirming(&self) -> bool {
+        self.confirmation.is_some()
+    }
+
     pub fn shortcuts(&self) -> &'static str {
         if self.running() {
             "Rolling back…"
-        } else if self.confirmation.is_some() {
+        } else if self.confirming() {
             "Enter Confirm rollback  ·  Esc Cancel"
         } else if self.detail.is_some() {
-            "↑↓ j/k Move  ·  u Undo operation  ·  U Undo batch  ·  PgUp/PgDn Details  ·  r Select source  ·  Esc Back"
+            "↑↓ j/k Move  ·  u Undo operation  ·  U Undo batch  ·  PgUp/PgDn Details  ·  r Select source  ·  , Settings  ·  Esc Back"
         } else {
-            "↑↓ j/k Move  ·  Enter Open batch  ·  r Select source  ·  PgUp/PgDn Details  ·  Esc Overview  ·  q Quit"
+            "↑↓ j/k Move  ·  Enter Open batch  ·  r Select source  ·  PgUp/PgDn Details  ·  , Settings  ·  Esc Overview  ·  q Quit"
         }
     }
 
