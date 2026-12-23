@@ -27,13 +27,6 @@ enum Row {
     Operation(usize),
 }
 
-fn folder(target: &str) -> &str {
-    Path::new(target)
-        .parent()
-        .and_then(Path::to_str)
-        .unwrap_or_default()
-}
-
 type GeneratedBatch = (String, Vec<String>);
 
 pub struct Review {
@@ -189,7 +182,7 @@ impl Review {
         } else if self.editing() {
             "Enter Save edit  ·  Delete Clear  ·  Esc Cancel edit"
         } else {
-            "j/k Move  ·  h/l Collapse/expand  ·  Space Accept/reset  ·  r Reject  ·  A/R Accept/reject folder  ·  J/K Reorder file  ·  e Edit  ·  a Apply  ·  [/] Switch batch  ·  PgUp/PgDn Details  ·  Esc Back"
+            "j/k Move  ·  h/l Collapse/expand  ·  Space Accept/reset  ·  a/r Accept/reject  ·  A/R Accept/reject all  ·  e Edit  ·  p Apply  ·  [/] Switch batch  ·  PgUp/PgDn Details  ·  Esc Back"
         }
     }
 
@@ -300,7 +293,7 @@ impl Review {
                     }
                 }
             }
-            KeyCode::Char(' ' | 'r' | 'A' | 'R') => {
+            KeyCode::Char(' ' | 'a' | 'r' | 'A' | 'R') => {
                 let indices = self.scope(matches!(key, KeyCode::Char('A' | 'R')));
                 let Some(batch) = &self.batch else { return };
                 let status = match key {
@@ -314,21 +307,41 @@ impl Review {
                     }
                     _ => ReviewStatus::Accepted,
                 };
-                self.message = self
-                    .save_scope(
-                        conn,
-                        &indices,
-                        status,
-                        matches!(key, KeyCode::Char('A' | 'R')),
-                    )
-                    .err()
-                    .map(|error| error.to_string());
+                let result = self.save_scope(
+                    conn,
+                    &indices,
+                    status,
+                    matches!(key, KeyCode::Char('A' | 'R')),
+                );
+                if result.is_ok() && !indices.is_empty() {
+                    self.advance_after_review(key);
+                }
+                self.message = result.err().map(|error| error.to_string());
             }
-            KeyCode::Char('J' | 'K') => {
-                self.message = self
-                    .reorder(conn, key == KeyCode::Char('J'))
-                    .err()
-                    .map(|error| error.to_string());
+            _ => {}
+        }
+    }
+
+    fn advance_after_review(&mut self, key: KeyCode) {
+        if !matches!(key, KeyCode::Char('a' | 'r')) {
+            return;
+        }
+        match self.rows.get(self.cursor) {
+            Some((_, Row::File(_))) => {
+                if let Some(next) = self
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .skip(self.cursor + 1)
+                    .find_map(|(index, (_, row))| matches!(row, Row::File(_)).then_some(index))
+                {
+                    self.cursor = next;
+                }
+                self.details_scroll = 0;
+            }
+            Some((_, Row::Operation(_))) => {
+                self.cursor = (self.cursor + 1).min(self.rows.len().saturating_sub(1));
+                self.details_scroll = 0;
             }
             _ => {}
         }
@@ -450,13 +463,12 @@ impl Review {
             .iter()
             .enumerate()
             .filter_map(|(index, op)| {
+                if all {
+                    return Some(index);
+                }
                 let matches = match self.rows.get(self.cursor).map(|(_, row)| row) {
                     Some(Row::Folder(directory)) => Path::new(&op.target).starts_with(directory),
-                    Some(Row::File(target)) if all => folder(&op.target) == folder(target),
                     Some(Row::File(target)) => &op.target == target,
-                    Some(Row::Operation(selected)) if all => {
-                        folder(&op.target) == folder(&batch.operations[*selected].target)
-                    }
                     Some(Row::Operation(selected)) => index == *selected,
                     None => false,
                 };
@@ -494,63 +506,6 @@ impl Review {
         for (index, op) in updated {
             batch.operations[index] = op;
         }
-        Ok(())
-    }
-
-    fn reorder(&mut self, conn: &mut Connection, down: bool) -> Result<()> {
-        let Some(batch) = &self.batch else {
-            return Ok(());
-        };
-        let target = match self.rows.get(self.cursor).map(|(_, row)| row) {
-            Some(Row::File(target)) => target.clone(),
-            Some(Row::Operation(index)) => batch.operations[*index].target.clone(),
-            _ => return Ok(()),
-        };
-        let mut files: Vec<_> = self
-            .rows
-            .iter()
-            .filter_map(|(_, row)| match row {
-                Row::File(file) if folder(file) == folder(&target) => Some(file.as_str()),
-                _ => None,
-            })
-            .collect();
-        let Some(index) = files.iter().position(|file| *file == target) else {
-            return Ok(());
-        };
-        let next = if down {
-            index + 1
-        } else {
-            index.saturating_sub(1)
-        };
-        if next == index || next >= files.len() {
-            return Ok(());
-        }
-        files.swap(index, next);
-        let mut groups = HashMap::<&str, Vec<usize>>::new();
-        for (index, op) in batch.operations.iter().enumerate() {
-            groups.entry(&op.target).or_default().push(index);
-        }
-        let mut reordered = files.iter().flat_map(|file| groups[file].iter().copied());
-        let order: Vec<_> = batch
-            .operations
-            .iter()
-            .enumerate()
-            .map(|(index, op)| {
-                if folder(&op.target) == folder(&target) {
-                    reordered.next().unwrap()
-                } else {
-                    index
-                }
-            })
-            .collect();
-        operation_store::reorder_review(conn, batch, &order)?;
-        let id = batch.id.clone();
-        self.load(conn, Some(&id));
-        self.cursor = self
-            .rows
-            .iter()
-            .position(|(_, row)| matches!(row, Row::File(path) if path == &target))
-            .unwrap_or_default();
         Ok(())
     }
 
@@ -782,6 +737,89 @@ fn edited_kind(kind: &OperationKind, value: &str) -> Result<OperationKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_scope_covers_nested_folders_files_and_all_operations() {
+        let operations = ["album/song.mp3", "album/disc/song.mp3", "albums/other.mp3"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, target)| Operation {
+                id: index.to_string(),
+                library_id: "music".into(),
+                target: target.into(),
+                file_id: None,
+                producer_id: "producer".into(),
+                kind: OperationKind::RenameFile {
+                    destination: format!("{target}.new"),
+                },
+                expected: ExpectedFileState {
+                    size: 0,
+                    modified_unix_nanos: 0,
+                    content_hash: None,
+                },
+                review: ReviewStatus::Pending,
+                execution: tagwise_core::ExecutionStatus::Pending,
+                previous_tags: None,
+                backup_reference: None,
+                conflict: None,
+            })
+            .collect();
+        let mut review = Review::new("music".into());
+        review.batch = Some(OperationBatch {
+            id: "batch".into(),
+            library_id: "music".into(),
+            status: tagwise_core::BatchStatus::Prepared,
+            operations,
+        });
+        review.rebuild_rows();
+        review.cursor = review
+            .rows
+            .iter()
+            .position(|(_, row)| matches!(row, Row::Folder(path) if path == "album"))
+            .unwrap();
+        assert_eq!(review.scope(false), vec![0, 1]);
+        assert_eq!(review.scope(true), vec![0, 1, 2]);
+        review.cursor = review
+            .rows
+            .iter()
+            .position(|(_, row)| matches!(row, Row::Operation(1)))
+            .unwrap();
+        assert_eq!(review.scope(false), vec![1]);
+        assert_eq!(review.scope(true), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn review_cursor_advances_only_for_lowercase_file_and_operation_actions() {
+        let mut review = Review::new("music".into());
+        review.rows = vec![
+            (0, Row::Folder(String::new())),
+            (1, Row::File("first".into())),
+            (2, Row::Operation(0)),
+            (2, Row::Operation(1)),
+            (1, Row::Folder("nested".into())),
+            (2, Row::File("nested/second".into())),
+            (3, Row::Operation(2)),
+        ];
+        for key in ['a', 'r'] {
+            review.cursor = 1;
+            review.advance_after_review(KeyCode::Char(key));
+            assert_eq!(review.cursor, 5);
+            review.cursor = 2;
+            review.advance_after_review(KeyCode::Char(key));
+            assert_eq!(review.cursor, 3);
+            review.cursor = 0;
+            review.advance_after_review(KeyCode::Char(key));
+            assert_eq!(review.cursor, 0);
+            review.cursor = 5;
+            review.advance_after_review(KeyCode::Char(key));
+            assert_eq!(review.cursor, 5);
+        }
+        for key in ['A', 'R', ' '] {
+            review.cursor = 1;
+            review.advance_after_review(KeyCode::Char(key));
+            assert_eq!(review.cursor, 1);
+        }
+    }
 
     #[test]
     fn editing_preserves_destination_operation_kind() {
