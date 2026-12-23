@@ -13,7 +13,6 @@ pub enum Action {
     Producers,
     Overview,
     Scan,
-    Import,
     Quit,
 }
 
@@ -53,16 +52,6 @@ impl Welcome {
 
     pub fn startup_library(&mut self) -> Option<String> {
         self.startup.take()
-    }
-
-    pub fn imported(&mut self, conn: &mut Connection, result: anyhow::Result<String>) {
-        self.message = match result.and_then(|message| {
-            self.reload(&LibraryService::new(conn))?;
-            Ok(message)
-        }) {
-            Ok(message) => message,
-            Err(error) => error.to_string(),
-        };
     }
 
     fn reload(&mut self, service: &LibraryService<'_>) -> anyhow::Result<()> {
@@ -151,7 +140,6 @@ impl Welcome {
         match key {
             KeyCode::Esc | KeyCode::Char('q') => return Action::Quit,
             KeyCode::Char('p') => return Action::Producers,
-            KeyCode::Char('m') => return Action::Import,
             KeyCode::Delete => {
                 if let Some(library) = self.libraries.get(self.cursor) {
                     self.removing = true;
@@ -215,7 +203,7 @@ impl Welcome {
         } else if self.input.is_some() {
             "Tab Complete folder  ·  Enter Scan  ·  Esc Cancel"
         } else {
-            "↑↓ j/k Move  ·  Enter Open  ·  a/Tab Add folder  ·  Delete Remove  ·  m Import Bun cache  ·  p Producers  ·  , Settings  ·  q Quit"
+            "↑↓ j/k Move  ·  Enter Open  ·  a/Tab Add folder  ·  Delete Remove  ·  p Producers  ·  , Settings  ·  q Quit"
         }
     }
 

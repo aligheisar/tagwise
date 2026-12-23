@@ -33,12 +33,12 @@ fn destination(cursor: usize, len: usize, key: KeyCode) -> usize {
 }
 
 impl Producers {
-    pub fn start(manager: ProducerManager, database: PathBuf, legacy: PathBuf) -> Self {
+    pub fn start(manager: ProducerManager, database: PathBuf) -> Self {
         let spawn = thread::Builder::new()
             .name("tagwise-producers".into())
             .spawn(move || {
                 let conn = tagwise_database::open(database)?;
-                Ok(manager.refresh_with_bundled(&conn, Some(&legacy)))
+                Ok(manager.refresh_with_bundled(&conn))
             });
         let (worker, message) = match spawn {
             Ok(worker) => (Some(worker), None),
@@ -116,7 +116,6 @@ impl Producers {
                         *self = Self::start(
                             plugins.manager.clone(),
                             plugins.database.clone(),
-                            plugins.legacy.clone(),
                         )
                     }
                     Err(error) => {
@@ -169,7 +168,6 @@ impl Producers {
                     *self = Self::start(
                         plugins.manager.clone(),
                         plugins.database.clone(),
-                        plugins.legacy.clone(),
                     )
                 }
                 Err(error) => self.message = Some(error.to_string()),
@@ -203,7 +201,6 @@ impl Producers {
         *self = Self::start(
             plugins.manager.clone(),
             plugins.database.clone(),
-            plugins.legacy.clone(),
         );
         self.focused_id = focused_id;
     }

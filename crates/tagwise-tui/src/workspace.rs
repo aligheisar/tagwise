@@ -23,7 +23,6 @@ pub struct Workspace<'a> {
     pub settings: Option<&'a Settings>,
     pub show_inspector: bool,
     pub help: bool,
-    pub importing: bool,
 }
 
 pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
@@ -40,7 +39,6 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         settings,
         show_inspector,
         help,
-        importing,
     } = workspace;
     let area = frame.area();
     let section = if settings.is_some() {
@@ -267,9 +265,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
     } else {
         Layout::vertical([Constraint::Min(0), Constraint::Length(0)]).areas(workspace)
     };
-    let text = if importing {
-        "Importing Bun libraries…".into()
-    } else if let Some(settings) = settings {
+    let text = if let Some(settings) = settings {
         settings.view()
     } else if let Some(history) = history {
         history.view(block.inner(workspace).height, theme)

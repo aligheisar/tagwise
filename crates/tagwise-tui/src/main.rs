@@ -1,6 +1,5 @@
 mod apply;
 mod history;
-mod legacy;
 mod list;
 mod logging;
 mod metadata_editor;
@@ -75,7 +74,6 @@ fn run() -> Result<()> {
             .startup_library()
             .map(|id| scan::Scan::start(plugins.database.clone(), id, preferences.scan_mode()));
         let mut help = false;
-        let mut import = None::<legacy::Import>;
         let mut producers: Option<producers::Producers> = None;
         let mut cached_producers = None;
         let mut review: Option<review::Review> = None;
@@ -83,12 +81,6 @@ fn run() -> Result<()> {
         let mut history: Option<history::History> = None;
         let mut settings: Option<settings::Settings> = None;
         loop {
-            if let Some(worker) = &mut import
-                && let Some(result) = worker.update()
-            {
-                import = None;
-                welcome.imported(&mut plugins.conn, result);
-            }
             if let Some(history) = &mut history {
                 history.update(&plugins.conn);
             }
@@ -120,12 +112,10 @@ fn run() -> Result<()> {
                         settings: settings.as_ref(),
                         show_inspector: preferences.show_inspector,
                         help,
-                        importing: import.is_some(),
                     },
                 )
             })?;
-            if (import.is_some()
-                || history.as_ref().is_some_and(history::History::running)
+            if (history.as_ref().is_some_and(history::History::running)
                 || apply.as_ref().is_some_and(apply::Apply::running)
                 || review.as_ref().is_some_and(review::Review::running)
                 || scan.as_ref().is_some_and(scan::Scan::running)
@@ -140,9 +130,6 @@ fn run() -> Result<()> {
                 continue;
             };
             if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
-                continue;
-            }
-            if import.is_some() {
                 continue;
             }
             if help {
@@ -203,7 +190,6 @@ fn run() -> Result<()> {
                             producers::Producers::start(
                                 plugins.manager.clone(),
                                 plugins.database.clone(),
-                                plugins.legacy.clone(),
                             )
                         }));
                     }
@@ -337,7 +323,6 @@ fn run() -> Result<()> {
                             producers::Producers::start(
                                 plugins.manager.clone(),
                                 plugins.database.clone(),
-                                plugins.legacy.clone(),
                             )
                         }));
                     }
@@ -371,7 +356,6 @@ fn run() -> Result<()> {
                             producers::Producers::start(
                                 plugins.manager.clone(),
                                 plugins.database.clone(),
-                                plugins.legacy.clone(),
                             )
                         }));
                     }
@@ -387,12 +371,6 @@ fn run() -> Result<()> {
                                 library.id.clone(),
                                 preferences.scan_mode(),
                             ));
-                        }
-                    }
-                    welcome::Action::Import => {
-                        match legacy::Import::start(plugins.database.clone()) {
-                            Ok(worker) => import = Some(worker),
-                            Err(error) => welcome.imported(&mut plugins.conn, Err(error)),
                         }
                     }
                     welcome::Action::Stay => {}

@@ -55,7 +55,6 @@ enum Backend {
     Process {
         executable: std::path::PathBuf,
         timeout: Duration,
-        legacy: bool,
     },
     Builtin(tagwise_builtins::Builtin),
 }
@@ -81,29 +80,13 @@ impl ProducerRunner {
     }
 
     pub fn load_with_timeout(executable: &Path, timeout: Duration) -> Result<Self, Error> {
-        Self::describe(executable, timeout, false)
+        Self::describe(executable, timeout)
     }
 
-    fn legacy(module: &Path) -> Result<Self, Error> {
-        Self::describe(module, DEFAULT_TIMEOUT, true)
-    }
-
-    fn command(path: &Path, legacy: bool) -> Command {
-        if legacy {
-            let mut command = Command::new("bun");
-            command
-                .args(["-e", include_str!("legacy_bridge.js"), "--"])
-                .arg(path);
-            command
-        } else {
-            Command::new(path)
-        }
-    }
-
-    fn describe(path: &Path, timeout: Duration, legacy: bool) -> Result<Self, Error> {
+    fn describe(path: &Path, timeout: Duration) -> Result<Self, Error> {
         let executable = path.canonicalize()?;
         let (response, _) = process::exchange(
-            &mut Self::command(&executable, legacy),
+            &mut Command::new(&executable),
             timeout,
             &Request::Describe {},
         )?;
@@ -115,7 +98,6 @@ impl ProducerRunner {
             backend: Backend::Process {
                 executable,
                 timeout,
-                legacy,
             },
             metadata,
         })
@@ -129,14 +111,12 @@ impl ProducerRunner {
         &self,
         library: LibrarySnapshot,
         arguments: Arguments,
-        root: &str,
     ) -> Result<(ProducerOutput, String), Error> {
-        let (executable, timeout, legacy) = match &self.backend {
+        let (executable, timeout) = match &self.backend {
             Backend::Process {
                 executable,
                 timeout,
-                legacy,
-            } => (executable, *timeout, *legacy),
+            } => (executable, *timeout),
             Backend::Builtin(builtin) => {
                 use tagwise_sdk::Producer;
                 let started = std::time::Instant::now();
@@ -148,10 +128,7 @@ impl ProducerRunner {
             }
         };
         let request = Request::Run { library, arguments };
-        let mut command = Self::command(executable, legacy);
-        if legacy {
-            command.env("TAGWISE_LEGACY_LIBRARY_ROOT", root);
-        }
+        let mut command = Command::new(executable);
         let started = std::time::Instant::now();
         let result = process::exchange(&mut command, timeout, &request);
         tracing::info!(target: "tagwise::producer", producer = %self.metadata.id, duration_ms = started.elapsed().as_secs_f64() * 1000.0, success = result.is_ok(), "producer process finished");
@@ -206,9 +183,8 @@ impl ProducerRunner {
             .flat_map(|file| Path::new(&file.path).ancestors().skip(1))
             .filter(|path| !path.as_os_str().is_empty())
             .collect();
-        let root = library.root.clone();
         let snapshot = snapshot(library, files.values().copied());
-        let (output, stderr) = self.request(snapshot, arguments, &root)?;
+        let (output, stderr) = self.request(snapshot, arguments)?;
         let operations = if output
             .proposals
             .iter()
