@@ -46,7 +46,6 @@ Tagwise remembers the selected library across launches.
 | Tab while typing | Complete the folder path |
 | Enter | Scan the typed folder or open the highlighted library |
 | Delete | Remove the highlighted library from the picker |
-| m | Import Bun library roots and refresh their indexes from disk |
 | ? | Show keyboard shortcuts |
 | p | Open producer selection |
 | Esc | Cancel folder entry, return from producer selection, or exit from the welcome screen |
@@ -109,9 +108,7 @@ Press `,` from the library picker or overview to open Settings. Choose Fast or
 Verify content scan mode, and turn the workspace inspector on or off. Press
 `d` to restore defaults or `Esc` to go back. Changes save immediately.
 
-Rust also discovers Bun producer modules in the Bun configuration directory
-when Bun is installed. These modules run with Bun and can propose tag edits
-or file renames. The TUI writes its log to
+The Rust TUI writes its log to
 `${XDG_CACHE_HOME:-~/.cache}/tagwise/logs/tagwise.log`.
 
 ## Configuration

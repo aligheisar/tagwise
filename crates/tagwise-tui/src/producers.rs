@@ -33,12 +33,12 @@ fn destination(cursor: usize, len: usize, key: KeyCode) -> usize {
 }
 
 impl Producers {
-    pub fn start(manager: ProducerManager, database: PathBuf, legacy: PathBuf) -> Self {
+    pub fn start(manager: ProducerManager, database: PathBuf) -> Self {
         let spawn = thread::Builder::new()
             .name("tagwise-producers".into())
             .spawn(move || {
                 let conn = tagwise_database::open(database)?;
-                Ok(manager.refresh_with_bundled(&conn, Some(&legacy)))
+                Ok(manager.refresh_with_bundled(&conn))
             });
         let (worker, message) = match spawn {
             Ok(worker) => (Some(worker), None),
@@ -113,11 +113,7 @@ impl Producers {
                 KeyCode::Esc => self.removing = None,
                 KeyCode::Enter => match self.registry.uninstall(id) {
                     Ok(()) => {
-                        *self = Self::start(
-                            plugins.manager.clone(),
-                            plugins.database.clone(),
-                            plugins.legacy.clone(),
-                        )
+                        *self = Self::start(plugins.manager.clone(), plugins.database.clone())
                     }
                     Err(error) => {
                         self.removing = None;
@@ -165,13 +161,7 @@ impl Producers {
             }
             KeyCode::Char(character) => value.push(character),
             KeyCode::Enter => match plugins.manager.install(Path::new(value.trim())) {
-                Ok(()) => {
-                    *self = Self::start(
-                        plugins.manager.clone(),
-                        plugins.database.clone(),
-                        plugins.legacy.clone(),
-                    )
-                }
+                Ok(()) => *self = Self::start(plugins.manager.clone(), plugins.database.clone()),
                 Err(error) => self.message = Some(error.to_string()),
             },
             _ => {}
@@ -200,11 +190,7 @@ impl Producers {
 
     pub fn refresh(&mut self, plugins: &Plugins) {
         let focused_id = self.ids.get(self.cursor).cloned();
-        *self = Self::start(
-            plugins.manager.clone(),
-            plugins.database.clone(),
-            plugins.legacy.clone(),
-        );
+        *self = Self::start(plugins.manager.clone(), plugins.database.clone());
         self.focused_id = focused_id;
     }
 
