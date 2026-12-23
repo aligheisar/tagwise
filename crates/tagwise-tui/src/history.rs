@@ -327,15 +327,16 @@ impl History {
 
     fn rollback_references(&self, id: &str) -> impl Iterator<Item = String> + '_ {
         let id = id.to_owned();
-        self.batches.iter().filter_map(move |(rollback, state, _)| {
-            (self.rollback_sources.get(rollback) == Some(&id)).then(|| {
+        self.batches
+            .iter()
+            .filter(move |(rollback, _, _)| self.rollback_sources.get(rollback) == Some(&id))
+            .map(|(rollback, state, _)| {
                 format!(
                     "↶ Rollback · {} · {}",
                     state.replace('_', " "),
                     rollback.escape_debug()
                 )
             })
-        })
     }
 
     fn details(&self) -> Vec<String> {
