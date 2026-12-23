@@ -83,7 +83,12 @@ selected separator characters, which default to comma and semicolon. Press `v` i
 prepared batches, and use `[` and `]` to switch between saved proposal batches for that library.
 Use `g`/`G` to jump to the first or last item in a list.
 
-Review displays folders, files, and their proposals in an expandable tree.
+Review displays folders, files, and proposals that contribute to an effect.
+Press `v` in Review to show all saved proposals, including rejected and
+overwritten changes. Select a file to see its accepted effects and the
+proposed producer sequence. Select a proposal to inspect its changes and
+any recorded or inferred inputs. The built-in Renamer shows the preceding
+title proposal when one exists.
 Use `h`/`l` to collapse and expand branches. Use `Space` to accept or reset
 the selected branch or proposal, `r` to reject it, and `A`/`R` to accept or
 reject the selected folder or the focused item’s containing folder. Use `J`/`K` on a file to
