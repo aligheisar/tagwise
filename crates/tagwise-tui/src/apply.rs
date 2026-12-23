@@ -194,12 +194,13 @@ impl Apply {
         completed.min(self.total) as f64 / self.total.max(1) as f64
     }
 
-    pub fn view(&self) -> Text<'static> {
+    pub fn view(&self, theme: &crate::theme::Theme) -> Text<'static> {
         if self.confirming() {
-            return Text::from(format!(
-                "Apply {} accepted operations?\n\nThis changes files in the active library.",
-                self.total
-            ));
+            return crate::components::confirmation(
+                format!("Apply {} accepted operations?", self.total),
+                Some("This changes files in the active library."),
+                theme,
+            );
         }
         let progress = self
             .progress
@@ -207,7 +208,6 @@ impl Apply {
             .unwrap_or_else(|error| error.into_inner());
         let completed = progress.completed();
         let mut lines = vec![
-            format!("{} · Batch {:.8}", self.status(), self.batch_id),
             format!("{completed}/{} operations recorded", self.total),
             format!(
                 "Applied: {}  ·  Conflicts: {}  ·  Failed: {}",
@@ -229,7 +229,17 @@ impl Apply {
             lines.push(String::new());
             lines.extend(progress.issues.iter().skip(self.scroll).cloned());
         }
-        Text::from(lines.join("\n"))
+        let status = match self.status() {
+            "Apply complete" => crate::components::Status::Success,
+            "Apply stopped" | "No operations applied" => crate::components::Status::Error,
+            _ => crate::components::Status::Working,
+        };
+        crate::components::progress(
+            format!("{} · Batch {:.8}", self.status(), self.batch_id),
+            status,
+            lines,
+            theme,
+        )
     }
 }
 

@@ -1,4 +1,5 @@
 mod apply;
+mod components;
 mod history;
 mod list;
 mod logging;

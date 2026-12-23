@@ -96,10 +96,7 @@ impl Welcome {
                     self.input = None;
                     self.message.clear();
                 }
-                KeyCode::Backspace => {
-                    input.pop();
-                }
-                KeyCode::Char(character) => input.push(character),
+                KeyCode::Backspace | KeyCode::Char(_) => crate::components::edit_text(input, key),
                 KeyCode::Tab => {
                     if let Some(path) = completions(input).first() {
                         *input = format!("{path}{}", std::path::MAIN_SEPARATOR);
@@ -133,7 +130,7 @@ impl Welcome {
             return Action::Stay;
         }
 
-        if let Some(position) = crate::list::edge(key, self.libraries.len()) {
+        if let Some(position) = crate::list::navigate(self.cursor, key, self.libraries.len()) {
             self.cursor = position;
             return Action::Stay;
         }
@@ -150,10 +147,7 @@ impl Welcome {
                 self.input = Some(String::new());
                 self.message.clear();
             }
-            KeyCode::Up | KeyCode::Char('k') => self.cursor = self.cursor.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => {
-                self.cursor = (self.cursor + 1).min(self.libraries.len().saturating_sub(1));
-            }
+
             KeyCode::Enter => {
                 if let Some(library) = self.libraries.get(self.cursor) {
                     match service.select(&library.id) {
@@ -208,29 +202,37 @@ impl Welcome {
     }
 
     pub fn view(&self, height: u16, theme: &crate::theme::Theme) -> Text<'static> {
-        let mut lines = vec!["TagWise · Welcome".into()];
+        if self.removing {
+            return crate::components::confirmation(self.message.clone(), None, theme);
+        }
+        let mut lines = vec![Line::styled("TagWise · Welcome", theme.heading)];
         if let Some(input) = &self.input {
-            lines.push(format!("Library folder: {}", input.escape_debug()));
+            lines.push(crate::components::input_line(
+                "Library folder: ",
+                input,
+                theme,
+            ));
             lines.extend(completions(input).into_iter().take(4).enumerate().map(
                 |(index, path)| {
-                    format!(
-                        "{} {}",
-                        if index == 0 { "Tab →" } else { "     " },
-                        path.escape_debug()
+                    Line::styled(
+                        format!(
+                            "{} {}",
+                            if index == 0 { "Tab →" } else { "     " },
+                            path.escape_debug()
+                        ),
+                        theme.muted,
                     )
                 },
             ));
         }
         if !self.message.is_empty() {
-            lines.push(self.message.clone());
+            lines.push(crate::components::Status::Muted.line(self.message.clone(), theme));
         }
-        let mut lines: Vec<Line> = lines.into_iter().map(Line::raw).collect();
         if self.libraries.is_empty() {
-            lines.push(Line::raw("No libraries registered"));
+            lines.push(crate::components::Status::Muted.line("No libraries registered", theme));
         } else {
             let count = usize::from(height).saturating_sub(lines.len()).max(1);
-            let start = (self.cursor + 1).saturating_sub(count);
-            for (index, library) in self.libraries.iter().enumerate().skip(start).take(count) {
+            for (index, library) in crate::list::visible(&self.libraries, self.cursor, count) {
                 let active = if Some(&library.id) == self.selected.as_ref() {
                     " [selected]"
                 } else {

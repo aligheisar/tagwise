@@ -1,14 +1,18 @@
 use anyhow::{Result, ensure};
 use crossterm::event::KeyCode;
-use ratatui::text::{Line, Span, Text};
+use ratatui::text::{Line, Span};
 use tagwise_core::{OperationKind, Tags};
 
-use crate::{list, theme::Theme};
+use crate::{
+    components::{Edit, InputKind, TextInput},
+    list,
+    theme::Theme,
+};
 
 pub struct MetadataEditor {
     rows: Vec<(String, Option<String>)>,
     cursor: usize,
-    input: Option<(bool, String)>,
+    input: Option<(bool, TextInput)>,
     remove: bool,
 }
 
@@ -54,57 +58,51 @@ impl MetadataEditor {
 
     pub fn key(&mut self, key: KeyCode) -> Result<Option<OperationKind>> {
         if let Some((field, input)) = &mut self.input {
-            match key {
-                KeyCode::Esc => self.input = None,
-                KeyCode::Backspace => {
-                    input.pop();
-                }
-                KeyCode::Delete => input.clear(),
-                KeyCode::Char(character) => input.push(character),
-                KeyCode::Enter => {
+            match input.key(key) {
+                Edit::Cancel => self.input = None,
+                Edit::Confirm(text) => {
                     let row = &mut self.rows[self.cursor];
                     if *field {
-                        ensure!(!input.trim().is_empty(), "Enter a field name");
-                        row.0 = input.trim().to_owned();
+                        ensure!(!text.trim().is_empty(), "Enter a field name");
+                        row.0 = text.trim().to_owned();
                     } else {
-                        row.1 = Some(input.clone());
+                        row.1 = Some(text.to_owned());
                     }
                     self.input = None;
                 }
-                _ => {}
+                Edit::Pending => {}
             }
             return Ok(None);
         }
-        if let Some(edge) = list::edge(key, self.rows.len()) {
+        if let Some(edge) = list::navigate(self.cursor, key, self.rows.len()) {
             self.cursor = edge;
             return Ok(None);
         }
         match key {
-            KeyCode::Up | KeyCode::Char('k') => self.cursor = self.cursor.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => {
-                self.cursor = (self.cursor + 1).min(self.rows.len().saturating_sub(1))
-            }
             KeyCode::Char('n') => {
                 self.cursor = self.rows.len();
                 self.rows.push((String::new(), None));
-                self.input = Some((true, String::new()));
+                self.input = Some((true, TextInput::new(String::new(), InputKind::Text)));
             }
             KeyCode::Char('+') if !self.remove && !self.rows.is_empty() => {
                 let name = self.rows[self.cursor].0.clone();
                 self.cursor += 1;
                 self.rows.insert(self.cursor, (name, None));
-                self.input = Some((false, String::new()));
+                self.input = Some((false, TextInput::new(String::new(), InputKind::Text)));
             }
             KeyCode::Char('f') | KeyCode::Enter if !self.rows.is_empty() => {
                 let (name, value) = &self.rows[self.cursor];
                 let field = self.remove || key == KeyCode::Char('f');
                 self.input = Some((
                     field,
-                    if field {
-                        name.clone()
-                    } else {
-                        value.clone().unwrap_or_default()
-                    },
+                    TextInput::new(
+                        if field {
+                            name.clone()
+                        } else {
+                            value.clone().unwrap_or_default()
+                        },
+                        InputKind::Text,
+                    ),
                 ));
             }
             KeyCode::Delete if !self.rows.is_empty() => {
@@ -143,44 +141,39 @@ impl MetadataEditor {
         self.input.is_some()
     }
 
-    pub fn view(&self, height: u16, theme: &Theme, message: Option<&str>) -> Text<'static> {
-        let mut lines = vec![Line::styled(
-            if self.remove {
-                "Fields to remove"
-            } else {
-                "Tag fields and values"
-            },
-            theme.heading,
-        )];
-        if let Some(message) = message {
-            lines.push(Line::styled(
-                message.escape_debug().to_string(),
-                theme.warning,
-            ));
+    pub fn lines(&self, depth: usize, height: usize, theme: &Theme) -> Vec<Line<'static>> {
+        if self.rows.is_empty() && height > 0 {
+            return vec![theme.list_row(
+                depth,
+                false,
+                [Span::styled("No fields · n Add field", theme.muted)],
+            )];
         }
-        if let Some((field, input)) = &self.input {
-            lines.push(Line::styled(
-                format!(
-                    "{}  {}▏",
-                    if *field { "Field" } else { "Value" },
-                    input.escape_debug()
-                ),
-                theme.accent,
-            ));
-        }
-        let count = usize::from(height).saturating_sub(lines.len());
-        let start = (self.cursor + 1).saturating_sub(count);
-        for (index, (field, value)) in self.rows.iter().enumerate().skip(start).take(count) {
-            let mut row = vec![Span::styled(field.escape_debug().to_string(), theme.folder)];
-            if !self.remove {
-                row.push(Span::raw(format!(
-                    "  {}",
-                    value.as_deref().unwrap_or("(clear field)").escape_debug()
-                )));
-            }
-            lines.push(theme.list_row(0, index == self.cursor, row));
-        }
-        Text::from(lines)
+        list::visible(&self.rows, self.cursor, height)
+            .map(|(index, (field, value))| {
+                let draft = self.input.as_ref().filter(|_| index == self.cursor);
+                let name = match draft {
+                    Some((true, input)) => input.span(theme),
+                    _ => Span::styled(field.escape_debug().to_string(), theme.folder),
+                };
+                let mut row = vec![name];
+                if !self.remove {
+                    row.push(Span::raw("  "));
+                    row.push(match draft {
+                        Some((false, input)) => input.span(theme),
+                        _ => Span::styled(
+                            value
+                                .as_deref()
+                                .unwrap_or("(clear field)")
+                                .escape_debug()
+                                .to_string(),
+                            theme.text,
+                        ),
+                    });
+                }
+                theme.list_row(depth, index == self.cursor, row)
+            })
+            .collect()
     }
 }
 
@@ -199,10 +192,14 @@ mod tests {
             KeyCode::Enter,
             KeyCode::Delete,
             KeyCode::Char('B'),
-            KeyCode::Enter,
         ] {
             assert!(editor.key(key).unwrap().is_none());
         }
+        let rows = editor.lines(1, 2, &Theme::default());
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].to_string().contains("artist  First"));
+        assert!(rows[1].to_string().contains("artist  B▏"));
+        assert!(editor.key(KeyCode::Enter).unwrap().is_none());
         assert_eq!(
             editor.key(KeyCode::Char('s')).unwrap(),
             Some(OperationKind::UpdateTags {
