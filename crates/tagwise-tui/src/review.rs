@@ -1135,7 +1135,9 @@ mod tests {
         let details = review.detail_lines().join("\n");
         assert!(details.contains("Filename → Track (Remix).mp3"));
         assert!(details.contains("Title input: Track (Remix) · from add-remix"));
-        assert!(details.contains("title: Track (Remix) → Track"));
+        let temporary_tags = Tags::from([("title".into(), vec!["Track (Remix)".into()])]);
+        let restoration = tag_diff(Some(&temporary_tags), "title", &["Track".into()]);
+        assert!(details.lines().any(|line| line == restoration));
     }
 
     #[test]
