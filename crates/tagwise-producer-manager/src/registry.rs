@@ -330,6 +330,29 @@ impl Registry {
                     anyhow!("proposal references file {id:?} outside the snapshot")
                 })?;
                 let mut kind = proposal.kind;
+                let mut seen = std::collections::HashSet::new();
+                let mut canonicalize = |field: &str| -> anyhow::Result<String> {
+                    let canonical = tagwise_metadata::canonical_field(field)
+                        .map_err(|error| anyhow!("{}: {error}", metadata.title))?;
+                    if !seen.insert(canonical) {
+                        return Err(anyhow!("{}: duplicate field {canonical}", metadata.title));
+                    }
+                    Ok(canonical.to_owned())
+                };
+                match &mut kind {
+                    OperationKind::UpdateTags { tags } => {
+                        *tags = std::mem::take(tags)
+                            .into_iter()
+                            .map(|(field, values)| Ok((canonicalize(&field)?, values)))
+                            .collect::<anyhow::Result<_>>()?;
+                    }
+                    OperationKind::RemoveTags { fields } => {
+                        for field in fields {
+                            *field = canonicalize(field)?;
+                        }
+                    }
+                    _ => {}
+                }
                 let visible_tags = input_tags
                     .entry(index)
                     .or_insert_with(|| projection.files[index].tags.clone());

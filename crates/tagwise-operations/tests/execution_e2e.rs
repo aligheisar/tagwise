@@ -23,6 +23,101 @@ fn proposal(root: &std::path::Path, id: &str, target: &str, kind: OperationKind)
 }
 
 #[test]
+fn applies_title_to_both_id3_tags_before_dependent_rename() {
+    use tagwise_metadata::{LoftyMetadata, MetadataStore};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("music");
+    fs::create_dir(&root).unwrap();
+    let source = root.join("song.mp3");
+    let tagged = tmp.path().join("tagged.mp3");
+    LoftyMetadata
+        .write_copy(
+            std::path::Path::new(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../tagwise-metadata/tests/fixtures/silence.mp3"
+            )),
+            &tagged,
+            &tagwise_metadata::MetadataEdit {
+                tags: vec![tagwise_metadata::TagEdit::Set {
+                    field: "title".into(),
+                    values: vec!["An original title too long for the ID3v1 footer".into()],
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut audio = fs::read(tagged).unwrap();
+    let mut footer = [0; 128];
+    footer[..3].copy_from_slice(b"TAG");
+    footer[3..6].copy_from_slice(b"Old");
+    footer[33..39].copy_from_slice(b"Artist");
+    footer[93..97].copy_from_slice(b"2020");
+    audio.extend_from_slice(&footer);
+    fs::write(&source, &audio).unwrap();
+    let mut batch = OperationBatch {
+        id: "batch".into(),
+        library_id: "lib".into(),
+        status: BatchStatus::Prepared,
+        operations: vec![
+            proposal(
+                &root,
+                "title",
+                "song.mp3",
+                OperationKind::UpdateTags {
+                    tags: [("title".into(), vec!["Eye for an Eye (Remix)".into()])].into(),
+                },
+            ),
+            proposal(
+                &root,
+                "rename",
+                "song.mp3",
+                OperationKind::RenameFile {
+                    destination: "song (Remix).mp3".into(),
+                },
+            ),
+        ],
+    };
+    let mut conn = tagwise_database::open_in_memory().unwrap();
+    tagwise_database::LibraryService::new(&mut conn)
+        .register("lib", "Library", &root, "now")
+        .unwrap();
+    conn.execute(
+        "INSERT INTO producers(id,name,version) VALUES ('producer','Producer','1')",
+        [],
+    )
+    .unwrap();
+    tagwise_database::synchronize(&mut conn, "lib", &LoftyMetadata, |_| {}).unwrap();
+    let file = tagwise_database::indexed_files(&conn, "lib")
+        .unwrap()
+        .remove(0);
+    for operation in &mut batch.operations {
+        operation.file_id = Some(file.id.clone());
+    }
+    execute_batch(&mut conn, &mut batch, "now").unwrap();
+    assert_eq!(
+        batch.status,
+        BatchStatus::Applied,
+        "{:?}",
+        tagwise_database::operation_store::history(&conn, "batch").unwrap()
+    );
+    assert!(!source.exists());
+    let output = root.join("song (Remix).mp3");
+    assert_eq!(
+        LoftyMetadata.read(&output).unwrap().tags["title"],
+        ["Eye for an Eye (Remix)"]
+    );
+    let output_bytes = fs::read(output).unwrap();
+    let output_footer = &output_bytes[output_bytes.len() - 128..];
+    assert_eq!(&output_footer[3..25], b"Eye for an Eye (Remix)");
+    assert_eq!(&output_footer[33..], &audio[audio.len() - 95..]);
+    let undo =
+        tagwise_operations::rollback_batch(&mut conn, "batch", None, "undo", "later").unwrap();
+    assert_eq!(undo.status, BatchStatus::Applied);
+    assert_eq!(fs::read(source).unwrap(), audio);
+}
+
+#[test]
 fn conflict_does_not_stop_independent_move_and_results_survive_reopen() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("music");

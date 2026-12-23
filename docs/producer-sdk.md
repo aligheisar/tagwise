@@ -36,6 +36,37 @@ one binary, or a `package.default-run` when it has multiple binaries. After
 copying, any relative path dependencies must still resolve. Keep a
 `Cargo.lock` with the project to pin dependencies.
 
+### Create a producer in your config directory
+
+From a TagWise checkout, the commands below create a standalone user producer
+using the all-fields example. Use a library copy when applying this producer.
+
+```sh
+plugin="${TAGWISE_PLUGIN_DIR:-${TAGWISE_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/tagwise}/plugins}/all-fields-producer"
+mkdir -p "$plugin/src"
+cp -n examples/all-fields-producer/src/main.rs "$plugin/src/main.rs"
+```
+
+Create `Cargo.toml` in that producer directory with the following content.
+Replace the SDK path with the absolute path to your checkout.
+
+```toml
+[package]
+name = "all-fields-producer"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+tagwise-sdk = { path = "/absolute/path/to/tagwise/crates/tagwise-sdk" }
+```
+
+Run `cargo build --manifest-path "$plugin/Cargo.toml"` to check your code.
+Open Producers in TagWise and press `r` to discover the project. TagWise also
+builds the project on discovery and rebuilds it after source changes. Select
+**Test all text tag fields**, enable it with Space if needed, and press
+uppercase `X` to run it by itself. To author a different producer, edit
+`src/main.rs` and give it a unique producer ID.
+
 TagWise discovers plugins on startup and when you press `r`. Select a producer
 and press Space to toggle it or `a` to edit its arguments. The argument editor
 uses the protocol's tagged JSON values, for example

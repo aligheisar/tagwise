@@ -3,14 +3,14 @@
 //! Edits are written to a new file, leaving the input untouched. The operation
 //! engine must perform conflict checks, backups and installation separately.
 use std::fs::File;
-use std::io::{self, Cursor, Seek, SeekFrom};
+use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use lofty::config::{ParseOptions, ParsingMode, WriteOptions};
 use lofty::file::{FileType, TaggedFile, TaggedFileExt};
 use lofty::picture::{MimeType, Picture, PictureInformation, PictureType};
 use lofty::probe::Probe;
-use lofty::tag::{ItemKey, ItemValue, Tag, TagExt, TagItem};
+use lofty::tag::{ItemKey, ItemValue, Tag, TagExt, TagItem, TagType};
 use tagwise_core::{Artwork, MetadataSnapshot, Tags};
 use tempfile::NamedTempFile;
 use thiserror::Error;
@@ -115,13 +115,45 @@ fn parse(file: &mut File) -> Result<TaggedFile, MetadataError> {
     parse_with_mode(file, ParsingMode::Strict)
 }
 
-// Tolerate an invalid ID3v1 year only when reading. Writes remain strict so
-// an unparseable secondary tag can never be silently rewritten or lost.
+const ID3V1_YEAR_PARSE_ERROR: &str = "failed to parse Id3v1 tag: expected 4 digit year field";
+
+fn parse_for_write(file: &mut File, edit: &MetadataEdit) -> Result<TaggedFile, MetadataError> {
+    let parse_error = match parse(file) {
+        Err(MetadataError::Parse(message)) if message.contains(ID3V1_YEAR_PARSE_ERROR) => message,
+        result => return result,
+    };
+    let year = edit.tags.iter().find_map(|operation| {
+        let TagEdit::Set { field, values } = operation else {
+            return None;
+        };
+        let [year] = values.as_slice() else {
+            return None;
+        };
+        (canonical_field(field).ok() == Some("date")
+            && year.len() == 4
+            && year.bytes().all(|byte| byte.is_ascii_digit()))
+        .then_some(year)
+    });
+    let Some(year) = year else {
+        return Err(MetadataError::Parse(parse_error));
+    };
+
+    // Repair only the requested field on the staged copy, then parse strictly again.
+    file.seek(SeekFrom::End(-128))?;
+    let mut footer = [0; 128];
+    file.read_exact(&mut footer)?;
+    if &footer[..3] != b"TAG" || !footer[93..97].iter().all(|byte| matches!(byte, 0 | b' ')) {
+        return Err(MetadataError::Parse(parse_error));
+    }
+    file.seek(SeekFrom::End(-35))?;
+    file.write_all(year.as_bytes())?;
+    parse(file)
+}
+
+// Allow indexing when the strict parser encounters an invalid ID3v1 year.
 fn parse_for_read(file: &mut File) -> Result<TaggedFile, MetadataError> {
     match parse(file) {
-        Err(MetadataError::Parse(message))
-            if message.contains("failed to parse Id3v1 tag: expected 4 digit year field") =>
-        {
+        Err(MetadataError::Parse(message)) if message.contains(ID3V1_YEAR_PARSE_ERROR) => {
             parse_with_mode(file, ParsingMode::BestAttempt)
         }
         other => other,
@@ -201,14 +233,39 @@ fn remainder(tag: &Tag) -> Result<Vec<u8>, MetadataError> {
     Ok(bytes)
 }
 
+/// Resolve producer field names to the canonical names used in snapshots.
+pub fn canonical_field(name: &str) -> Result<&'static str, MetadataError> {
+    let compact = |name: &str| {
+        name.chars()
+            .filter(|ch| !matches!(ch, '_' | '-' | ' '))
+            .map(|ch| ch.to_ascii_lowercase())
+            .collect::<String>()
+    };
+    let normalized = compact(name.trim());
+    match normalized.as_str() {
+        "year" => return Ok("date"),
+        "tracknumber" => return Ok("track"),
+        "discnumber" => return Ok("disc"),
+        "totaltracks" => return Ok("track_total"),
+        "totaldiscs" => return Ok("disc_total"),
+        _ => {}
+    }
+    FIELDS
+        .iter()
+        .find(|(field, _)| compact(field) == normalized)
+        .map(|(field, _)| *field)
+        .ok_or_else(|| MetadataError::UnsupportedField(name.to_owned()))
+}
+
 fn key_for(name: &str, tag_type: lofty::tag::TagType) -> Result<ItemKey, MetadataError> {
-    if name == "lyrics" && tag_type == lofty::tag::TagType::Id3v2 {
+    if canonical_field(name)? == "lyrics" && tag_type == lofty::tag::TagType::Id3v2 {
         return Ok(ItemKey::UnsyncLyrics);
     }
     key(name)
 }
 
 fn key(name: &str) -> Result<ItemKey, MetadataError> {
+    let name = canonical_field(name)?;
     FIELDS
         .iter()
         .find(|(field, _)| *field == name)
@@ -272,8 +329,7 @@ impl MetadataStore for LoftyMetadata {
                 }
                 TagEdit::Remove { field } => field,
             };
-            key(name)?;
-            if !names.insert(name) {
+            if !names.insert(canonical_field(name)?) {
                 return Err(MetadataError::InvalidEdit(format!(
                     "duplicate field {name}"
                 )));
@@ -301,25 +357,66 @@ impl MetadataStore for LoftyMetadata {
             .unwrap_or(Path::new("."));
         let mut output = NamedTempFile::new_in(parent)?;
         io::copy(&mut input, output.as_file_mut())?;
-        let tagged = parse(output.as_file_mut())?;
-        // A secondary tag with the edited value would continue to expose a
-        // stale copy after writing the primary tag. Refuse ambiguous edits.
+        let tagged = parse_for_write(output.as_file_mut(), edit)?;
+        let mut legacy_edit = None;
         for secondary in tagged
             .tags()
             .iter()
             .filter(|t| t.tag_type() != tagged.primary_tag_type())
         {
-            if edit.tags.iter().any(|op| {
-                let name = match op {
-                    TagEdit::Set { field, .. } | TagEdit::Remove { field } => field,
+            let mut expected = secondary.clone();
+            let mut ranges = Vec::new();
+            for op in &edit.tags {
+                let (name, values) = match op {
+                    TagEdit::Set { field, values } => (field, Some(values)),
+                    TagEdit::Remove { field } => (field, None),
                 };
-                key_for(name, secondary.tag_type())
-                    .is_ok_and(|k| secondary.items().any(|item| item.key() == k))
-            }) || (!matches!(edit.artwork, ArtworkEdit::Keep)
-                && !secondary.pictures().is_empty())
-            {
+                let key =
+                    if canonical_field(name)? == "date" && secondary.tag_type() == TagType::Id3v1 {
+                        ItemKey::Year
+                    } else {
+                        key_for(name, secondary.tag_type())?
+                    };
+                if !secondary.items().any(|item| item.key() == key) {
+                    continue;
+                }
+                let range = match (secondary.tag_type(), key) {
+                    (TagType::Id3v1, ItemKey::TrackTitle) => 3..33,
+                    (TagType::Id3v1, ItemKey::TrackArtist) => 33..63,
+                    (TagType::Id3v1, ItemKey::AlbumTitle) => 63..93,
+                    (TagType::Id3v1, ItemKey::Year) if values.is_some() => 93..97,
+                    (TagType::Id3v1, ItemKey::Year) => {
+                        return Err(MetadataError::InvalidEdit(
+                            "cannot remove ID3v1 date while retaining a valid year field".into(),
+                        ));
+                    }
+                    (TagType::Id3v1, ItemKey::Comment) => 97..125,
+                    (TagType::Id3v1, ItemKey::TrackNumber) => 125..127,
+                    (TagType::Id3v1, ItemKey::Genre) => 127..128,
+                    _ => {
+                        return Err(MetadataError::InvalidEdit(format!(
+                            "{name} is also present in a secondary {:?} tag",
+                            secondary.tag_type()
+                        )));
+                    }
+                };
+                expected.remove_key(key);
+                if let Some(values) = values {
+                    let [value] = values.as_slice() else {
+                        return Err(MetadataError::InvalidEdit(format!(
+                            "ID3v1 {name} supports only one value"
+                        )));
+                    };
+                    expected.push_unchecked(TagItem::new(key, ItemValue::Text(value.clone())));
+                }
+                ranges.push((name, range));
+            }
+            if !ranges.is_empty() {
+                legacy_edit = Some((expected, ranges));
+            }
+            if !matches!(edit.artwork, ArtworkEdit::Keep) && !secondary.pictures().is_empty() {
                 return Err(MetadataError::InvalidEdit(
-                    "edited data is also present in a secondary tag".into(),
+                    "artwork is also present in a secondary tag".into(),
                 ));
             }
         }
@@ -442,6 +539,64 @@ impl MetadataStore for LoftyMetadata {
                 .save_to(output.as_file_mut(), write_options)
                 .map_err(|e| MetadataError::Write(error_chain(&e)))?;
         }
+        if let Some((expected, ranges)) = &legacy_edit {
+            let file = output.as_file_mut();
+            file.seek(SeekFrom::End(-128))?;
+            let mut footer = [0; 128];
+            file.read_exact(&mut footer)?;
+            if &footer[..3] != b"TAG" {
+                return Err(MetadataError::RoundTrip("ID3v1 footer was lost".into()));
+            }
+            // Encode one edited field at a time and preserve every unrelated byte.
+            for (name, range) in ranges {
+                let mut range = range.clone();
+                let key = if canonical_field(name)? == "date" {
+                    ItemKey::Year
+                } else {
+                    key(name)?
+                };
+                let mut encoded = vec![0; 128];
+                if key == ItemKey::Comment {
+                    if footer[125] != 0 || footer[126] == 0 {
+                        range.end = 127;
+                    }
+                    if let Some(value) = expected.get_string(key) {
+                        let bytes = value
+                            .chars()
+                            .map(|ch| u8::try_from(u32::from(ch)))
+                            .collect::<Result<Vec<_>, _>>()
+                            .ok()
+                            .filter(|bytes| bytes.len() <= range.len())
+                            .ok_or_else(|| {
+                                MetadataError::InvalidEdit(format!(
+                                    "ID3v1 comment must fit in {} Latin-1 bytes",
+                                    range.len()
+                                ))
+                            })?;
+                        encoded[range.start..range.start + bytes.len()].copy_from_slice(&bytes);
+                    }
+                } else {
+                    let mut field = Tag::new(TagType::Id3v1);
+                    if let Some(value) = expected.get_string(key) {
+                        field.push_unchecked(TagItem::new(key, ItemValue::Text(value.to_owned())));
+                    }
+                    encoded.clear();
+                    field
+                        .dump_to(
+                            &mut encoded,
+                            WriteOptions::new()
+                                .implicit_truncation(false)
+                                .lossy_text_encoding(false),
+                        )
+                        .map_err(|error| {
+                            MetadataError::InvalidEdit(format!("ID3v1 {name}: {error}"))
+                        })?;
+                }
+                footer[range.clone()].copy_from_slice(&encoded[range]);
+            }
+            file.seek(SeekFrom::End(-128))?;
+            file.write_all(&footer)?;
+        }
         let written = parse(output.as_file_mut())?;
         let actual = snapshot(written.primary_tag());
         if actual != expected {
@@ -485,6 +640,11 @@ impl MetadataStore for LoftyMetadata {
             .iter()
             .filter(|t| t.tag_type() != tagged.primary_tag_type())
         {
+            let original = legacy_edit
+                .as_ref()
+                .map(|(expected, _)| expected)
+                .filter(|expected| expected.tag_type() == original.tag_type())
+                .unwrap_or(original);
             let after = written.tag(original.tag_type());
             if !items_equal(Some(original), after)
                 || original.pictures() != after.map_or(&[][..], Tag::pictures)
