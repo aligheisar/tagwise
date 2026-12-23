@@ -239,7 +239,7 @@ fn adds_switches_and_remembers_libraries() {
     assert!(screen.contains("Navigate"), "{screen}");
     assert!(screen.contains("Scan progress"), "{screen}");
     assert_eq!(selected_name(data), "Records");
-    let output = exits_cleanly(b"k\rq", data);
+    let output = run_terminal_steps(data, None, &[("\x1b[?25l", b"k\r"), ("complete", b"q")]);
     assert!(String::from_utf8_lossy(&output).contains("Records"));
     assert_eq!(selected_name(data), "Albums");
 
@@ -280,8 +280,6 @@ fn opens_indexed_library_browses_files_and_returns_to_picker() {
     tagwise_database::synchronize(&mut conn, "music", &tagwise_metadata::LoftyMetadata, |_| {})
         .unwrap();
     std::fs::remove_file(album.join("second.mp3")).unwrap();
-    tagwise_database::synchronize(&mut conn, "music", &tagwise_metadata::LoftyMetadata, |_| {})
-        .unwrap();
     drop(conn);
 
     let output = run_terminal_steps(
@@ -289,6 +287,7 @@ fn opens_indexed_library_browses_files_and_returns_to_picker() {
         None,
         &[
             ("\x1b[?25l", b"\r"),
+            ("complete", b"\r"),
             ("Browse", b"h"),
             ("▸", b"l"),
             ("second.mp3", b"jjkbq"),
@@ -296,7 +295,7 @@ fn opens_indexed_library_browses_files_and_returns_to_picker() {
     );
     let screen = String::from_utf8_lossy(&output);
     for expected in [
-        "overview",
+        "1 indexed",
         "first.mp3",
         "second.mp3",
         "[missing]",
@@ -305,7 +304,7 @@ fn opens_indexed_library_browses_files_and_returns_to_picker() {
         assert!(screen.contains(expected), "missing {expected}: {screen}");
     }
     assert!(
-        screen.rfind("selection").unwrap() > screen.find("overview").unwrap(),
+        screen.rfind("selection").unwrap() > screen.find("1 indexed").unwrap(),
         "{screen}"
     );
     assert_eq!(selected_name(data.path()), "Music");
@@ -339,7 +338,7 @@ fn scans_audio_and_refreshes_the_overview() {
 }
 
 #[test]
-fn scan_failure_returns_to_overview() {
+fn deleted_library_blocks_exploration_and_keeps_history_access() {
     let data = tempfile::tempdir().unwrap();
     let root = data.path().join("Music");
     std::fs::create_dir(&root).unwrap();
@@ -353,13 +352,14 @@ fn scan_failure_returns_to_overview() {
         data.path(),
         None,
         &[
-            ("\x1b[?25l", b"\rs"),
-            ("failed", b"\r"),
-            ("Inspector", b"q"),
+            ("[deleted]", b"\r"),
+            ("Press H for history", b"H"),
+            ("No recorded batches", b"q"),
         ],
     );
     let screen = String::from_utf8_lossy(&output);
-    assert!(screen.contains("filesystem"), "{screen}");
+    assert!(screen.contains("[deleted]"), "{screen}");
+    assert!(!screen.contains("Scan progress"), "{screen}");
 }
 
 #[test]

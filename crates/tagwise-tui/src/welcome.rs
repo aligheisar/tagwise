@@ -1,5 +1,7 @@
 use std::{
+    collections::HashMap,
     fs,
+    io::ErrorKind,
     path::{Path, PathBuf},
 };
 
@@ -11,7 +13,7 @@ use tagwise_database::{LibraryService, RegisteredLibrary};
 pub enum Action {
     Stay,
     Producers,
-    Overview,
+    History(String),
     Scan,
     Quit,
 }
@@ -19,6 +21,7 @@ pub enum Action {
 pub struct Welcome {
     libraries: Vec<RegisteredLibrary>,
     selected: Option<String>,
+    unavailable: HashMap<String, &'static str>,
     cursor: usize,
     input: Option<String>,
     message: String,
@@ -40,6 +43,7 @@ impl Welcome {
         let mut screen = Self {
             libraries: Vec::new(),
             selected: None,
+            unavailable: HashMap::new(),
             cursor: 0,
             input: None,
             message,
@@ -56,6 +60,7 @@ impl Welcome {
 
     fn reload(&mut self, service: &LibraryService<'_>) -> anyhow::Result<()> {
         self.libraries = service.list()?;
+        self.refresh_folders();
         self.selected = service.selected()?.map(|library| library.id);
         self.cursor = self
             .libraries
@@ -63,6 +68,14 @@ impl Welcome {
             .position(|library| Some(&library.id) == self.selected.as_ref())
             .unwrap_or_default();
         Ok(())
+    }
+
+    pub fn refresh_folders(&mut self) {
+        self.unavailable = self
+            .libraries
+            .iter()
+            .filter_map(|library| folder_status(library).map(|status| (library.id.clone(), status)))
+            .collect();
     }
 
     pub fn key(&mut self, key: KeyCode, conn: &mut Connection) -> Action {
@@ -148,13 +161,24 @@ impl Welcome {
                 self.message.clear();
             }
 
+            KeyCode::Char('H') => {
+                if let Some(library) = self.libraries.get(self.cursor) {
+                    return Action::History(library.id.clone());
+                }
+            }
             KeyCode::Enter => {
                 if let Some(library) = self.libraries.get(self.cursor) {
+                    if let Some(status) = folder_status(library) {
+                        self.unavailable.insert(library.id.clone(), status);
+                        self.message = format!("Library folder {status}. Press H for history.");
+                        return Action::Stay;
+                    }
+                    self.unavailable.remove(&library.id);
                     match service.select(&library.id) {
                         Ok(()) => {
                             self.selected = Some(library.id.clone());
                             self.message.clear();
-                            return Action::Overview;
+                            return Action::Scan;
                         }
                         Err(error) => self.message = format!("Could not select library: {error}"),
                     }
@@ -169,13 +193,16 @@ impl Welcome {
         self.libraries
             .iter()
             .find(|library| Some(&library.id) == self.selected.as_ref())
+            .filter(|library| !self.unavailable.contains_key(&library.id))
     }
 
     pub fn inspector(&self) -> Text<'static> {
         let Some(library) = self.libraries.get(self.cursor) else {
             return Text::from("Add a folder to register a library.");
         };
-        let status = if Some(&library.id) == self.selected.as_ref() {
+        let status = if let Some(status) = self.unavailable.get(&library.id) {
+            status
+        } else if Some(&library.id) == self.selected.as_ref() {
             "Active library"
         } else {
             "Enter to make active"
@@ -197,7 +224,7 @@ impl Welcome {
         } else if self.input.is_some() {
             "Tab Complete folder  ·  Enter Scan  ·  Esc Cancel"
         } else {
-            "↑↓ j/k Move  ·  Enter Open  ·  a/Tab Add folder  ·  Delete Remove  ·  p Producers  ·  , Settings  ·  q Quit"
+            "↑↓ j/k Move  ·  Enter Open  ·  H History  ·  a/Tab Add folder  ·  Delete Remove  ·  p Producers  ·  , Settings  ·  q Quit"
         }
     }
 
@@ -238,18 +265,40 @@ impl Welcome {
                 } else {
                     ""
                 };
-                lines.push(theme.list_row(
-                    0,
-                    index == self.cursor,
-                    [
-                        Span::raw(library.name.escape_debug().to_string()),
-                        Span::styled(active, theme.success),
-                        Span::styled(format!(" · {}", library.root.escape_debug()), theme.muted),
-                    ],
-                ));
+                lines.push(
+                    theme.list_row(
+                        0,
+                        index == self.cursor,
+                        [
+                            Span::raw(library.name.escape_debug().to_string()),
+                            Span::styled(active, theme.success),
+                            Span::styled(
+                                self.unavailable
+                                    .get(&library.id)
+                                    .map_or_else(String::new, |status| format!(" [{status}]")),
+                                theme.warning,
+                            ),
+                            Span::styled(
+                                format!(" · {}", library.root.escape_debug()),
+                                theme.muted,
+                            ),
+                        ],
+                    ),
+                );
             }
         }
         Text::from(lines)
+    }
+}
+
+fn folder_status(library: &RegisteredLibrary) -> Option<&'static str> {
+    match fs::symlink_metadata(&library.root) {
+        Ok(metadata) if metadata.is_dir() => None,
+        Ok(_) => Some("unavailable"),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            Some("deleted")
+        }
+        Err(_) => Some("unavailable"),
     }
 }
 
@@ -305,6 +354,28 @@ fn completions(input: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn refresh_tracks_a_registered_folder_disappearing_and_returning() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("Music");
+        let moved = directory.path().join("Moved");
+        fs::create_dir(&root).unwrap();
+        let mut conn = tagwise_database::open_in_memory().unwrap();
+        let library = LibraryService::new(&mut conn).open_folder(&root).unwrap();
+        let mut screen = Welcome::new(&mut conn, None).unwrap();
+
+        fs::rename(&root, &moved).unwrap();
+        screen.refresh_folders();
+        assert_eq!(screen.unavailable.get(&library.id), Some(&"deleted"));
+        assert!(screen.active_library().is_none());
+        assert_eq!(screen.libraries[0].id, library.id);
+
+        fs::rename(&moved, &root).unwrap();
+        screen.refresh_folders();
+        assert_eq!(screen.active_library().unwrap().id, library.id);
+    }
 
     #[test]
     fn empty_screen_handles_navigation_and_cancels_invalid_folder() {
