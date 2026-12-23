@@ -290,8 +290,8 @@ fn run() -> Result<()> {
             } else if let Some(screen) = &mut review {
                 if !screen.running() {
                     match key.code {
+                        KeyCode::Char('q') if !screen.typing() => break,
                         key if screen.editing() => screen.key(key, &mut plugins.conn),
-                        KeyCode::Char('q') => break,
                         KeyCode::Esc | KeyCode::Char('b') => review = None,
                         KeyCode::Char('p') => {
                             apply = screen.batch_to_apply().map(apply::Apply::new);
@@ -319,8 +319,8 @@ fn run() -> Result<()> {
             } else if let Some(screen) = &mut producers {
                 if !screen.loading() {
                     match key.code {
+                        KeyCode::Char('q') if !screen.typing() => break,
                         key if screen.editing() => screen.edit(key, &mut plugins),
-                        KeyCode::Char('q') => break,
                         KeyCode::Esc | KeyCode::Char('b') => cached_producers = producers.take(),
                         KeyCode::Char('i') => screen.begin_install(),
                         KeyCode::Delete => screen.remove_step(),

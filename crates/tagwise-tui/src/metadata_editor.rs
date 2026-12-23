@@ -215,24 +215,24 @@ impl MetadataEditor {
         list::visible(&self.rows, self.cursor, height)
             .map(|(index, (field, value))| {
                 let draft = self.input.as_ref().filter(|_| index == self.cursor);
-                let name = match draft {
-                    Some((true, input)) => input.span(theme),
-                    _ => Span::styled(field.escape_debug().to_string(), theme.folder),
-                };
-                let mut row = vec![name];
+                let mut row = Vec::new();
+                match draft {
+                    Some((true, input)) => row.extend(input.spans(theme)),
+                    _ => row.push(Span::styled(field.escape_debug().to_string(), theme.folder)),
+                }
                 if !matches!(self.fields, Fields::Names) {
                     row.push(Span::raw("  "));
-                    row.push(match draft {
-                        Some((false, input)) => input.span(theme),
-                        _ => Span::styled(
+                    match draft {
+                        Some((false, input)) => row.extend(input.spans(theme)),
+                        _ => row.push(Span::styled(
                             value
                                 .as_deref()
                                 .unwrap_or("(clear field)")
                                 .escape_debug()
                                 .to_string(),
                             theme.text,
-                        ),
-                    });
+                        )),
+                    }
                 }
                 theme.list_row(depth, index == self.cursor, row)
             })
