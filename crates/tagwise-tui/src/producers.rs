@@ -143,7 +143,7 @@ impl Producers {
                     config.values.get(name),
                 ) {
                     config.values = previous;
-                    config.error = Some(format!("Could not save argument: {error}"));
+                    config.error = Some(format!("Could not update argument: {error}"));
                 } else {
                     config.error = None;
                 }

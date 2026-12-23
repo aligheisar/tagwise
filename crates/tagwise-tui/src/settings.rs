@@ -110,9 +110,9 @@ impl Settings {
             Ok(()) => {
                 self.current = next;
                 *preferences = next;
-                self.message = Some("Preferences saved".into());
+                self.message = None;
             }
-            Err(error) => self.message = Some(format!("Could not save preferences: {error}")),
+            Err(error) => self.message = Some(format!("Could not update preferences: {error}")),
         }
     }
 

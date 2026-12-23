@@ -9,17 +9,20 @@ use crate::{
     theme::Theme,
 };
 
+#[derive(Clone)]
 enum Fields {
     Values,
     Names,
     Destination(OperationKind),
 }
 
+#[derive(Clone)]
 pub struct MetadataEditor {
     rows: Vec<(String, Option<String>)>,
     cursor: usize,
     input: Option<(bool, TextInput)>,
     fields: Fields,
+    inserting: bool,
 }
 
 impl MetadataEditor {
@@ -58,6 +61,7 @@ impl MetadataEditor {
             cursor: 0,
             input: None,
             fields,
+            inserting: false,
         })
     }
 
@@ -65,16 +69,22 @@ impl MetadataEditor {
         if self.input.is_some() {
             "Enter Confirm text  ·  Delete Clear text  ·  Esc Cancel text"
         } else if matches!(self.fields, Fields::Destination(_)) {
-            "Enter Edit value  ·  s Save  ·  Esc Cancel"
+            "Enter Edit value  ·  Esc Close"
         } else {
-            "j/k Move  ·  g/G First/last  ·  f Edit field  ·  Enter Edit value  ·  n Add field  ·  + Add value  ·  Delete Remove row  ·  s Save  ·  Esc Cancel"
+            "j/k Move  ·  g/G First/last  ·  f Edit field  ·  Enter Edit value  ·  n Add field  ·  + Add value  ·  Delete Remove row  ·  Esc Close"
         }
     }
 
     pub fn key(&mut self, key: KeyCode) -> Result<Option<OperationKind>> {
         if let Some((field, input)) = &mut self.input {
             match input.key(key) {
-                Edit::Cancel => self.input = None,
+                Edit::Cancel => {
+                    self.input = None;
+                    if self.inserting {
+                        self.remove_row();
+                        self.inserting = false;
+                    }
+                }
                 Edit::Confirm(text) => {
                     let row = &mut self.rows[self.cursor];
                     if *field {
@@ -84,6 +94,8 @@ impl MetadataEditor {
                         row.1 = Some(text.to_owned());
                     }
                     self.input = None;
+                    self.inserting = false;
+                    return Ok(Some(self.operation()));
                 }
                 Edit::Pending => {}
             }
@@ -95,6 +107,7 @@ impl MetadataEditor {
         }
         match key {
             KeyCode::Char('n') if !matches!(self.fields, Fields::Destination(_)) => {
+                self.inserting = true;
                 self.cursor = self.rows.len();
                 self.rows.push((String::new(), None));
                 self.input = Some((true, TextInput::new(String::new(), InputKind::Text)));
@@ -102,6 +115,7 @@ impl MetadataEditor {
             KeyCode::Char('+')
                 if matches!(self.fields, Fields::Values) && !self.rows.is_empty() =>
             {
+                self.inserting = true;
                 let name = self.rows[self.cursor].0.clone();
                 self.cursor += 1;
                 self.rows.insert(self.cursor, (name, None));
@@ -129,51 +143,55 @@ impl MetadataEditor {
             KeyCode::Delete
                 if !self.rows.is_empty() && !matches!(self.fields, Fields::Destination(_)) =>
             {
-                self.rows.remove(self.cursor);
-                self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
-            }
-            KeyCode::Char('s') => {
-                ensure!(
-                    !self.rows.is_empty()
-                        && self.rows.iter().all(|(name, _)| !name.trim().is_empty()),
-                    "Add a name for every field before saving"
-                );
-                let kind = match &self.fields {
-                    Fields::Destination(kind) => {
-                        let mut kind = kind.clone();
-                        match &mut kind {
-                            OperationKind::RenameFile { destination }
-                            | OperationKind::MoveFile { destination }
-                            | OperationKind::RenameDirectory { destination }
-                            | OperationKind::MoveDirectory { destination } => {
-                                *destination = self.rows[0].1.clone().unwrap_or_default();
-                            }
-                            _ => unreachable!("destination editor requires a rename or move"),
-                        }
-                        kind
-                    }
-                    Fields::Names => {
-                        let mut fields: Vec<_> =
-                            self.rows.iter().map(|(name, _)| name.clone()).collect();
-                        fields.sort();
-                        fields.dedup();
-                        OperationKind::RemoveTags { fields }
-                    }
-                    Fields::Values => {
-                        let mut tags = Tags::new();
-                        for (name, value) in &self.rows {
-                            tags.entry(name.clone())
-                                .or_default()
-                                .extend(value.iter().cloned());
-                        }
-                        OperationKind::UpdateTags { tags }
-                    }
-                };
-                return Ok(Some(kind));
+                ensure!(self.rows.len() > 1, "A proposal needs at least one row");
+                self.remove_row();
+                return Ok(Some(self.operation()));
             }
             _ => {}
         }
         Ok(None)
+    }
+
+    fn remove_row(&mut self) {
+        self.rows.remove(self.cursor);
+        self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
+    }
+
+    pub fn is_destination(&self) -> bool {
+        matches!(self.fields, Fields::Destination(_))
+    }
+
+    fn operation(&self) -> OperationKind {
+        match &self.fields {
+            Fields::Destination(kind) => {
+                let mut kind = kind.clone();
+                match &mut kind {
+                    OperationKind::RenameFile { destination }
+                    | OperationKind::MoveFile { destination }
+                    | OperationKind::RenameDirectory { destination }
+                    | OperationKind::MoveDirectory { destination } => {
+                        *destination = self.rows[0].1.clone().unwrap_or_default();
+                    }
+                    _ => unreachable!("destination editor requires a rename or move"),
+                }
+                kind
+            }
+            Fields::Names => {
+                let mut fields: Vec<_> = self.rows.iter().map(|(name, _)| name.clone()).collect();
+                fields.sort();
+                fields.dedup();
+                OperationKind::RemoveTags { fields }
+            }
+            Fields::Values => {
+                let mut tags = Tags::new();
+                for (name, value) in &self.rows {
+                    tags.entry(name.clone())
+                        .or_default()
+                        .extend(value.iter().cloned());
+                }
+                OperationKind::UpdateTags { tags }
+            }
+        }
     }
 
     pub fn typing(&self) -> bool {
@@ -238,16 +256,11 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert!(rows[0].to_string().contains("Destination  old.mp3"));
 
-        for key in [
-            KeyCode::Enter,
-            KeyCode::Delete,
-            KeyCode::Char('x'),
-            KeyCode::Enter,
-        ] {
+        for key in [KeyCode::Enter, KeyCode::Delete, KeyCode::Char('x')] {
             assert!(editor.key(key).unwrap().is_none());
         }
         assert_eq!(
-            editor.key(KeyCode::Char('s')).unwrap(),
+            editor.key(KeyCode::Enter).unwrap(),
             Some(OperationKind::RenameFile {
                 destination: "x".into(),
             })
@@ -272,9 +285,8 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert!(rows[0].to_string().contains("artist  First"));
         assert!(rows[1].to_string().contains("artist  B▏"));
-        assert!(editor.key(KeyCode::Enter).unwrap().is_none());
         assert_eq!(
-            editor.key(KeyCode::Char('s')).unwrap(),
+            editor.key(KeyCode::Enter).unwrap(),
             Some(OperationKind::UpdateTags {
                 tags: [("artist".into(), vec!["First".into(), "B".into()])].into(),
             })
