@@ -13,6 +13,7 @@ pub struct Theme {
     pub file: Style,
     pub success: Style,
     pub warning: Style,
+    pub rollback: Style,
     pub danger: Style,
     border: Style,
     selection: Style,
@@ -35,6 +36,9 @@ impl Default for Theme {
             file: Style::new(),
             success: Style::new().fg(Color::LightGreen),
             warning: Style::new().fg(Color::LightYellow),
+            rollback: Style::new()
+                .fg(Color::LightMagenta)
+                .add_modifier(Modifier::BOLD),
             danger: Style::new().fg(Color::LightRed),
             border: Style::new().fg(Color::Blue),
             selection: Style::new()

@@ -294,7 +294,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
 
     if inspector_visible || compact_details.height > 0 {
         let details = if let Some(history) = history {
-            history.inspector()
+            history.inspector(theme)
         } else if let Some(review) = review {
             review.inspector()
         } else if let Some(producers) = producers {

@@ -1039,6 +1039,66 @@ pub mod operation_store {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    pub fn batch_outcomes(
+        conn: &Connection,
+        library_id: &str,
+    ) -> Result<std::collections::BTreeMap<String, Vec<(String, usize)>>> {
+        let mut statement = conn.prepare(
+            "SELECT o.batch_id,o.execution_status,count(*)
+             FROM operations o JOIN operation_batches b ON b.id=o.batch_id
+             WHERE b.library_id=?1 AND b.state!='prepared'
+             GROUP BY o.batch_id,o.execution_status
+             ORDER BY o.execution_status",
+        )?;
+        let mut rows = statement.query([library_id])?;
+        let mut outcomes = std::collections::BTreeMap::<_, Vec<_>>::new();
+        while let Some(row) = rows.next()? {
+            outcomes
+                .entry(row.get(0)?)
+                .or_default()
+                .push((row.get(1)?, row.get(2)?));
+        }
+        Ok(outcomes)
+    }
+
+    pub fn rollback_sources(
+        conn: &Connection,
+        library_id: &str,
+    ) -> Result<std::collections::BTreeMap<String, String>> {
+        let mut statement = conn.prepare(
+            "SELECT DISTINCT inverse.batch_id, original.batch_id
+             FROM operation_undos u
+             JOIN operations inverse ON inverse.id=u.inverse_id
+             JOIN operations original ON original.id=u.original_id
+             JOIN operation_batches b ON b.id=inverse.batch_id
+             WHERE b.library_id=?1 AND b.state!='prepared'",
+        )?;
+        Ok(statement
+            .query_map([library_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn rollback_originals(
+        conn: &Connection,
+        batch_id: &str,
+    ) -> Result<std::collections::BTreeMap<String, Operation>> {
+        let mut statement = conn.prepare(
+            "SELECT inverse.id, original.operation_json FROM operation_undos u
+             JOIN operations inverse ON inverse.id=u.inverse_id
+             JOIN operations original ON original.id=u.original_id
+             WHERE inverse.batch_id=?1",
+        )?;
+        let mut rows = statement.query([batch_id])?;
+        let mut originals = std::collections::BTreeMap::new();
+        while let Some(row) = rows.next()? {
+            let encoded: String = row.get(1)?;
+            let operation = serde_json::from_str(&encoded)
+                .map_err(|error| DatabaseError::Invalid(error.to_string()))?;
+            originals.insert(row.get(0)?, operation);
+        }
+        Ok(originals)
+    }
+
     /// Return a batch's events in insertion order, including events for
     /// operations that did not succeed. An unknown batch has no events.
     pub fn history(conn: &Connection, batch_id: &str) -> Result<Vec<HistoryEvent>> {
