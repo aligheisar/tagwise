@@ -9,12 +9,14 @@ pub enum Edit<T> {
     Cancel,
 }
 
+#[derive(Clone)]
 pub enum InputKind {
     Text,
     Integer,
     Number,
 }
 
+#[derive(Clone)]
 pub struct TextInput {
     value: String,
     kind: InputKind,

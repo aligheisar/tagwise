@@ -555,8 +555,8 @@ fn main() {{
             ("▸", b"l"),
             ("Pending", b"jj"),
             ("proposed.mp3", b"e"),
-            ("Destination", b"\r\x1b[3~second.mp3\rs"),
-            ("exists", b"\r\x1b[3~edited.mp3\rs jjr"),
+            ("Destination", b"\r\x1b[3~second.mp3\r"),
+            ("exists", b"\r\x1b[3~edited.mp3\r jjr"),
             ("Title", b"q"),
         ],
     );
@@ -835,7 +835,7 @@ fn saves_preferences_and_uses_them_after_restart() {
     run_from_overview(
         data.path(),
         &root,
-        &[("\x1b[?25l", b", j "), ("saved", b"q")],
+        &[("\x1b[?25l", b", j "), ("ff", b"q")],
     );
     let mtime = std::fs::metadata(&audio).unwrap().modified().unwrap();
     *bytes.last_mut().unwrap() ^= 1;

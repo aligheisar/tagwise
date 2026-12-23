@@ -187,22 +187,30 @@ impl Review {
     }
 
     pub fn key(&mut self, key: KeyCode, conn: &mut Connection) {
-        if let Some(editor) = &mut self.metadata_editor {
+        if let Some(mut editor) = self.metadata_editor.take() {
             if key == KeyCode::Esc && !editor.typing() {
-                self.metadata_editor = None;
                 self.message = None;
                 return;
             }
+            let previous = matches!(key, KeyCode::Enter | KeyCode::Delete).then(|| editor.clone());
+            let selected = self.selected_index();
             match editor.key(key).and_then(|kind| {
-                kind.map(|kind| self.save(conn, kind, ReviewStatus::Pending))
-                    .transpose()
+                if let Some(kind) = kind {
+                    if self.selected().is_some_and(|op| op.kind != kind) {
+                        self.update_proposal(conn, kind, ReviewStatus::Pending)?;
+                    }
+                    return Ok(editor.is_destination() || self.selected_index() != selected);
+                }
+                Ok(false)
             }) {
-                Ok(Some(())) => {
-                    self.metadata_editor = None;
+                Ok(close) => {
+                    self.metadata_editor = (!close).then_some(editor);
                     self.message = None;
                 }
-                Ok(None) => self.message = None,
-                Err(error) => self.message = Some(error.to_string()),
+                Err(error) => {
+                    self.metadata_editor = previous.or(Some(editor));
+                    self.message = Some(error.to_string());
+                }
             }
             return;
         }
@@ -317,7 +325,7 @@ impl Review {
         }
     }
 
-    fn save(
+    fn update_proposal(
         &mut self,
         conn: &mut Connection,
         kind: OperationKind,
