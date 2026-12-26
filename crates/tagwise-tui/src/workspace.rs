@@ -1,6 +1,6 @@
 use ratatui::{
     Frame,
-    layout::{Constraint, Layout},
+    layout::{Constraint, Flex, Layout},
     text::Line,
     widgets::{Clear, Paragraph, Wrap},
 };
@@ -247,12 +247,9 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
     }
 
     let live_query = search.and_then(Search::query);
-    let activity_height = if let Some(apply) = apply {
-        if apply.confirming() {
-            6
-        } else {
-            (workspace.height / 3).clamp(7, 12)
-        }
+    let active_apply = apply.filter(|screen| !screen.confirming());
+    let activity_height = if active_apply.is_some() {
+        (workspace.height / 3).clamp(7, 12)
     } else if scan.is_some() {
         5
     } else {
@@ -263,12 +260,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         Constraint::Length(activity_height.min(workspace.height.saturating_sub(1))),
     ])
     .areas(workspace);
-    if let Some(apply) = apply {
-        let title = if apply.confirming() {
-            " Confirm apply "
-        } else {
-            " Apply "
-        };
+    if let Some(apply) = active_apply {
         let meter_height = u16::from(apply.running() && activity.height >= 5);
         let [details, meter] =
             Layout::vertical([Constraint::Min(1), Constraint::Length(meter_height)])
@@ -285,7 +277,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         }
         frame.render_widget(
             Paragraph::new(text)
-                .block(theme.panel(title))
+                .block(theme.panel(" Apply "))
                 .wrap(Wrap { trim: false }),
             details,
         );
@@ -446,6 +438,49 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
             } else {
                 compact_details
             },
+        );
+    }
+    let dialog = history
+        .and_then(|screen| {
+            screen
+                .confirmation(theme)
+                .map(|text| (" Confirm rollback ", text))
+        })
+        .or_else(|| {
+            apply.and_then(|screen| {
+                screen
+                    .confirmation(theme)
+                    .map(|text| (" Confirm apply ", text))
+            })
+        })
+        .or_else(|| {
+            producers.and_then(|screen| {
+                screen
+                    .confirmation(theme)
+                    .map(|text| (" Remove producer ", text))
+            })
+        })
+        .or_else(|| {
+            welcome
+                .confirmation(theme)
+                .map(|text| (" Remove library ", text))
+        });
+    if let Some((title, text)) = dialog {
+        let [overlay] = Layout::horizontal([Constraint::Length(64.min(area.width))])
+            .flex(Flex::Center)
+            .areas(area);
+        let [overlay] = Layout::vertical([Constraint::Length(9.min(area.height))])
+            .flex(Flex::Center)
+            .areas(overlay);
+        let panel = theme.panel(title);
+        let [message, buttons] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)])
+            .areas(panel.inner(overlay));
+        frame.render_widget(Clear, overlay);
+        frame.render_widget(panel, overlay);
+        frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }), message);
+        frame.render_widget(
+            Paragraph::new(Line::styled("[y] OK    [n] No", theme.accent)).centered(),
+            buttons,
         );
     }
     if help {
