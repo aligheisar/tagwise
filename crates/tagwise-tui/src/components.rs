@@ -146,6 +146,60 @@ impl TextInput {
     }
 }
 
+/// Tracks the highlighted item in an autocomplete list.
+#[derive(Clone, Default)]
+pub struct Autocomplete {
+    index: usize,
+}
+
+impl Autocomplete {
+    pub fn reset(&mut self) {
+        self.index = 0;
+    }
+
+    pub fn navigation_key(key: crossterm::event::KeyEvent, typing: bool) -> KeyCode {
+        use crossterm::event::KeyModifiers;
+        match (typing, key.modifiers, key.code) {
+            (true, KeyModifiers::CONTROL, KeyCode::Char('n')) => KeyCode::Down,
+            (true, KeyModifiers::CONTROL, KeyCode::Char('p')) => KeyCode::Up,
+            _ => key.code,
+        }
+    }
+
+    pub fn navigate(&mut self, key: KeyCode, len: usize, wrap: bool) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let index = self.index.min(len - 1);
+        self.index = match key {
+            KeyCode::Up if wrap && index == 0 => len - 1,
+            KeyCode::Down if wrap && index == len - 1 => 0,
+            KeyCode::Up => index.saturating_sub(1),
+            KeyCode::Down => (index + 1).min(len - 1),
+            _ => return false,
+        };
+        true
+    }
+
+    pub fn selected<'a, T>(&self, items: &'a [T]) -> Option<&'a T> {
+        items.get(self.index.min(items.len().saturating_sub(1)))
+    }
+
+    pub fn rows<T>(
+        &self,
+        items: &[T],
+        height: usize,
+        depth: usize,
+        theme: &Theme,
+        label: impl Fn(&T) -> Span<'static>,
+    ) -> Vec<Line<'static>> {
+        let selected = self.index.min(items.len().saturating_sub(1));
+        list::visible(items, selected, height)
+            .map(|(index, item)| theme.list_row(depth, index == selected, [label(item)]))
+            .collect()
+    }
+}
+
 /// A find prompt that can be shared by screens with selectable rows.
 pub struct Search {
     input: TextInput,

@@ -186,12 +186,12 @@ fn run_terminal_steps(
 
 #[test]
 fn exits_on_q_and_restores_terminal() {
-    exits_cleanly(b"q", tempfile::tempdir().unwrap().path());
+    exits_cleanly(b"\x1b[Zq", tempfile::tempdir().unwrap().path());
 }
 
 #[test]
 fn exits_on_escape_and_restores_terminal() {
-    exits_cleanly(b"\x1b", tempfile::tempdir().unwrap().path());
+    exits_cleanly(b"\x1b[Z\x1b", tempfile::tempdir().unwrap().path());
 }
 
 #[test]
@@ -203,7 +203,7 @@ fn discovers_a_custom_project_and_shows_its_manifest_error() {
     run_terminal_steps(
         data.path(),
         None,
-        &[("\x1b[?25l", b"p"), ("Cargo.toml:1", b"q")],
+        &[("\x1b[?25l", b"\x1b[Zp"), ("Cargo.toml:1", b"q")],
     );
 }
 
@@ -216,11 +216,16 @@ fn adds_switches_and_remembers_libraries() {
     std::fs::create_dir(&albums).unwrap();
     std::fs::create_dir(&records).unwrap();
 
-    let keys = format!("a{}/albu\r", data.display());
+    std::fs::create_dir(data.join("Album demos")).unwrap();
+    let keys = format!("{}/", data.display());
     let output = run_terminal_steps(
         data,
         None,
-        &[("\x1b[?25l", keys.as_bytes()), ("complete", b"q")],
+        &[
+            ("Add library", keys.as_bytes()),
+            ("Records/", b"\x0e\x10\x0e\r"),
+            ("complete", b"q"),
+        ],
     );
     assert!(String::from_utf8_lossy(&output).contains("Library selection"));
     assert_eq!(selected_name(data), "Albums");
@@ -373,7 +378,7 @@ fn adds_duplicate_producer_steps_from_an_empty_selection() {
         data.path(),
         None,
         &[
-            ("\x1b[?25l", b"p"),
+            ("\x1b[?25l", b"\x1b[Zp"),
             ("Press a to add a producer", b"a"),
             ("Alpha Producer", b"\r"),
             ("Enter Configure", b"a"),
@@ -431,7 +436,7 @@ fn keeps_confirmed_arguments_when_reopening_a_step() {
         data.path(),
         None,
         &[
-            ("\x1b[?25l", b"p"),
+            ("\x1b[?25l", b"\x1b[Zp"),
             ("Press a to add a producer", b"a"),
             ("Typed Producer", b"\r j\r9\r"),
             ("constraints", b"\x7f3\rj j\rMix\r"),
