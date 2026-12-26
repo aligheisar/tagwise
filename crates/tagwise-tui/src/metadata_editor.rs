@@ -104,9 +104,9 @@ impl MetadataEditor {
         } else if self.input.is_some() {
             "Enter Confirm text  ·  Ctrl+Backspace/Ctrl+W Delete word  ·  Delete Clear text  ·  Esc Cancel text"
         } else if matches!(self.fields, Fields::Destination(_)) {
-            "Enter Edit value  ·  u/R Undo/redo  ·  Esc Close"
+            "Enter Edit value  ·  u/D Undo/redo  ·  Esc Close"
         } else {
-            "j/k Move  ·  gg/G First/last  ·  f Edit field  ·  Enter Edit value  ·  n Add field  ·  + Add value  ·  dd/Delete Remove row  ·  u/R Undo/redo  ·  Esc Close"
+            "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  f Edit field  ·  Enter Edit value  ·  n Add field  ·  + Add value  ·  dd/Delete Remove row  ·  u/D Undo/redo  ·  Esc Close"
         }
     }
 

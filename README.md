@@ -36,14 +36,14 @@ Tagwise remembers the selected library across launches. Number keys
 | Tab while typing | Complete the folder path |
 | Enter | Open an up-to-date library, or scan it and press Enter again to open it. Typed folders are scanned first. |
 | Delete | Remove the highlighted library from the picker |
-| ? | Show keyboard shortcuts |
+| ? or F1 | Show keyboard shortcuts. F1 also works while typing. |
 | p | Open producer selection |
 | Esc | Cancel folder entry, return from producer selection, or exit from the welcome screen |
 | q | Exit when no text field is active |
 
 The library overview displays indexed files in a folder tree and flags missing
 entries. Move with `↑`/`↓` or `j`/`k`. Use `h`/`l` or `←`/`→` to collapse
-and expand folders, or `Enter` to toggle a folder. Select a file to see its
+and expand folders. Select a file to see its
 metadata in the inspector. Press `Esc` or `b` to return to the picker.
 
 Press `s` in the overview to scan the active library. The Scan panel shows

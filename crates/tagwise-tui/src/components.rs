@@ -483,36 +483,6 @@ pub fn scrollable_inspector(
     paragraph.scroll((offset, 0))
 }
 
-pub struct Shortcuts(String);
-
-impl Shortcuts {
-    pub fn new(keys: &str, show_help: bool) -> Self {
-        let help = if show_help { "  ·  ? Help" } else { "" };
-        Self(format!("{keys}{help}"))
-    }
-
-    pub fn height(&self, width: u16) -> u16 {
-        self.0
-            .chars()
-            .count()
-            .div_ceil(usize::from(width).max(1))
-            .min(3) as u16
-    }
-
-    pub fn footer(&self, theme: &Theme) -> ratatui::widgets::Paragraph<'_> {
-        ratatui::widgets::Paragraph::new(self.0.as_str())
-            .style(theme.muted)
-            .wrap(ratatui::widgets::Wrap { trim: true })
-    }
-
-    pub fn help(&self, details: &str, theme: &Theme) -> ratatui::widgets::Paragraph<'static> {
-        ratatui::widgets::Paragraph::new(format!("{}\n\n{details}", self.0))
-            .style(theme.text)
-            .block(theme.panel(" Keyboard shortcuts "))
-            .wrap(ratatui::widgets::Wrap { trim: true })
-    }
-}
-
 pub fn progress(
     title: impl Into<String>,
     status: Status,
