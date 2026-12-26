@@ -177,7 +177,7 @@ impl History {
         if self.running() {
             "Rolling back…"
         } else if self.confirming() {
-            "Enter Confirm rollback  ·  Esc Cancel"
+            "y OK  ·  n No"
         } else if self.detail.is_some() {
             "↑↓ j/k Move  ·  u Undo operation  ·  U Undo batch  ·  PgUp/PgDn Details  ·  r Select source  ·  , Settings  ·  Esc Back"
         } else {
@@ -304,9 +304,9 @@ impl History {
         Some(progress.completed as f64 / progress.total.max(1) as f64)
     }
 
-    pub fn view(&self, height: u16, theme: &crate::theme::Theme) -> Text<'static> {
+    pub fn confirmation(&self, theme: &crate::theme::Theme) -> Option<Text<'static>> {
         if let Some(single) = self.confirmation {
-            return crate::components::confirmation(
+            return Some(crate::components::confirmation(
                 if single {
                     "Undo the selected operation?"
                 } else {
@@ -315,8 +315,12 @@ impl History {
                 .into(),
                 None,
                 theme,
-            );
+            ));
         }
+        None
+    }
+
+    pub fn view(&self, height: u16, theme: &crate::theme::Theme) -> Text<'static> {
         let mut lines = self
             .message
             .iter()

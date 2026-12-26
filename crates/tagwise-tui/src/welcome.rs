@@ -231,6 +231,10 @@ impl Welcome {
         ))
     }
 
+    pub fn confirming(&self) -> bool {
+        self.removing
+    }
+
     pub fn typing(&self) -> bool {
         self.input.is_some()
     }
@@ -241,7 +245,7 @@ impl Welcome {
 
     pub fn shortcuts(&self) -> &'static str {
         if self.removing {
-            "Enter Remove library  ·  Esc Cancel"
+            "y OK  ·  n No"
         } else if self.input.is_some() {
             "Tab Complete folder  ·  Ctrl+Backspace/Ctrl+W Delete word  ·  Enter Scan  ·  Esc Cancel"
         } else {
@@ -249,10 +253,18 @@ impl Welcome {
         }
     }
 
-    pub fn view(&self, height: u16, theme: &crate::theme::Theme) -> Text<'static> {
+    pub fn confirmation(&self, theme: &crate::theme::Theme) -> Option<Text<'static>> {
         if self.removing {
-            return crate::components::confirmation(self.message.clone(), None, theme);
+            return Some(crate::components::confirmation(
+                self.message.clone(),
+                None,
+                theme,
+            ));
         }
+        None
+    }
+
+    pub fn view(&self, height: u16, theme: &crate::theme::Theme) -> Text<'static> {
         let mut lines = Vec::new();
         if let Some(input) = &self.input {
             lines.push(Line::from_iter(
@@ -276,7 +288,7 @@ impl Welcome {
                     }),
             );
         }
-        if !self.message.is_empty() {
+        if !self.removing && !self.message.is_empty() {
             lines.push(crate::components::Status::Muted.line(self.message.clone(), theme));
         }
         if self.libraries.is_empty() {

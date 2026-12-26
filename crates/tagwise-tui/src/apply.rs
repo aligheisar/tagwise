@@ -153,7 +153,7 @@ impl Apply {
 
     pub fn shortcuts(&self) -> &'static str {
         if self.confirming() {
-            "Enter Apply  ·  Esc Cancel"
+            "y OK  ·  n No"
         } else if self.running() {
             "Applying accepted operations…"
         } else {
@@ -210,9 +210,9 @@ impl Apply {
         completed.min(self.total) as f64 / self.total.max(1) as f64
     }
 
-    pub fn view(&self, theme: &crate::theme::Theme) -> Text<'static> {
+    pub fn confirmation(&self, theme: &crate::theme::Theme) -> Option<Text<'static>> {
         if self.confirming() {
-            return crate::components::confirmation(
+            return Some(crate::components::confirmation(
                 format!("Apply {} accepted operations?", self.total),
                 Some(
                     self.summary
@@ -220,8 +220,12 @@ impl Apply {
                         .unwrap_or("This changes files in the active library."),
                 ),
                 theme,
-            );
+            ));
         }
+        None
+    }
+
+    pub fn view(&self, theme: &crate::theme::Theme) -> Text<'static> {
         let progress = self
             .progress
             .lock()
