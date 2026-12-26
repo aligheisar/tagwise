@@ -503,13 +503,21 @@ impl Review {
                 }
                 result.push((depth, Row::File((*path).into())));
                 if expanded || !self.collapsed_files.contains(*path) {
-                    let effects = self.effect_indices(batch, operations);
-                    result.extend(
-                        operations
-                            .iter()
-                            .filter(|index| self.show_all_changes || effects.contains(index))
-                            .map(|&index| (depth + 1, Row::Operation(index))),
-                    );
+                    let effects =
+                        (!self.show_all_changes).then(|| self.effect_indices(batch, operations));
+                    let mut previous = None;
+                    for &index in operations {
+                        if effects
+                            .as_ref()
+                            .is_some_and(|effects| !effects.contains(&index))
+                        {
+                            continue;
+                        }
+                        let dependent = previous.is_some()
+                            && self.title_inputs.get(&index).copied() == previous;
+                        result.push((depth + 1 + usize::from(dependent), Row::Operation(index)));
+                        previous = Some(index);
+                    }
                 }
             }
         });
@@ -594,7 +602,11 @@ impl Review {
     }
 
     fn effect_indices(&self, batch: &OperationBatch, indices: &[usize]) -> HashSet<usize> {
-        let mut effects = HashSet::new();
+        let mut effects: HashSet<_> = indices
+            .iter()
+            .copied()
+            .filter(|&index| batch.operations[index].review == ReviewStatus::Rejected)
+            .collect();
         // Keep both the accepted outcome and proposals that could still affect it visible.
         let mut accepted_values = HashMap::new();
         for accepted_only in [true, false] {
@@ -609,15 +621,35 @@ impl Review {
                 match &op.kind {
                     OperationKind::UpdateTags { tags } => {
                         for (field, values) in tags {
-                            last_writer.insert(field, (index, values.as_slice()));
+                            last_writer.insert(field.as_str(), (index, values.as_slice()));
                         }
                     }
                     OperationKind::RemoveTags { fields } => {
                         for field in fields {
-                            last_writer.insert(field, (index, &[]));
+                            last_writer.insert(field.as_str(), (index, &[]));
                         }
                     }
                     _ => {
+                        if self.title_inputs.contains_key(&index)
+                            && op.review == ReviewStatus::Pending
+                            && matches!(op.kind, OperationKind::RenameFile { .. })
+                            && last_writer
+                                .get("title")
+                                .map(|&(_, values)| values)
+                                .or_else(|| {
+                                    self.baseline(op).map(|tags| {
+                                        tags.get("title").map_or(&[][..], Vec::as_slice)
+                                    })
+                                })
+                                .is_some_and(|values| {
+                                    values.first().is_none_or(|title| {
+                                        tagwise_builtins::rename_from_title(&op.target, title)
+                                            .is_none()
+                                    })
+                                })
+                        {
+                            continue;
+                        }
                         effects.insert(index);
                         if let Some(&input) = self.title_inputs.get(&index)
                             && batch.operations[input].review != ReviewStatus::Rejected
@@ -1249,9 +1281,17 @@ impl Review {
             lines.push("No net change".into());
         }
         lines.push("Proposed producer steps".into());
+        let effects = (!self.show_all_changes).then(|| self.effect_indices(batch, &indices));
         let mut projected = baseline.cloned().unwrap_or_default();
         for index in indices {
             let op = &batch.operations[index];
+            if self.title_inputs.contains_key(&index)
+                && effects
+                    .as_ref()
+                    .is_some_and(|effects| !effects.contains(&index))
+            {
+                continue;
+            }
             lines.push(format!(
                 "{} · {}",
                 op.producer_id.escape_debug(),
@@ -1829,6 +1869,25 @@ mod tests {
         let temporary_tags = Tags::from([("title".into(), vec!["Track (Remix)".into()])]);
         let restoration = tag_diff(Some(&temporary_tags), "title", &["Track".into()]);
         assert!(details.lines().any(|line| line == restoration));
+
+        assert!(matches!(review.rows[1], (1, Row::Operation(0))));
+        assert!(matches!(review.rows[2], (2, Row::Operation(1))));
+        let batch = review.batch.as_mut().unwrap();
+        batch.operations[0].review = ReviewStatus::Rejected;
+        batch.operations[1].review = ReviewStatus::Pending;
+        review.rebuild_rows();
+        assert_eq!(review.rows.len(), 2);
+        assert!(matches!(review.rows[1], (1, Row::Operation(0))));
+        assert!(!review.detail_lines().join("\n").contains("renamer"));
+
+        review.show_all_changes = true;
+        review.rebuild_rows();
+        assert!(matches!(review.rows[2], (2, Row::Operation(1))));
+
+        review.show_all_changes = false;
+        review.batch.as_mut().unwrap().operations[0].review = ReviewStatus::Pending;
+        review.rebuild_rows();
+        assert!(matches!(review.rows[2], (2, Row::Operation(1))));
     }
 
     #[test]
