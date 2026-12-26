@@ -324,12 +324,44 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
     } else {
         Layout::vertical([Constraint::Min(0), Constraint::Length(0)]).areas(workspace)
     };
-    let [prompt, content_area, meter] = Layout::vertical([
-        Constraint::Length(u16::from(search.is_some())),
+    let [content_area, meter] = Layout::vertical([
         Constraint::Min(0),
         Constraint::Length(u16::from(progress.is_some() && workspace.height >= 8)),
     ])
     .areas(block.inner(workspace));
+    frame.render_widget(block.style(theme.text), workspace);
+    let mut content_area = content_area;
+    if settings.is_none()
+        && history.is_none()
+        && review.is_none()
+        && producers.is_none()
+        && overview.is_none()
+        && content_area.height > 0
+    {
+        let list_height = 1 + u16::from(search.is_some());
+        let add_height = content_area.height.saturating_sub(list_height).max(1);
+        let framed = add_height >= 3;
+        let border_height = if framed { 2 } else { 0 };
+        let add = welcome.add_view(add_height - border_height, theme);
+        let [add_area, libraries_area] = Layout::vertical([
+            Constraint::Length((add.height() as u16 + border_height).min(add_height)),
+            Constraint::Min(0),
+        ])
+        .areas(content_area);
+        let panel = Paragraph::new(add).style(theme.text);
+        let panel = if framed {
+            panel.block(theme.panel(" Add library "))
+        } else {
+            panel
+        };
+        frame.render_widget(panel, add_area);
+        content_area = libraries_area;
+    }
+    let [prompt, content_area] = Layout::vertical([
+        Constraint::Length(u16::from(search.is_some())),
+        Constraint::Min(0),
+    ])
+    .areas(content_area);
     let view = |height| {
         if let Some(settings) = settings {
             settings.view()
@@ -379,7 +411,6 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
     } else {
         content
     };
-    frame.render_widget(block.style(theme.text), workspace);
     frame.render_widget(content, content_area);
     if let Some(search) = search {
         frame.render_widget(Paragraph::new(search.line(theme)), prompt);

@@ -4,7 +4,7 @@ use ratatui::text::{Line, Span};
 use tagwise_core::{OperationKind, Tags};
 
 use crate::{
-    components::{Edit, InputKind, TextInput},
+    components::{Autocomplete, Edit, InputKind, TextInput},
     list,
     theme::Theme,
 };
@@ -24,7 +24,7 @@ pub struct MetadataEditor {
     fields: Fields,
     inserting: bool,
     candidates: Vec<&'static str>,
-    suggestion: Option<usize>,
+    autocomplete: Autocomplete,
 }
 
 impl MetadataEditor {
@@ -65,7 +65,7 @@ impl MetadataEditor {
             fields,
             inserting: false,
             candidates: Vec::new(),
-            suggestion: None,
+            autocomplete: Autocomplete::default(),
         })
     }
 
@@ -100,7 +100,7 @@ impl MetadataEditor {
 
     pub fn shortcuts(&self) -> &'static str {
         if matches!(self.input, Some((true, _))) {
-            "↑↓ Select field  ·  Tab Complete field  ·  Enter Confirm field  ·  Ctrl+Backspace/Ctrl+W Delete word  ·  Esc Cancel text"
+            "↑↓/Ctrl+N/P Select field  ·  Tab Complete field  ·  Enter Confirm field  ·  Ctrl+Backspace/Ctrl+W Delete word  ·  Esc Cancel text"
         } else if self.input.is_some() {
             "Enter Confirm text  ·  Ctrl+Backspace/Ctrl+W Delete word  ·  Delete Clear text  ·  Esc Cancel text"
         } else if matches!(self.fields, Fields::Destination(_)) {
@@ -123,43 +123,21 @@ impl MetadataEditor {
 
     pub fn key(&mut self, key: KeyCode) -> Result<Option<OperationKind>> {
         let suggestions = self.suggestions();
-        if let Some((true, input)) = &mut self.input
-            && !suggestions.is_empty()
-        {
-            match key {
-                KeyCode::Up => {
-                    self.suggestion = Some(
-                        self.suggestion
-                            .and_then(|index| index.checked_sub(1))
-                            .unwrap_or(suggestions.len() - 1),
-                    );
+        if let Some((true, input)) = &mut self.input {
+            if self.autocomplete.navigate(key, suggestions.len(), true) {
+                return Ok(None);
+            }
+            if matches!(key, KeyCode::Tab | KeyCode::Enter)
+                && let Some(&name) = self.autocomplete.selected(&suggestions)
+            {
+                *input = TextInput::new(name.into(), InputKind::Text);
+                if key == KeyCode::Tab {
+                    self.autocomplete.reset();
                     return Ok(None);
                 }
-                KeyCode::Down => {
-                    self.suggestion =
-                        Some(self.suggestion.map_or(1 % suggestions.len(), |index| {
-                            (index + 1) % suggestions.len()
-                        }));
-                    return Ok(None);
-                }
-                KeyCode::Tab => {
-                    *input = TextInput::new(
-                        suggestions[self.suggestion.unwrap_or(0)].into(),
-                        InputKind::Text,
-                    );
-                    self.suggestion = None;
-                    return Ok(None);
-                }
-                KeyCode::Enter => {
-                    *input = TextInput::new(
-                        suggestions[self.suggestion.unwrap_or(0)].into(),
-                        InputKind::Text,
-                    );
-                }
-                _ => {}
             }
         }
-        self.suggestion = None;
+        self.autocomplete.reset();
         if let Some((field, input)) = &mut self.input {
             match input.key(key) {
                 Edit::Cancel => {
@@ -342,17 +320,13 @@ impl MetadataEditor {
                 theme.list_row(depth, index == self.cursor, row)
             })
             .collect();
-        lines.extend(
-            list::visible(&suggestions, self.suggestion.unwrap_or(0), popup_height).map(
-                |(index, name)| {
-                    theme.list_row(
-                        depth + 1,
-                        index == self.suggestion.unwrap_or(0),
-                        [Span::raw(*name)],
-                    )
-                },
-            ),
-        );
+        lines.extend(self.autocomplete.rows(
+            &suggestions,
+            popup_height,
+            depth + 1,
+            theme,
+            |name| Span::raw(*name),
+        ));
         lines
     }
 }

@@ -398,7 +398,10 @@ fn run() -> Result<()> {
                 if !screen.running() {
                     match key.code {
                         KeyCode::Char('q') if !screen.typing() => break,
-                        key if screen.editing() => screen.key(key, &mut plugins.conn),
+                        _ if screen.editing() => screen.key(
+                            components::Autocomplete::navigation_key(key, screen.typing()),
+                            &mut plugins.conn,
+                        ),
                         KeyCode::Esc | KeyCode::Char('b') => review = None,
                         KeyCode::Char('p') => {
                             apply = screen
@@ -516,7 +519,10 @@ fn run() -> Result<()> {
                 if opening_row && key.kind == KeyEventKind::Repeat {
                     continue;
                 }
-                match welcome.key(key.code, &mut plugins.conn) {
+                match welcome.key(
+                    components::Autocomplete::navigation_key(key, welcome.typing()),
+                    &mut plugins.conn,
+                ) {
                     welcome::Action::Quit => break,
                     welcome::Action::Producers => {
                         scan = None;
