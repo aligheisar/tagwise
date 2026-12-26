@@ -4,6 +4,7 @@ use std::path::Path;
 use thiserror::Error;
 
 const SCHEMA_VERSION: i64 = 16;
+const TAG_INDEX_FIELD_SET_VERSION: i64 = 2;
 
 #[derive(Debug, Error)]
 pub enum DatabaseError {
@@ -678,6 +679,53 @@ pub enum SyncMode {
     VerifyContent,
 }
 
+/// Check the fast-scan attributes without changing the saved index.
+pub fn library_index_is_current(conn: &Connection, library: &RegisteredLibrary) -> Result<bool> {
+    let root = Path::new(&library.root);
+    let identity = root_identity(root)?;
+    if registered_root_identity(conn, &library.id)? != identity {
+        return Ok(false);
+    }
+    let scan = tagwise_filesystem::scan(root)?;
+    let count: usize = conn.query_row(
+        "SELECT count(*) FROM files WHERE library_id=?1 AND missing=0",
+        [&library.id],
+        |row| row.get(0),
+    )?;
+    if !scan.errors.is_empty() || scan.files.len() != count {
+        return Ok(false);
+    }
+    let mut matches_index = conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM files f
+         JOIN file_tag_index t ON t.file_id=f.id
+         JOIN file_content_hashes h ON h.file_id=f.id
+         WHERE f.library_id=?1 AND f.path=?2 AND f.size=?3 AND f.modified_at=?4
+         AND f.missing=0 AND t.field_set_version=?5)",
+    )?;
+    for file in scan.files {
+        let Some(path) = file.path.strip_prefix(root).ok().and_then(Path::to_str) else {
+            return Ok(false);
+        };
+        let Ok(size) = i64::try_from(file.size) else {
+            return Ok(false);
+        };
+        let modified = unix_nanos(file.modified)?.to_string();
+        if !matches_index.query_row(
+            params![
+                library.id,
+                path,
+                size,
+                modified,
+                TAG_INDEX_FIELD_SET_VERSION
+            ],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Ok(false);
+        }
+    }
+    Ok(root_identity(root)? == identity)
+}
+
 pub fn synchronize_with_mode(
     conn: &mut Connection,
     library_id: &str,
@@ -739,11 +787,11 @@ fn scan_input<'a>(
     tx.prepare_cached("INSERT INTO sync_seen(path) VALUES (?1)")?
         .execute([path])?;
     let current: Option<(String, Option<String>)> = tx.prepare_cached(
-        "SELECT f.id, CASE WHEN f.size=?3 AND f.modified_at=?4 AND t.field_set_version=2 THEN h.content_hash END
+        "SELECT f.id, CASE WHEN f.size=?3 AND f.modified_at=?4 AND t.field_set_version=?5 THEN h.content_hash END
          FROM files f LEFT JOIN file_tag_index t ON t.file_id=f.id
          LEFT JOIN file_content_hashes h ON h.file_id=f.id WHERE f.library_id=?1 AND f.path=?2",
     )?.query_row(
-        params![library_id,path,size,modified], |r| Ok((r.get(0)?,r.get(1)?)),
+        params![library_id,path,size,modified,TAG_INDEX_FIELD_SET_VERSION], |r| Ok((r.get(0)?,r.get(1)?)),
     ).optional()?;
     let (id, current_hash) = match current {
         Some((id, hash)) => (Some(id), hash),
@@ -961,7 +1009,7 @@ fn synchronize_inner(
             };
             tx.prepare_cached("INSERT INTO files(id,library_id,path,size,modified_at,missing) VALUES (?1,?2,?3,?4,?5,0) ON CONFLICT(id) DO UPDATE SET size=excluded.size,modified_at=excluded.modified_at,missing=0")?.execute(params![id,library_id,path,size,modified])?;
             tx.prepare_cached("INSERT INTO file_metadata(file_id,snapshot_json,captured_at) VALUES (?1,?2,datetime('now')) ON CONFLICT(file_id) DO UPDATE SET snapshot_json=excluded.snapshot_json,captured_at=excluded.captured_at")?.execute(params![id,metadata.snapshot_json])?;
-            tx.prepare_cached("INSERT INTO file_tag_index(file_id,tags_json,artwork_count,field_set_version) VALUES (?1,?2,?3,2) ON CONFLICT(file_id) DO UPDATE SET tags_json=excluded.tags_json,artwork_count=excluded.artwork_count,field_set_version=2")?.execute(params![id,metadata.tags_json,metadata.artwork_count])?;
+            tx.prepare_cached("INSERT INTO file_tag_index(file_id,tags_json,artwork_count,field_set_version) VALUES (?1,?2,?3,?4) ON CONFLICT(file_id) DO UPDATE SET tags_json=excluded.tags_json,artwork_count=excluded.artwork_count,field_set_version=excluded.field_set_version")?.execute(params![id,metadata.tags_json,metadata.artwork_count,TAG_INDEX_FIELD_SET_VERSION])?;
             tx.prepare_cached("INSERT INTO file_content_hashes(file_id,content_hash) VALUES (?1,?2) ON CONFLICT(file_id) DO UPDATE SET content_hash=excluded.content_hash")?.execute(params![id,metadata.hash])?;
             indexed += 1;
         }

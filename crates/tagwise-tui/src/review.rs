@@ -746,9 +746,6 @@ impl Review {
             }
             return Text::from(lines);
         }
-        if self.running() {
-            return Text::from(Line::styled("Generating operations…", theme.warning));
-        }
         let mut lines = Vec::new();
         if let Some(message) = &self.message {
             lines.push(Line::styled(
