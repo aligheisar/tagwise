@@ -48,7 +48,7 @@ impl MetadataEditor {
                 Fields::Names,
             ),
             OperationKind::RenameFile { destination }
-            | OperationKind::MoveFile { destination }
+            | OperationKind::MoveFile { destination, .. }
             | OperationKind::RenameDirectory { destination }
             | OperationKind::MoveDirectory { destination } => (
                 vec![("Destination".into(), Some(destination.clone()))],
@@ -173,7 +173,7 @@ impl MetadataEditor {
                 let mut kind = kind.clone();
                 match &mut kind {
                     OperationKind::RenameFile { destination }
-                    | OperationKind::MoveFile { destination }
+                    | OperationKind::MoveFile { destination, .. }
                     | OperationKind::RenameDirectory { destination }
                     | OperationKind::MoveDirectory { destination } => {
                         *destination = self.rows[0].1.clone().unwrap_or_default();

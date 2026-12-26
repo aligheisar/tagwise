@@ -334,6 +334,7 @@ impl Registry {
             .filter(|file| !file.missing)
             .map(|file| (file.path.as_str(), &file.state))
             .collect();
+        let root = library.root.clone();
         let mut projection = crate::snapshot(library, &files);
         let positions: HashMap<_, _> = projection
             .files
@@ -358,9 +359,14 @@ impl Registry {
         };
         for (producer, args) in producers {
             let metadata = producer.metadata();
-            let (output, stderr) = producer
+            let (mut output, stderr) = producer
                 .request(projection.clone(), args)
                 .map_err(|error| anyhow!("{}: {error}", metadata.title))?;
+            producer.filter_organizer_conflicts(&root, &mut output, |id| {
+                positions
+                    .get(id)
+                    .map(|&index| projection.files[index].path.as_str())
+            });
             run.diagnostics.extend(output.diagnostics);
             if !stderr.is_empty() {
                 use std::fmt::Write as _;
@@ -400,6 +406,12 @@ impl Registry {
                             *field = canonicalize(field)?;
                         }
                     }
+                    OperationKind::UpdateArtwork { .. } | OperationKind::RemoveArtwork {} => {
+                        return Err(anyhow!(
+                            "{}: artwork changes are no longer supported",
+                            metadata.title
+                        ));
+                    }
                     _ => {}
                 }
                 let visible_tags = input_tags
@@ -425,7 +437,7 @@ impl Registry {
                 }
                 let mut vacated = None;
                 if let OperationKind::RenameFile { destination }
-                | OperationKind::MoveFile { destination } = &kind
+                | OperationKind::MoveFile { destination, .. } = &kind
                 {
                     let source = &projection.files[index].path;
                     if source == destination {
@@ -453,6 +465,13 @@ impl Registry {
                     } else {
                         OperationKind::MoveFile {
                             destination: destination.clone(),
+                            remove_empty_source_folders: matches!(
+                                kind,
+                                OperationKind::MoveFile {
+                                    remove_empty_source_folders: true,
+                                    ..
+                                }
+                            ),
                         }
                     };
                 }
@@ -480,7 +499,7 @@ impl Registry {
                         }
                     }
                     OperationKind::RenameFile { destination }
-                    | OperationKind::MoveFile { destination } => {
+                    | OperationKind::MoveFile { destination, .. } => {
                         occupied.remove(&file.path);
                         occupied.insert(destination.clone());
                         file.path = destination;
@@ -595,6 +614,7 @@ impl ProducerManager {
                 RemixTag,
                 RemoveRemixTag,
                 Renamer,
+                OrganizeByArtist,
             ] {
                 let producer = ProducerRunner::builtin(builtin);
                 let id = producer.metadata().id.clone();

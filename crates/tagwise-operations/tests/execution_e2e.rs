@@ -114,7 +114,12 @@ fn applies_title_to_both_id3_tags_before_dependent_rename() {
     let undo =
         tagwise_operations::rollback_batch(&mut conn, "batch", None, "undo", "later").unwrap();
     assert_eq!(undo.status, BatchStatus::Applied);
-    assert_eq!(fs::read(source).unwrap(), audio);
+    let restored = fs::read(&source).unwrap();
+    assert_eq!(&restored[restored.len() - 128..], &footer);
+    assert_eq!(
+        LoftyMetadata.read(&source).unwrap().tags["title"],
+        ["An original title too long for the ID3v1 footer"]
+    );
 }
 
 #[test]
@@ -137,6 +142,7 @@ fn conflict_does_not_stop_independent_move_and_results_survive_reopen() {
         "a.mp3",
         OperationKind::MoveFile {
             destination: "new-a.mp3".into(),
+            remove_empty_source_folders: false,
         },
     );
     let second = proposal(
@@ -217,7 +223,7 @@ fn conflict_does_not_stop_independent_move_and_results_survive_reopen() {
 }
 
 #[test]
-fn edits_real_tags_and_artwork_and_retains_originals() {
+fn tag_undo_keeps_no_audio_backup_and_artwork_edits_are_rejected() {
     use std::collections::BTreeMap;
     use tagwise_core::Artwork;
     use tagwise_metadata::{LoftyMetadata, MetadataStore};
@@ -241,118 +247,52 @@ fn edits_real_tags_and_artwork_and_retains_originals() {
         [],
     )
     .unwrap();
+    fs::copy(root.join("song.mp3"), root.join("artwork.mp3")).unwrap();
     let artwork = Artwork {
         mime_type: "image/png".into(),
         description: None,
         data: include_bytes!("../../tagwise-metadata/tests/fixtures/cover.png").to_vec(),
     };
-    let changes = vec![
-        OperationKind::UpdateTags {
-            tags: BTreeMap::from([("title".into(), vec!["Example".into()])]),
-        },
-        OperationKind::UpdateArtwork {
-            artwork: artwork.clone(),
-        },
-        OperationKind::RemoveTags {
-            fields: vec!["title".into()],
-        },
-        OperationKind::RemoveArtwork {},
-    ];
-    for (index, kind) in changes.into_iter().enumerate() {
-        let op = proposal(&root, &format!("op{index}"), "song.mp3", kind);
-        let mut batch = OperationBatch {
-            id: format!("batch{index}"),
-            library_id: "lib".into(),
-            status: BatchStatus::Prepared,
-            operations: vec![op],
-        };
-        execute_batch(&mut conn, &mut batch, "now").unwrap();
-        assert_eq!(
-            batch.operations[0].execution,
-            ExecutionStatus::Applied,
-            "{batch:?}"
-        );
-        assert!(
-            std::path::Path::new(batch.operations[0].backup_reference.as_ref().unwrap()).is_file()
-        );
-        if matches!(index, 1 | 3) {
-            let (path, checksum): (String, String) = conn
-                .query_row(
-                    "SELECT path,checksum FROM backups WHERE operation_id=?1",
-                    [&batch.operations[0].id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .unwrap();
-            let backup = capture_state(std::path::Path::new(&path), true).unwrap();
-            assert_eq!(backup.content_hash.as_deref(), Some(checksum.as_str()));
-            assert_eq!(
-                backup.content_hash,
-                batch.operations[0].expected.content_hash
-            );
-        }
-        let snapshot = LoftyMetadata.read(&root.join("song.mp3")).unwrap();
-        match index {
-            0 => assert_eq!(snapshot.tags["title"], ["Example"]),
-            1 => {
-                assert_eq!(snapshot.tags["title"], ["Example"]);
-                assert_eq!(snapshot.artwork.as_slice(), std::slice::from_ref(&artwork));
-            }
-            2 => {
-                assert!(!snapshot.tags.contains_key("title"));
-                assert_eq!(snapshot.artwork.as_slice(), std::slice::from_ref(&artwork));
-            }
-            3 => assert!(snapshot.artwork.is_empty()),
-            _ => unreachable!(),
-        }
-    }
-    let backup_path: String = conn
-        .query_row(
-            "SELECT path FROM backups WHERE operation_id='op3'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    let backup = fs::read(&backup_path).unwrap();
-    let without_art = fs::read(root.join("song.mp3")).unwrap();
-    fs::write(&backup_path, b"corrupted backup").unwrap();
-    let rejected = tagwise_operations::rollback_batch(
-        &mut conn,
-        "batch3",
-        Some("op3"),
-        "corrupt-artwork",
-        "later",
-    )
-    .unwrap();
-    assert_eq!(rejected.status, BatchStatus::Failed);
-    assert_eq!(fs::read(root.join("song.mp3")).unwrap(), without_art);
-    fs::write(backup_path, backup).unwrap();
-    let rollback = tagwise_operations::rollback_batch(
-        &mut conn,
-        "batch3",
-        Some("op3"),
-        "undo-artwork",
-        "later",
-    )
-    .unwrap();
-    assert_eq!(rollback.status, BatchStatus::Applied, "{rollback:?}");
+    let mut batch = OperationBatch {
+        id: "batch".into(),
+        library_id: "lib".into(),
+        status: BatchStatus::Prepared,
+        operations: vec![
+            proposal(
+                &root,
+                "edit",
+                "song.mp3",
+                OperationKind::UpdateTags {
+                    tags: BTreeMap::from([("title".into(), vec!["Example".into()])]),
+                },
+            ),
+            proposal(
+                &root,
+                "artwork",
+                "artwork.mp3",
+                OperationKind::UpdateArtwork { artwork },
+            ),
+        ],
+    };
+    execute_batch(&mut conn, &mut batch, "now").unwrap();
+    assert_eq!(batch.operations[0].execution, ExecutionStatus::Applied);
+    assert_eq!(batch.operations[1].execution, ExecutionStatus::Failed);
+    assert!(batch.operations[0].backup_reference.is_none());
     assert_eq!(
-        LoftyMetadata.read(&root.join("song.mp3")).unwrap().artwork,
-        [artwork]
+        LoftyMetadata.read(&root.join("song.mp3")).unwrap().tags["title"],
+        ["Example"]
     );
-    for index in (0..3).rev() {
-        let rollback = tagwise_operations::rollback_batch(
-            &mut conn,
-            &format!("batch{index}"),
-            None,
-            &format!("undo-{index}"),
-            "later",
-        )
-        .unwrap();
-        assert_eq!(rollback.status, BatchStatus::Applied, "{rollback:?}");
-    }
-    let restored = LoftyMetadata.read(&root.join("song.mp3")).unwrap();
-    assert!(!restored.tags.contains_key("title"));
-    assert!(restored.artwork.is_empty());
+    let undo =
+        tagwise_operations::rollback_batch(&mut conn, "batch", None, "undo", "later").unwrap();
+    assert_eq!(undo.status, BatchStatus::Applied);
+    assert!(
+        !LoftyMetadata
+            .read(&root.join("song.mp3"))
+            .unwrap()
+            .tags
+            .contains_key("title")
+    );
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
 }
 
 #[test]
@@ -388,6 +328,7 @@ fn indexed_file_identity_survives_move_and_metadata_refresh() {
         "song.mp3",
         OperationKind::MoveFile {
             destination: "renamed.mp3".into(),
+            remove_empty_source_folders: false,
         },
     );
     op.file_id = Some(original.id.clone());
@@ -598,6 +539,7 @@ fn invalid_metadata_edit_is_recorded_and_other_file_moves() {
         "other.mp3",
         OperationKind::MoveFile {
             destination: "moved.mp3".into(),
+            remove_empty_source_folders: false,
         },
     );
     let mut conn = tagwise_database::open_in_memory().unwrap();
@@ -789,6 +731,8 @@ fn metadata_journal_retains_original_when_result_recording_fails() {
         root.join("song.mp3"),
     )
     .unwrap();
+    use tagwise_metadata::{LoftyMetadata, MetadataStore};
+    let original_tags = LoftyMetadata.read(&root.join("song.mp3")).unwrap();
     let original = fs::read(root.join("song.mp3")).unwrap();
     let op = proposal(
         &root,
@@ -849,7 +793,10 @@ fn metadata_journal_retains_original_when_result_recording_fails() {
         tagwise_operations::rollback_batch(&mut conn, "batch", Some("edit"), "undo", "later",)
             .is_err()
     );
-    assert_eq!(fs::read(root.join("song.mp3")).unwrap(), original);
+    assert_eq!(
+        LoftyMetadata.read(&root.join("song.mp3")).unwrap(),
+        original_tags
+    );
     drop(conn);
 
     let mut conn = tagwise_database::open(&db).unwrap();
@@ -859,7 +806,10 @@ fn metadata_journal_retains_original_when_result_recording_fails() {
     assert_eq!(undo.status, BatchStatus::Applied);
     let history = tagwise_database::operation_store::history(&conn, "batch").unwrap();
     assert_eq!(history.last().unwrap().event, "reverted");
-    assert_eq!(fs::read(root.join("song.mp3")).unwrap(), original);
+    assert_eq!(
+        LoftyMetadata.read(&root.join("song.mp3")).unwrap(),
+        original_tags
+    );
 }
 
 #[test]
@@ -953,7 +903,14 @@ fn moving_directory_updates_retained_original_references() {
         operations: vec![edit],
     };
     execute_batch(&mut conn, &mut edit_batch, "now").unwrap();
-    let old_backup = edit_batch.operations[0].backup_reference.clone().unwrap();
+    let backup_dir = root.join("album/.tagwise-legacy");
+    fs::create_dir(&backup_dir).unwrap();
+    let old_backup = backup_dir.join("replacement").to_str().unwrap().to_owned();
+    fs::write(&old_backup, &original).unwrap();
+    conn.execute(
+        "UPDATE operations SET operation_json=json_set(operation_json,'$.backup_reference',?1) WHERE id='edit'",
+        [&old_backup],
+    ).unwrap();
     conn.execute(
         "INSERT INTO backups(id,operation_id,path,created_at) VALUES ('backup','edit',?1,'now')",
         [&old_backup],
@@ -1126,13 +1083,7 @@ fn blocked_prepared_batch_can_be_loaded_and_started_after_other_batch_finishes()
 #[test]
 fn metadata_operations_work_on_all_supported_audio_fixtures() {
     use std::collections::BTreeMap;
-    use tagwise_core::Artwork;
     use tagwise_metadata::{LoftyMetadata, MetadataStore};
-    let art = Artwork {
-        mime_type: "image/png".into(),
-        description: None,
-        data: include_bytes!("../../tagwise-metadata/tests/fixtures/cover.png").to_vec(),
-    };
     for extension in ["mp3", "flac", "m4a", "mp4"] {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("music");
@@ -1156,13 +1107,9 @@ fn metadata_operations_work_on_all_supported_audio_fixtures() {
             OperationKind::UpdateTags {
                 tags: BTreeMap::from([("title".into(), vec!["Example".into()])]),
             },
-            OperationKind::UpdateArtwork {
-                artwork: art.clone(),
-            },
             OperationKind::RemoveTags {
                 fields: vec!["title".into()],
             },
-            OperationKind::RemoveArtwork {},
         ];
         for (index, kind) in edits.into_iter().enumerate() {
             let op = proposal(&root, &format!("op{index}"), &name, kind);
@@ -1177,15 +1124,7 @@ fn metadata_operations_work_on_all_supported_audio_fixtures() {
             let snapshot = LoftyMetadata.read(&root.join(&name)).unwrap();
             match index {
                 0 => assert_eq!(snapshot.tags["title"], ["Example"]),
-                1 => {
-                    assert_eq!(snapshot.tags["title"], ["Example"]);
-                    assert_eq!(snapshot.artwork.as_slice(), std::slice::from_ref(&art));
-                }
-                2 => {
-                    assert!(!snapshot.tags.contains_key("title"));
-                    assert_eq!(snapshot.artwork.as_slice(), std::slice::from_ref(&art));
-                }
-                3 => assert!(snapshot.artwork.is_empty()),
+                1 => assert!(!snapshot.tags.contains_key("title")),
                 _ => unreachable!(),
             }
         }
@@ -1219,6 +1158,7 @@ fn cross_filesystem_move_fails_without_losing_source_and_independent_move_contin
         &relative(&source),
         OperationKind::MoveFile {
             destination: relative(&destination),
+            remove_empty_source_folders: false,
         },
     );
     let second = proposal(
@@ -1477,10 +1417,7 @@ fn real_library_file_copy_conflict_and_metadata_workflow() {
                 LoftyMetadata.read(&root.join(&edited)).unwrap().tags["composer"],
                 ["TagWise E2E"]
             );
-            assert_eq!(
-                fs::read(batch.operations[1].backup_reference.as_ref().unwrap()).unwrap(),
-                input_bytes
-            );
+            assert!(batch.operations[1].backup_reference.is_none());
         }
         ExecutionStatus::Failed => {
             // Some real files contain fields Lofty cannot preserve; rejecting
@@ -1831,6 +1768,7 @@ fn interrupted_move_rollback_reconciles_after_reopening() {
             "before.mp3",
             OperationKind::MoveFile {
                 destination: "after.mp3".into(),
+                remove_empty_source_folders: false,
             },
         )],
     };
@@ -1884,6 +1822,7 @@ fn rollback_preserves_external_changes_and_continues_independent_moves() {
                 &target,
                 OperationKind::MoveFile {
                     destination: format!("{name}-moved.mp3"),
+                    remove_empty_source_folders: false,
                 },
             )
         })
@@ -1934,6 +1873,7 @@ fn reconciliation_cancels_operations_interrupted_before_mutation() {
         "before.mp3",
         OperationKind::MoveFile {
             destination: "after.mp3".into(),
+            remove_empty_source_folders: false,
         },
     );
     let batch = OperationBatch {
@@ -1949,4 +1889,77 @@ fn reconciliation_cancels_operations_interrupted_before_mutation() {
     assert_eq!(fs::read(root.join("before.mp3")).unwrap(), b"original");
     assert!(!root.join("after.mp3").exists());
     assert_eq!(operation_store::history(&conn, &batch.id).unwrap().len(), 1);
+}
+
+#[test]
+fn undo_prunes_generated_folders_only_after_the_last_track_leaves() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("Artist")).unwrap();
+    for file in ["first.mp3", "second.mp3", "third.mp3"] {
+        fs::write(root.join(file), file).unwrap();
+    }
+    let database = tempfile::tempdir().unwrap();
+    let db = database.path().join("state.sqlite");
+    let mut conn = tagwise_database::open(&db).unwrap();
+    tagwise_database::LibraryService::new(&mut conn)
+        .register("lib", "Library", root, "now")
+        .unwrap();
+    conn.execute(
+        "INSERT INTO producers(id,name,version) VALUES ('producer','Producer','1')",
+        [],
+    )
+    .unwrap();
+
+    let operations = [
+        ("first.mp3", "Artist/Album/first.mp3"),
+        ("second.mp3", "Artist/Album/second.mp3"),
+        ("third.mp3", "Other/Album/third.mp3"),
+    ]
+    .into_iter()
+    .map(|(file, destination)| {
+        proposal(
+            root,
+            file,
+            file,
+            OperationKind::MoveFile {
+                destination: destination.into(),
+                remove_empty_source_folders: false,
+            },
+        )
+    })
+    .collect();
+    let mut batch = OperationBatch {
+        id: "organize".into(),
+        library_id: "lib".into(),
+        status: BatchStatus::Prepared,
+        operations,
+    };
+    execute_batch(&mut conn, &mut batch, "now").unwrap();
+    assert_eq!(batch.status, BatchStatus::Applied);
+    fs::write(root.join("Other/Album/cover.jpg"), b"cover").unwrap();
+    drop(conn);
+    let mut conn = tagwise_database::open(&db).unwrap();
+    let undo = |conn: &mut _, file: &str| {
+        let batch = tagwise_operations::rollback_batch(
+            conn,
+            "organize",
+            Some(file),
+            &format!("undo-{file}"),
+            "later",
+        )
+        .unwrap();
+        assert_eq!(batch.status, BatchStatus::Applied);
+        assert!(root.join(file).is_file());
+    };
+    undo(&mut conn, "first.mp3");
+    assert!(root.join("Artist/Album/second.mp3").is_file());
+    undo(&mut conn, "second.mp3");
+    assert!(!root.join("Artist/Album").exists());
+    assert!(root.join("Artist").is_dir());
+    undo(&mut conn, "third.mp3");
+    assert_eq!(
+        fs::read(root.join("Other/Album/cover.jpg")).unwrap(),
+        b"cover"
+    );
 }

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read};
 
 pub use tagwise_core::{
-    ArgumentKind, ArgumentValue, Artwork, OperationKind, ProducerArgument, Tags,
+    ArgumentKind, ArgumentValue, Artwork, OperationKind, PlacementNotice, ProducerArgument, Tags,
 };
 
 pub const VERSION: u32 = 1;
@@ -186,6 +186,8 @@ pub enum Severity {
 pub struct Diagnostic {
     pub severity: Severity,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<PlacementNotice>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]

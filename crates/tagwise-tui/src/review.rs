@@ -10,7 +10,7 @@ use crossterm::event::KeyCode;
 use ratatui::text::{Line, Span, Text};
 use rusqlite::Connection;
 use tagwise_core::{
-    ExpectedFileState, Operation, OperationBatch, OperationKind, ReviewStatus, Tags,
+    BatchNotice, ExpectedFileState, Operation, OperationBatch, OperationKind, ReviewStatus, Tags,
 };
 use tagwise_database::{indexed_files_for_tags, operation_store};
 use tagwise_producer_manager::{ProducerStep, Registry};
@@ -26,14 +26,25 @@ enum Row {
     Folder(String),
     File(String),
     Operation(usize),
+    Diagnostics,
+    Skipped,
+    Blocked(usize),
 }
 
-type GeneratedBatch = (String, Vec<String>);
+enum TreeItem {
+    Group(usize),
+    Blocked(usize),
+}
+
 type ReviewChanges = Vec<(usize, Operation)>;
 
 pub struct Review {
     library: String,
-    generation: Option<JoinHandle<Result<GeneratedBatch>>>,
+    root: Option<PathBuf>,
+    diagnostics: Vec<BatchNotice>,
+    missing_paths: HashSet<String>,
+    album_counts: HashMap<(String, String), usize>,
+    generation: Option<JoinHandle<Result<String>>>,
     batches: Vec<String>,
     batch: Option<OperationBatch>,
     tags: HashMap<String, (ExpectedFileState, Tags)>,
@@ -53,6 +64,10 @@ impl Review {
     fn new(library: String) -> Self {
         Self {
             library,
+            root: None,
+            diagnostics: Vec::new(),
+            missing_paths: HashSet::new(),
+            album_counts: HashMap::new(),
             generation: None,
             batches: Vec::new(),
             batch: None,
@@ -97,16 +112,13 @@ impl Review {
                         crate::logging::timed("run producers and preflight proposals", || {
                             registry.run_steps_for_review(&mut conn, &steps, &library, &batch_id)
                         })?;
+                    let notices = crate::plugins::producer_notices(&run);
                     crate::logging::timed("save operation batch", || {
-                        operation_store::prepare(&mut conn, &run.batch, &timestamp)
+                        operation_store::prepare_with_notices(
+                            &mut conn, &run.batch, &timestamp, &notices,
+                        )
                     })?;
-                    let diagnostics = run
-                        .diagnostics
-                        .iter()
-                        .map(|diagnostic| format!("{diagnostic:?}"))
-                        .chain((!run.stderr.is_empty()).then_some(run.stderr))
-                        .collect();
-                    Ok((batch_id, diagnostics))
+                    Ok(batch_id)
                 })
             });
         match spawn {
@@ -142,13 +154,11 @@ impl Review {
             .is_some_and(|worker| worker.is_finished())
         {
             match self.generation.take().unwrap().join() {
-                Ok(Ok((id, diagnostics))) => {
-                    self.load(conn, Some(&id));
-                    if self.message.is_none() && !diagnostics.is_empty() {
-                        self.message = Some(diagnostics.join(" · "));
-                    }
+                Ok(Ok(id)) => self.load(conn, Some(&id)),
+                Ok(Err(error)) => {
+                    tracing::warn!(library = %self.library, %error, "proposal generation failed");
+                    self.message = Some(error.to_string());
                 }
-                Ok(Err(error)) => self.message = Some(error.to_string()),
                 Err(_) => self.message = Some("Producer stopped unexpectedly".into()),
             }
         }
@@ -156,6 +166,8 @@ impl Review {
 
     fn load(&mut self, conn: &Connection, id: Option<&str>) {
         let result = crate::logging::timed("load review batch", || -> Result<()> {
+            self.root = tagwise_database::active_library(conn, &self.library)?
+                .map(|library| PathBuf::from(library.root));
             self.batches = operation_store::prepared_batches(conn, &self.library)?;
             if let Some(id) = id.or_else(|| self.batches.first().map(String::as_str)) {
                 let batch = operation_store::load(conn, id)?
@@ -165,8 +177,22 @@ impl Review {
                 {
                     return Err(anyhow!("batch is no longer available for review"));
                 }
+                self.diagnostics = operation_store::notices(conn, &batch.id)?;
+                self.missing_paths = tagwise_database::missing_file_paths(conn, &self.library)?;
                 self.batch = Some(batch);
-                self.tags = indexed_files_for_tags(conn, &self.library)?
+                let files = indexed_files_for_tags(conn, &self.library)?;
+                self.album_counts.clear();
+                for file in files.iter().filter(|file| !file.missing) {
+                    if let Some((_, artist, Some(album), _)) =
+                        tagwise_builtins::organization_tags(&file.metadata.tags)
+                    {
+                        *self
+                            .album_counts
+                            .entry((artist.into(), album.into()))
+                            .or_default() += 1;
+                    }
+                }
+                self.tags = files
                     .into_iter()
                     .map(|file| (file.id, (file.state, file.metadata.tags)))
                     .collect();
@@ -190,6 +216,12 @@ impl Review {
             self.message = Some("Accept at least one operation before applying".into());
         }
         batch.cloned()
+    }
+
+    pub fn apply_summary(&self) -> Option<String> {
+        let batch = self.batch.as_ref()?;
+        self.organizer_batch(batch)
+            .then(|| self.organizer_summary(batch))
     }
 
     pub fn shortcuts(&self) -> &'static str {
@@ -292,7 +324,7 @@ impl Review {
                         self.message = None;
                         return;
                     }
-                    self.message = Some("Artwork proposals can be accepted or rejected".into());
+                    self.message = Some("Artwork changes are no longer supported".into());
                 }
             }
             KeyCode::Char(' ' | 'a' | 'r' | 'A' | 'D') => {
@@ -397,30 +429,70 @@ impl Review {
         self.title_inputs.clear();
         let Some(batch) = &self.batch else { return };
         self.title_inputs = renamer_title_inputs(&batch.operations);
-        if batch.operations.is_empty() {
+        let mut blocked = Vec::new();
+        let mut skipped = false;
+        let mut messages = false;
+        for (index, notice) in self.diagnostics.iter().enumerate() {
+            match notice {
+                BatchNotice::Placement(notice) => match &notice.destination {
+                    Some(path) => blocked.push((index, path)),
+                    None => skipped = true,
+                },
+                BatchNotice::Message(_) => messages = true,
+            }
+        }
+        if messages && !self.organizer_batch(batch) {
+            self.rows.push((0, Row::Diagnostics));
+        }
+        let trailing_rows = [
+            (messages && self.organizer_batch(batch)).then_some((0, Row::Diagnostics)),
+            skipped.then_some((0, Row::Skipped)),
+        ];
+        if batch.operations.is_empty() && blocked.is_empty() {
+            self.rows.extend(trailing_rows.into_iter().flatten());
             return;
         }
         self.rows.push((0, Row::Folder(String::new())));
         if self.collapsed_folders.contains("") {
+            self.rows.extend(trailing_rows.into_iter().flatten());
             return;
         }
-        let mut tree = Tree::<usize>::default();
+        let mut tree = Tree::default();
         let mut groups = Vec::<(&str, Vec<usize>)>::new();
         let mut file_indices = HashMap::new();
         for (index, op) in batch.operations.iter().enumerate() {
+            if let OperationKind::MoveFile { destination, .. } = &op.kind {
+                let group = groups.len();
+                groups.push((&op.target, vec![index]));
+                tree.push(destination, TreeItem::Group(group));
+                continue;
+            }
             let file_index = *file_indices.entry(op.target.as_str()).or_insert_with(|| {
                 let index = groups.len();
                 groups.push((&op.target, Vec::new()));
-                tree.push(&op.target, index);
+                tree.push(&op.target, TreeItem::Group(index));
                 index
             });
             groups[file_index].1.push(index);
         }
+        for (index, path) in blocked {
+            tree.push(path, TreeItem::Blocked(index));
+        }
         let mut rows = Vec::new();
         tree.visit(&self.collapsed_folders, |depth, entry| match entry {
             Entry::Folder(path) => rows.push((depth + 1, Row::Folder(path.into()))),
-            Entry::File(index) => {
+            Entry::File(TreeItem::Blocked(index)) => rows.push((depth + 1, Row::Blocked(*index))),
+            Entry::File(TreeItem::Group(index)) => {
                 let (path, operations) = &groups[*index];
+                if let [index] = operations.as_slice()
+                    && matches!(
+                        batch.operations[*index].kind,
+                        OperationKind::MoveFile { .. }
+                    )
+                {
+                    rows.push((depth + 1, Row::Operation(*index)));
+                    return;
+                }
                 rows.push((depth + 1, Row::File((*path).into())));
                 if !self.collapsed_files.contains(*path) {
                     let effects = self.effect_indices(batch, operations);
@@ -434,6 +506,7 @@ impl Review {
             }
         });
         self.rows.extend(rows);
+        self.rows.extend(trailing_rows.into_iter().flatten());
     }
 
     fn baseline(&self, op: &Operation) -> Option<&Tags> {
@@ -502,7 +575,7 @@ impl Review {
         let branch = match row {
             Row::Folder(path) => Some((path, &mut self.collapsed_folders)),
             Row::File(path) => Some((path, &mut self.collapsed_files)),
-            Row::Operation(_) => None,
+            Row::Operation(_) | Row::Diagnostics | Row::Skipped | Row::Blocked(_) => None,
         };
         if let Some((path, collapsed)) = branch
             && tree::update_branch(key, path, collapsed)
@@ -541,10 +614,14 @@ impl Review {
                     return Some(index);
                 }
                 let matches = match self.rows.get(self.cursor).map(|(_, row)| row) {
-                    Some(Row::Folder(directory)) => Path::new(&op.target).starts_with(directory),
-                    Some(Row::File(target)) => &op.target == target,
+                    Some(Row::Folder(directory)) => {
+                        Path::new(review_path(op)).starts_with(directory)
+                    }
+                    Some(Row::File(target)) => {
+                        &op.target == target && !matches!(op.kind, OperationKind::MoveFile { .. })
+                    }
                     Some(Row::Operation(selected)) => index == *selected,
-                    None => false,
+                    Some(Row::Diagnostics | Row::Skipped | Row::Blocked(_)) | None => false,
                 };
                 matches.then_some(index)
             })
@@ -711,19 +788,26 @@ impl Review {
             ),
             theme.heading,
         ));
-        lines.push(Line::from(vec![
-            Span::styled(format!("{accepted} accepted"), theme.success),
-            Span::styled(" · ", theme.muted),
-            Span::styled(format!("{rejected} rejected"), theme.danger),
-        ]));
-        if batch.operations.is_empty() {
+        let organizer = self.organizer_batch(batch);
+        if organizer {
+            lines.push(Line::styled(self.organizer_summary(batch), theme.text));
+        } else {
+            lines.push(Line::from(vec![
+                Span::styled(format!("{accepted} accepted"), theme.success),
+                Span::styled(" · ", theme.muted),
+                Span::styled(format!("{rejected} rejected"), theme.danger),
+            ]));
+        }
+        if batch.operations.is_empty() && !organizer {
             lines.push(crate::components::Status::Muted.line("No proposed changes", theme));
         }
         let count = usize::from(height).saturating_sub(lines.len());
         for (index, (depth, row)) in crate::list::visible(&self.rows, self.cursor, count) {
             let content = match row {
                 Row::Folder(path) => {
-                    let label = if path.is_empty() {
+                    let label = if path.is_empty() && organizer {
+                        "Organize by Artist"
+                    } else if path.is_empty() {
                         "Library root"
                     } else {
                         tree::name(path)
@@ -731,7 +815,7 @@ impl Review {
                     vec![tree::folder_label(
                         label,
                         self.collapsed_folders.contains(path),
-                        "",
+                        &self.folder_summary(path, batch),
                         theme,
                     )]
                 }
@@ -742,6 +826,42 @@ impl Review {
                     ),
                     Span::styled(tree::name(path).escape_debug().to_string(), theme.file),
                 ],
+                Row::Diagnostics => vec![Span::styled(
+                    format!(
+                        "{} producer notices",
+                        self.diagnostics
+                            .iter()
+                            .filter(|notice| matches!(notice, BatchNotice::Message(_)))
+                            .count()
+                    ),
+                    theme.warning,
+                )],
+                Row::Skipped => vec![Span::styled(
+                    format!(
+                        "Skipped · {}",
+                        self.placements()
+                            .filter(|notice| notice.destination.is_none())
+                            .count()
+                    ),
+                    theme.warning,
+                )],
+                Row::Blocked(index) => {
+                    let BatchNotice::Placement(notice) = &self.diagnostics[*index] else {
+                        unreachable!()
+                    };
+                    let path = notice.destination.as_deref().unwrap_or(&notice.source);
+                    vec![Span::styled(
+                        format!(
+                            "! {} · {}",
+                            tree::name(path).escape_debug(),
+                            notice.reason.escape_debug()
+                        ),
+                        theme.danger,
+                    )]
+                }
+                Row::Operation(index) if organizer_move(&batch.operations[*index]) => {
+                    self.organizer_row(batch, *index, theme)
+                }
                 Row::Operation(index) => {
                     let op = &batch.operations[*index];
                     let (status, style) = match op.review {
@@ -756,6 +876,22 @@ impl Review {
                             theme.muted,
                         ),
                     ];
+                    if let OperationKind::MoveFile { destination, .. } = &op.kind {
+                        spans.insert(
+                            0,
+                            Span::styled(
+                                tree::name(destination).escape_debug().to_string(),
+                                theme.file,
+                            ),
+                        );
+                        spans.push(Span::styled(
+                            format!(" · from {}", op.target.escape_debug()),
+                            theme.muted,
+                        ));
+                    }
+                    if self.reuses_missing_path(&op.kind) {
+                        spans.push(Span::styled(" · Reusing a missing path", theme.warning));
+                    }
                     if let Some(title_index) = self.title_inputs.get(index) {
                         let title = &batch.operations[*title_index];
                         spans.push(Span::styled(
@@ -773,6 +909,161 @@ impl Review {
             lines.push(theme.list_row(*depth, index == self.cursor, content));
         }
         Text::from(lines)
+    }
+
+    fn folder_summary(&self, path: &str, batch: &OperationBatch) -> String {
+        if path.is_empty() {
+            return String::new();
+        }
+        let mut moves = 0;
+        let mut accepted = 0;
+        for op in &batch.operations {
+            if matches!(op.kind, OperationKind::MoveFile { .. })
+                && Path::new(review_path(op))
+                    .parent()
+                    .is_some_and(|parent| parent.starts_with(path))
+            {
+                moves += 1;
+                accepted += usize::from(op.review == ReviewStatus::Accepted);
+            }
+        }
+        let organizer = self.organizer_batch(batch);
+        if moves == 0 && !organizer {
+            return String::new();
+        }
+        let state = match self
+            .root
+            .as_ref()
+            .map(|root| root.join(path).symlink_metadata())
+        {
+            Some(Ok(metadata)) if metadata.is_dir() => "existing folder",
+            Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                if organizer && accepted > 0 {
+                    "will be created"
+                } else {
+                    "new folder"
+                }
+            }
+            _ => "folder unavailable",
+        };
+        if moves == 0 {
+            format!(" · {state}")
+        } else if organizer {
+            format!(" · {accepted}/{moves} moves selected · {state}")
+        } else {
+            format!(" · {accepted}/{moves} moves accepted · {state}")
+        }
+    }
+
+    fn placements(&self) -> impl Iterator<Item = &tagwise_core::PlacementNotice> {
+        self.diagnostics.iter().filter_map(|notice| match notice {
+            BatchNotice::Placement(notice) => Some(notice),
+            BatchNotice::Message(_) => None,
+        })
+    }
+
+    fn organizer_batch(&self, batch: &OperationBatch) -> bool {
+        batch.operations.iter().any(organizer_move) || self.placements().next().is_some()
+    }
+
+    fn folder_is_new(&self, path: &Path) -> bool {
+        self.root.as_ref().is_some_and(|root| {
+            root.join(path)
+                .symlink_metadata()
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        })
+    }
+
+    fn organizer_summary(&self, batch: &OperationBatch) -> String {
+        let mut selected = 0;
+        let mut reused = 0;
+        let mut folders = HashSet::new();
+        for op in batch
+            .operations
+            .iter()
+            .filter(|op| organizer_move(op) && op.review == ReviewStatus::Accepted)
+        {
+            selected += 1;
+            reused += usize::from(self.reuses_missing_path(&op.kind));
+            for folder in Path::new(review_path(op))
+                .ancestors()
+                .skip(1)
+                .filter(|path| !path.as_os_str().is_empty())
+            {
+                folders.insert(folder);
+            }
+        }
+        let new_folders = folders
+            .into_iter()
+            .filter(|folder| self.folder_is_new(folder))
+            .count();
+        let blocked = self
+            .placements()
+            .filter(|notice| notice.destination.is_some())
+            .count();
+        format!(
+            "Moves selected {selected} · Folders to create {new_folders} · Paths to reuse {reused} · Blocked {blocked}"
+        )
+    }
+
+    fn organizer_row(
+        &self,
+        batch: &OperationBatch,
+        index: usize,
+        theme: &Theme,
+    ) -> Vec<Span<'static>> {
+        let op = &batch.operations[index];
+        let path = destination(&op.kind).unwrap_or(&op.target);
+        let (status, style) = match op.review {
+            ReviewStatus::Accepted => ("Accepted", theme.success),
+            ReviewStatus::Pending => ("Pending", theme.warning),
+            ReviewStatus::Rejected => ("Rejected", theme.danger),
+        };
+        let mut spans = vec![
+            Span::styled(status, style),
+            Span::styled(
+                format!(" · {}", tree::name(path).escape_debug()),
+                if op.review == ReviewStatus::Rejected {
+                    theme.muted
+                } else {
+                    theme.file
+                },
+            ),
+        ];
+        let tags = self.projected_tags(batch, index);
+        if let Some((_, artist, album, single)) =
+            tags.as_ref().and_then(tagwise_builtins::organization_tags)
+        {
+            let reason = match (album, single, Path::new(path).components().count()) {
+                (_, true, _) => "Tagged single",
+                (None, false, _) => "No album tag",
+                (Some(album), false, 2) if self.is_one_track_album(artist, album) => {
+                    "One-track album"
+                }
+                (Some(_), false, 2) => "Album folder omitted",
+                (Some(_), false, _) => "Album track",
+            };
+            spans.push(Span::styled(format!(" · {reason}"), theme.muted));
+        }
+        if self.reuses_missing_path(&op.kind) {
+            spans.push(Span::styled(" · Reusing a missing path", theme.warning));
+        }
+        spans
+    }
+
+    fn is_one_track_album(&self, artist: &str, album: &str) -> bool {
+        self.album_counts.get(&(artist.into(), album.into())) == Some(&1)
+    }
+
+    fn projected_tags(&self, batch: &OperationBatch, index: usize) -> Option<Tags> {
+        let op = &batch.operations[index];
+        let mut tags = self.baseline(op)?.clone();
+        for earlier in &batch.operations[..index] {
+            if earlier.file_id == op.file_id {
+                apply_tag_changes(&mut tags, &earlier.kind);
+            }
+        }
+        Some(tags)
     }
 
     pub fn inspector(&self) -> Text<'static> {
@@ -850,7 +1141,100 @@ impl Review {
         lines
     }
 
+    fn reuses_missing_path(&self, kind: &OperationKind) -> bool {
+        matches!(kind, OperationKind::MoveFile { destination, .. } | OperationKind::RenameFile { destination }
+            if self.missing_paths.contains(destination))
+    }
+
+    fn organizer_details(&self, batch: &OperationBatch, index: usize, path: &str) -> Vec<String> {
+        let op = &batch.operations[index];
+        let mut lines = vec![
+            format!("From: {}", op.target.escape_debug()),
+            format!("To: {}", path.escape_debug()),
+        ];
+        let tags = self.projected_tags(batch, index);
+        if let Some((field, artist, album, single)) =
+            tags.as_ref().and_then(tagwise_builtins::organization_tags)
+        {
+            let reason = match album {
+                Some(album)
+                    if Path::new(path).components().count() == 2
+                        && self.is_one_track_album(artist, album) =>
+                {
+                    format!(
+                        "Only one track from {} in the library. One-track album folder omitted.",
+                        album.escape_debug()
+                    )
+                }
+                Some(album) if Path::new(path).components().count() == 2 => {
+                    format!("Album folder omitted for {}", album.escape_debug())
+                }
+                Some(album) => format!("Album track from {}", album.escape_debug()),
+                None if single => "Tagged single".into(),
+                None => "No album tag".into(),
+            };
+            lines.push(format!("Why: {reason}"));
+            lines.push(format!("{field} = {}", artist.escape_debug()));
+        }
+        if matches!(
+            op.kind,
+            OperationKind::MoveFile {
+                remove_empty_source_folders: true,
+                ..
+            }
+        ) {
+            lines.push("Remove source folders if empty after the move".into());
+        }
+        if self.reuses_missing_path(&op.kind) {
+            lines.push("Reusing a missing path. The earlier entry stays in history.".into());
+        }
+        lines
+    }
+
     fn detail_lines(&self) -> Vec<String> {
+        match self.rows.get(self.cursor).map(|(_, row)| row) {
+            Some(Row::Diagnostics) => {
+                return self
+                    .diagnostics
+                    .iter()
+                    .filter_map(|notice| match notice {
+                        BatchNotice::Message(message) => Some(message.escape_debug().to_string()),
+                        BatchNotice::Placement(_) => None,
+                    })
+                    .collect();
+            }
+            Some(Row::Skipped) => {
+                return self
+                    .placements()
+                    .filter(|notice| notice.destination.is_none())
+                    .map(|notice| {
+                        format!(
+                            "{} · {}",
+                            notice.source.escape_debug(),
+                            notice.reason.escape_debug()
+                        )
+                    })
+                    .collect();
+            }
+            Some(Row::Blocked(index)) => {
+                let BatchNotice::Placement(notice) = &self.diagnostics[*index] else {
+                    unreachable!()
+                };
+                return vec![
+                    format!("From: {}", notice.source.escape_debug()),
+                    format!(
+                        "To: {}",
+                        notice
+                            .destination
+                            .as_deref()
+                            .unwrap_or_default()
+                            .escape_debug()
+                    ),
+                    format!("Blocked: {}", notice.reason.escape_debug()),
+                ];
+            }
+            _ => {}
+        }
         if let (Some((_, Row::File(path))), Some(batch)) = (self.rows.get(self.cursor), &self.batch)
         {
             return self.file_details(path, batch);
@@ -866,6 +1250,12 @@ impl Review {
                 ]
             };
         };
+        if organizer_move(op)
+            && let (Some(batch), Some(index), Some(path)) =
+                (&self.batch, self.selected_index(), destination(&op.kind))
+        {
+            return self.organizer_details(batch, index, path);
+        }
         let mut lines = vec![
             op.target.escape_debug().to_string(),
             format!("Producer: {}", op.producer_id.escape_debug()),
@@ -896,22 +1286,17 @@ impl Review {
                 ));
             }
         }
-        let mut projected = self.baseline(op).cloned();
-        if let (Some(tags), Some(batch), Some(index), Some(file_id)) = (
-            &mut projected,
-            &self.batch,
-            self.selected_index(),
-            &op.file_id,
-        ) {
-            for earlier in &batch.operations[..index] {
-                if earlier.file_id.as_ref() == Some(file_id) {
-                    apply_tag_changes(tags, &earlier.kind);
-                }
-            }
-        }
+        let projected = self
+            .batch
+            .as_ref()
+            .zip(self.selected_index())
+            .and_then(|(batch, index)| self.projected_tags(batch, index));
         let before = projected.as_ref();
         if let Some(path) = destination(&op.kind) {
             lines.push(format!("To: {}", path.escape_debug()));
+        }
+        if self.reuses_missing_path(&op.kind) {
+            lines.push("Reusing a missing path. The earlier entry stays in history.".into());
         }
         match &op.kind {
             OperationKind::UpdateTags { tags } => lines.extend(
@@ -1039,10 +1424,21 @@ fn label(kind: &OperationKind) -> &'static str {
     }
 }
 
+fn organizer_move(op: &Operation) -> bool {
+    op.producer_id == "organize-by-artist" && matches!(op.kind, OperationKind::MoveFile { .. })
+}
+
+fn review_path(op: &Operation) -> &str {
+    match &op.kind {
+        OperationKind::MoveFile { destination, .. } => destination,
+        _ => &op.target,
+    }
+}
+
 fn destination(kind: &OperationKind) -> Option<&str> {
     match kind {
         OperationKind::RenameFile { destination }
-        | OperationKind::MoveFile { destination }
+        | OperationKind::MoveFile { destination, .. }
         | OperationKind::RenameDirectory { destination }
         | OperationKind::MoveDirectory { destination } => Some(destination),
         _ => None,
@@ -1272,6 +1668,123 @@ mod tests {
         let temporary_tags = Tags::from([("title".into(), vec!["Track (Remix)".into()])]);
         let restoration = tag_diff(Some(&temporary_tags), "title", &["Track".into()]);
         assert!(details.lines().any(|line| line == restoration));
+    }
+
+    #[test]
+    fn move_review_groups_approvals_by_destination_and_keeps_notices_on_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        let music = root.path().join("music");
+        std::fs::create_dir(&music).unwrap();
+        let audio = include_bytes!("../../tagwise-metadata/tests/fixtures/silence.mp3");
+        std::fs::write(music.join("album.mp3"), audio).unwrap();
+        std::fs::write(music.join("single.mp3"), audio).unwrap();
+        let mut conn = tagwise_database::open(root.path().join("tagwise.sqlite3")).unwrap();
+        tagwise_database::LibraryService::new(&mut conn)
+            .register("music", "Music", &music, "now")
+            .unwrap();
+        conn.execute(
+            "INSERT INTO producers(id,name,version) VALUES ('organize-by-artist','Organize by Artist','1')",
+            [],
+        )
+        .unwrap();
+        tagwise_database::synchronize(&mut conn, "music", &tagwise_metadata::LoftyMetadata, |_| {})
+            .unwrap();
+        let operations = tagwise_database::indexed_files(&conn, "music")
+            .unwrap()
+            .into_iter()
+            .map(|file| {
+                let destination = if file.path == "album.mp3" {
+                    "Artist/Album/album.mp3"
+                } else {
+                    "Artist/single.mp3"
+                };
+                tagwise_operations::propose_indexed_file(
+                    &conn,
+                    "music",
+                    &file.id,
+                    &file.path,
+                    "organize-by-artist",
+                    OperationKind::MoveFile {
+                        destination: destination.into(),
+                        remove_empty_source_folders: false,
+                    },
+                )
+                .unwrap()
+            })
+            .collect();
+        let batch = OperationBatch {
+            id: "batch".into(),
+            library_id: "music".into(),
+            status: tagwise_core::BatchStatus::Prepared,
+            operations,
+        };
+        operation_store::prepare_with_notices(
+            &mut conn,
+            &batch,
+            "now",
+            &[
+                BatchNotice::Placement(tagwise_core::PlacementNotice {
+                    source: "blocked.mp3".into(),
+                    destination: Some("Artist/Album/blocked.mp3".into()),
+                    reason: "destination already exists".into(),
+                }),
+                BatchNotice::Placement(tagwise_core::PlacementNotice {
+                    source: "untagged.mp3".into(),
+                    destination: None,
+                    reason: "missing artist tag".into(),
+                }),
+            ],
+        )
+        .unwrap();
+        let mut review = Review::open(&conn, "music".into());
+        let visible = review.view(30, &Theme::default());
+        let visible = visible
+            .lines
+            .iter()
+            .map(Line::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(visible.contains("! blocked.mp3 · destination already exists"));
+        assert!(visible.contains("Skipped · 1"));
+        review.cursor = review
+            .rows
+            .iter()
+            .position(|(_, row)| *row == Row::Blocked(0))
+            .unwrap();
+        assert_eq!(
+            review.detail_lines(),
+            [
+                "From: blocked.mp3",
+                "To: Artist/Album/blocked.mp3",
+                "Blocked: destination already exists"
+            ]
+        );
+        assert!(review.scope(false).is_empty());
+        review.cursor = review
+            .rows
+            .iter()
+            .position(|(_, row)| *row == Row::Folder("Artist/Album".into()))
+            .unwrap();
+        review.key(KeyCode::Char(' '), &mut conn);
+        let batch = review.batch_to_apply().unwrap();
+        assert_eq!(
+            review.folder_summary("Artist", &batch),
+            " · 1/2 moves selected · will be created"
+        );
+        assert_eq!(
+            batch
+                .operations
+                .iter()
+                .filter(|op| op.review == ReviewStatus::Accepted)
+                .map(|op| op.target.as_str())
+                .collect::<Vec<_>>(),
+            ["album.mp3"]
+        );
+        assert_eq!(
+            review.apply_summary().as_deref(),
+            Some("Moves selected 1 · Folders to create 2 · Paths to reuse 0 · Blocked 1")
+        );
+        assert!(!music.join("Artist").exists());
     }
 
     #[test]

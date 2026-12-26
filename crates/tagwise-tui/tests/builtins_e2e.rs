@@ -189,3 +189,100 @@ fn builtins_project_in_order_and_prepared_split_changes_audio_only_after_review(
             .contains_key("album_artist")
     );
 }
+
+#[test]
+fn organizer_creates_only_approved_destinations_and_reports_conflicts() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("music");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir_all(root.join("Inbox/Album")).unwrap();
+    fs::write(root.join("Inbox/cover.jpg"), b"cover").unwrap();
+    let fixture = dir.path().join("source.mp3");
+    fs::write(
+        &fixture,
+        include_bytes!("../../tagwise-metadata/tests/fixtures/silence.mp3"),
+    )
+    .unwrap();
+    for (file, release_type) in [
+        ("Inbox/Album/album.mp3", "album"),
+        ("single.mp3", "single"),
+        ("blocked.mp3", "single"),
+    ] {
+        LoftyMetadata
+            .write_copy(
+                &fixture,
+                &root.join(file),
+                &MetadataEdit {
+                    tags: [
+                        ("artist", "Track Artist"),
+                        ("album_artist", "Album Artist"),
+                        ("album", "Collection"),
+                        ("release_type", release_type),
+                    ]
+                    .into_iter()
+                    .map(|(field, value)| TagEdit::Set {
+                        field: field.into(),
+                        values: vec![value.into()],
+                    })
+                    .collect(),
+                    ..MetadataEdit::default()
+                },
+            )
+            .unwrap();
+    }
+    fs::create_dir(root.join("Track Artist")).unwrap();
+    let mut conn = tagwise_database::open(dir.path().join("tagwise.sqlite3")).unwrap();
+    tagwise_database::LibraryService::new(&mut conn)
+        .register("music", "Music", &root, "now")
+        .unwrap();
+    tagwise_database::synchronize(&mut conn, "music", &LoftyMetadata, |_| {}).unwrap();
+    fs::write(root.join("Track Artist/blocked.mp3"), b"occupied").unwrap();
+    let registry = ProducerManager {
+        installed: dir.path().join("plugins"),
+        built_in: vec![],
+        builds: dir.path().join("plugin-builds"),
+        cargo: "cargo".into(),
+    }
+    .refresh_with_bundled(&conn);
+    conn.execute(
+        "INSERT INTO producer_arguments (producer_id, name, value_json) VALUES ('organize-by-artist', 'skip_single_track_albums', ?1), ('organize-by-artist', 'remove_empty_source_folders', ?2)",
+        [r#"{"type":"boolean","value":false}"#, r#"{"type":"boolean","value":true}"#],
+    ).unwrap();
+    let mut run = registry
+        .run(&mut conn, "organize-by-artist", "music", "organizer")
+        .unwrap();
+    assert_eq!(run.batch.operations.len(), 2);
+    assert!(
+        run.diagnostics
+            .iter()
+            .any(|entry| entry.message.contains("blocked.mp3"))
+    );
+    assert!(!root.join("Album Artist").exists());
+    for operation in &mut run.batch.operations {
+        let tagwise_core::OperationKind::MoveFile { destination, .. } = &operation.kind else {
+            panic!("expected a file move");
+        };
+        if operation.target == "Inbox/Album/album.mp3" {
+            assert_eq!(destination, "Album Artist/Collection/album.mp3");
+            operation.review = ReviewStatus::Accepted;
+        } else {
+            assert_eq!(destination, "Track Artist/single.mp3");
+        }
+    }
+    tagwise_operations::execute_batch(&mut conn, &mut run.batch, "now").unwrap();
+    assert!(root.join("Album Artist/Collection/album.mp3").is_file());
+    assert!(root.join("single.mp3").is_file());
+    assert!(!root.join("Inbox/Album").exists());
+    assert!(root.join("Inbox/cover.jpg").is_file());
+    assert!(!root.join("Track Artist/single.mp3").exists());
+    assert_eq!(
+        fs::read(root.join("Track Artist/blocked.mp3")).unwrap(),
+        b"occupied"
+    );
+    let undo =
+        tagwise_operations::rollback_batch(&mut conn, "organizer", None, "undo-organizer", "later")
+            .unwrap();
+    assert_eq!(undo.status, BatchStatus::Applied);
+    assert!(root.join("Inbox/Album/album.mp3").is_file());
+    assert!(!root.join("Album Artist").exists());
+}

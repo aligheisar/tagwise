@@ -68,6 +68,7 @@ fn every_operation_round_trips_with_stable_discriminator() {
             "move_file",
             OperationKind::MoveFile {
                 destination: "other/a.mp3".into(),
+                remove_empty_source_folders: false,
             },
         ),
         (

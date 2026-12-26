@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+tracing.workspace = true
 rayon.workspace = true
 tagwise-core = { path = "../tagwise-core" }
 tagwise-filesystem = { path = "../tagwise-filesystem" }

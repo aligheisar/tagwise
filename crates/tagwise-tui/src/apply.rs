@@ -51,6 +51,7 @@ impl Progress {
 pub struct Apply {
     batch: Option<OperationBatch>,
     batch_id: String,
+    summary: Option<String>,
     total: usize,
     progress: Arc<Mutex<Progress>>,
     worker: Option<JoinHandle<Result<BatchStatus>>>,
@@ -59,9 +60,10 @@ pub struct Apply {
 }
 
 impl Apply {
-    pub fn new(batch: OperationBatch) -> Self {
+    pub fn new(batch: OperationBatch, summary: Option<String>) -> Self {
         Self {
             batch_id: batch.id.clone(),
+            summary,
             total: batch
                 .operations
                 .iter()
@@ -198,7 +200,11 @@ impl Apply {
         if self.confirming() {
             return crate::components::confirmation(
                 format!("Apply {} accepted operations?", self.total),
-                Some("This changes files in the active library."),
+                Some(
+                    self.summary
+                        .as_deref()
+                        .unwrap_or("This changes files in the active library."),
+                ),
                 theme,
             );
         }

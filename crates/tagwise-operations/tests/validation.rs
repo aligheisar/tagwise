@@ -32,6 +32,7 @@ fn detects_changed_and_missing_sources_and_destination_collisions() {
         "source.mp3",
         OperationKind::MoveFile {
             destination: "dest.mp3".into(),
+            remove_empty_source_folders: false,
         },
     );
     assert!(validate(root, "library", &op).is_ok());
@@ -63,11 +64,13 @@ fn rejects_unsafe_paths_and_wrong_library() {
         "source.mp3",
         OperationKind::MoveFile {
             destination: "../outside.mp3".into(),
+            remove_empty_source_folders: false,
         },
     );
     assert!(validate(root, "library", &op).is_err());
     op.kind = OperationKind::MoveFile {
         destination: "other.mp3".into(),
+        remove_empty_source_folders: false,
     };
     assert!(validate(root, "other-library", &op).is_err());
     op.target = "../source.mp3".into();
@@ -87,6 +90,7 @@ fn rejects_symlink_components() {
         "source.mp3",
         OperationKind::MoveFile {
             destination: "link/out.mp3".into(),
+            remove_empty_source_folders: false,
         },
     );
     assert!(validate(dir.path(), "library", &op).is_err());
@@ -159,6 +163,7 @@ fn rejects_direct_access_to_reserved_staging_paths() {
         "source.mp3",
         OperationKind::MoveFile {
             destination: ".tagwise-hidden/replacement".into(),
+            remove_empty_source_folders: false,
         },
     );
     assert!(matches!(
@@ -168,6 +173,7 @@ fn rejects_direct_access_to_reserved_staging_paths() {
     op.target = ".tagwise-hidden/replacement".into();
     op.kind = OperationKind::MoveFile {
         destination: "other.mp3".into(),
+        remove_empty_source_folders: false,
     };
     assert!(matches!(
         validate(dir.path(), "library", &op),
@@ -311,7 +317,8 @@ fn indexed_proposals_reject_missing_hashes_missing_files_and_unsafe_paths() {
             "op",
             "producer",
             OperationKind::MoveFile {
-                destination: "../escape".into()
+                destination: "../escape".into(),
+                remove_empty_source_folders: false,
             }
         )
         .is_err()
@@ -438,42 +445,95 @@ fn removed_library_cannot_start_prepared_batch() {
 }
 
 #[test]
-fn missing_indexed_destination_is_a_conflict_without_mutation() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().join("music");
-    fs::create_dir(&root).unwrap();
-    fs::write(root.join("source"), b"content").unwrap();
-    let op = proposal(
-        &root,
-        "source",
-        OperationKind::RenameFile {
-            destination: "missing".into(),
-        },
-    );
-    let mut conn = tagwise_database::open_in_memory().unwrap();
-    tagwise_database::LibraryService::new(&mut conn)
-        .register("library", "Library", &root, "now")
+fn file_move_reclaims_only_a_missing_index_entry_with_a_vacant_path() {
+    for (missing, on_disk) in [(true, false), (true, true), (false, false)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let audio = include_bytes!("../../tagwise-metadata/tests/fixtures/silence.mp3");
+        fs::write(root.join("source.mp3"), audio).unwrap();
+        let mut op = proposal(
+            root,
+            "source.mp3",
+            OperationKind::MoveFile {
+                destination: "Artist/destination.mp3".into(),
+                remove_empty_source_folders: false,
+            },
+        );
+        let mut conn = tagwise_database::open_in_memory().unwrap();
+        tagwise_database::LibraryService::new(&mut conn)
+            .register("library", "Library", root, "now")
+            .unwrap();
+        conn.execute(
+            "INSERT INTO producers(id,name,version) VALUES ('producer','Producer','1')",
+            [],
+        )
         .unwrap();
-    conn.execute(
-        "INSERT INTO producers(id,name,version) VALUES ('producer','Producer','1')",
-        [],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO files(id,library_id,path,size,missing) VALUES ('old','library','missing',0,1)",
-        [],
-    )
-    .unwrap();
-    let mut batch = OperationBatch {
-        id: "batch".into(),
-        library_id: "library".into(),
-        status: BatchStatus::Prepared,
-        operations: vec![op],
-    };
-    execute_batch(&mut conn, &mut batch, "now").unwrap();
-    assert_eq!(batch.operations[0].execution, ExecutionStatus::Conflict);
-    assert_eq!(fs::read(root.join("source")).unwrap(), b"content");
-    assert!(!root.join("missing").exists());
+        tagwise_database::synchronize(
+            &mut conn,
+            "library",
+            &tagwise_metadata::LoftyMetadata,
+            |_| {},
+        )
+        .unwrap();
+        let source = tagwise_database::indexed_files(&conn, "library")
+            .unwrap()
+            .remove(0);
+        op.file_id = Some(source.id.clone());
+        conn.execute(
+            "INSERT INTO files(id,library_id,path,size,missing) VALUES ('old','library','Artist/destination.mp3',0,?1)",
+            [missing],
+        )
+        .unwrap();
+        let mut batch = OperationBatch {
+            id: "batch".into(),
+            library_id: "library".into(),
+            status: BatchStatus::Prepared,
+            operations: vec![op],
+        };
+        tagwise_database::operation_store::prepare(&mut conn, &batch, "now").unwrap();
+        if on_disk {
+            fs::create_dir(root.join("Artist")).unwrap();
+            fs::write(root.join("Artist/destination.mp3"), b"new file").unwrap();
+        }
+        tagwise_operations::execute_prepared_batch(&mut conn, &mut batch, "now").unwrap();
+        let retired: Option<String> = conn
+            .query_row(
+                "SELECT (SELECT original_path FROM retired_file_paths WHERE file_id='old')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        if missing && !on_disk {
+            assert_eq!(batch.operations[0].execution, ExecutionStatus::Applied);
+            assert_eq!(retired.as_deref(), Some("Artist/destination.mp3"));
+            assert!(!root.join("source.mp3").exists());
+            assert_eq!(
+                fs::read(root.join("Artist/destination.mp3")).unwrap(),
+                audio
+            );
+            tagwise_database::synchronize(
+                &mut conn,
+                "library",
+                &tagwise_metadata::LoftyMetadata,
+                |_| {},
+            )
+            .unwrap();
+            let indexed = tagwise_database::indexed_files(&conn, "library").unwrap();
+            assert_eq!(indexed.len(), 1);
+            assert_eq!(indexed[0].id, source.id);
+            assert_eq!(indexed[0].path, "Artist/destination.mp3");
+        } else {
+            assert_eq!(batch.operations[0].execution, ExecutionStatus::Conflict);
+            assert_eq!(retired, None);
+            assert_eq!(fs::read(root.join("source.mp3")).unwrap(), audio);
+            assert_eq!(
+                fs::read(root.join("Artist/destination.mp3"))
+                    .ok()
+                    .as_deref(),
+                on_disk.then_some(b"new file".as_slice())
+            );
+        }
+    }
 }
 
 #[cfg(unix)]

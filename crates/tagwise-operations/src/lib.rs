@@ -454,7 +454,7 @@ fn validate_operation(
         let parent = destination
             .parent()
             .ok_or_else(|| ValidationError::Invalid("destination has no parent".into()))?;
-        if !parent.is_dir() {
+        if !parent.is_dir() && (directory || rename || parent.exists()) {
             return Err(ValidationError::Invalid(
                 "destination parent is not a directory".into(),
             ));
@@ -499,6 +499,14 @@ fn indexed_file_proposal(
     ) {
         return Err(ExecuteError::Invalid(
             "directory operations require a directory proposal".into(),
+        ));
+    }
+    if matches!(
+        kind,
+        OperationKind::UpdateArtwork { .. } | OperationKind::RemoveArtwork {}
+    ) {
+        return Err(ExecuteError::Invalid(
+            "artwork changes are no longer supported".into(),
         ));
     }
     if file.missing {
@@ -771,6 +779,7 @@ struct AppliedSource {
     baseline: ExpectedFileState,
     current: String,
     installed: ExpectedFileState,
+    restored: Option<ExpectedFileState>,
 }
 
 /// Run independent tag edits concurrently, retaining sequential execution across
@@ -801,6 +810,7 @@ pub fn execute_prepared_batch_tuned(
     } else {
         1
     };
+    let rollback_originals = store::rollback_originals(conn, &batch.id)?;
     store::claim_prepared(conn, batch)?;
     batch.status = BatchStatus::Applying;
     let mut blocked_paths = Vec::<PathBuf>::new();
@@ -860,8 +870,10 @@ pub fn execute_prepared_batch_tuned(
             for op in wave.iter_mut() {
                 let original = (**op).clone();
                 if let Some(source) = op.file_id.as_ref().and_then(|id| sources.get(id))
-                    && op.target == source.original
-                    && op.expected == source.baseline
+                    && ((op.target == source.original && op.expected == source.baseline)
+                        || (op.target == source.current
+                            && source.restored.as_ref() == Some(&op.expected)
+                            && rollback_originals.contains_key(&op.id)))
                 {
                     op.target.clone_from(&source.current);
                     op.expected.clone_from(&source.installed);
@@ -922,6 +934,11 @@ pub fn execute_prepared_batch_tuned(
                     first_error.get_or_insert(error);
                     continue;
                 }
+                #[cfg(target_os = "linux")]
+                {
+                    cleanup_move_folders(conn, &root_guard, op);
+                    cleanup_metadata_stage(conn, &root_guard, op);
+                }
                 if op.execution != ExecutionStatus::Applied {
                     blocked_files.extend(identities);
                     blocked_files.extend(operation_file_identities(&root_guard.path, &paths));
@@ -946,6 +963,9 @@ pub fn execute_prepared_batch_tuned(
                             baseline: original.expected,
                             current,
                             installed,
+                            restored: rollback_originals
+                                .get(&op.id)
+                                .map(|original| original.expected.clone()),
                         },
                     );
                 }
@@ -1052,9 +1072,10 @@ fn registered_guard(
             .metadata()
             .map_err(|error| ExecuteError::Invalid(error.to_string()))?;
         if identity != (metadata.dev(), metadata.ino()) {
-            return Err(ExecuteError::Invalid(
-                "registered library root identity changed".into(),
-            ));
+            return Err(ExecuteError::Invalid(format!(
+                "library root identity changed at {}; rescan the library to use the replacement folder",
+                guard.path.display()
+            )));
         }
     }
     Ok(guard)
@@ -1111,7 +1132,7 @@ struct MoveDetails<'a> {
 fn move_details(kind: &OperationKind) -> Option<MoveDetails<'_>> {
     let (destination, directory, rename) = match kind {
         OperationKind::RenameFile { destination } => (destination, false, true),
-        OperationKind::MoveFile { destination } => (destination, false, false),
+        OperationKind::MoveFile { destination, .. } => (destination, false, false),
         OperationKind::RenameDirectory { destination } => (destination, true, true),
         OperationKind::MoveDirectory { destination } => (destination, true, false),
         _ => return None,
@@ -1181,15 +1202,18 @@ fn validate_index_destination(
         ..
     }: MoveDetails<'_>,
 ) -> Result<(), ValidationError> {
-    let occupied: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM files WHERE library_id=?1 AND (path=?2 OR (?3 AND substr(path,1,length(?2)+1)=?2 || '/')))",
-        rusqlite::params![op.library_id, destination, directory], |row| row.get(0),
-    ).map_err(|e| ValidationError::Invalid(format!("cannot check indexed destination: {e}")))?;
+    let occupied: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM files WHERE library_id=?1
+         AND ((path=?2 AND (missing=0 OR ?3))
+              OR (?3 AND substr(path,1,length(?2)+1)=?2 || '/')))",
+            rusqlite::params![op.library_id, destination, directory],
+            |row| row.get(0),
+        )
+        .map_err(|e| ValidationError::Invalid(format!("cannot check indexed destination: {e}")))?;
     if occupied {
         return Err(ValidationError::Conflict(Conflict {
-            reason:
-                "destination conflicts with an indexed file, including retained missing entries"
-                    .into(),
+            reason: "destination conflicts with an indexed file".into(),
             expected: op.expected.clone(),
             actual: None,
         }));
@@ -1226,17 +1250,238 @@ fn sync_after_mutation(
 }
 
 #[cfg(target_os = "linux")]
-fn parent_fd(root: &Path, relative: &Path) -> io::Result<std::os::fd::OwnedFd> {
-    use rustix::fs::{Mode, OFlags, open, openat};
+fn parent_fd(
+    root: &Path,
+    relative: &Path,
+    create: Option<(&rusqlite::Connection, &str)>,
+) -> io::Result<std::os::fd::OwnedFd> {
+    use rustix::fs::{Mode, OFlags, fstat, mkdirat, open, openat};
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
     let mut dir = open(root, flags, Mode::empty())?;
+    let mut folder = PathBuf::new();
     for part in relative.parent().unwrap_or(Path::new("")).components() {
         let std::path::Component::Normal(name) = part else {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "unsafe path"));
         };
-        dir = openat(&dir, name, flags, Mode::empty())?;
+        folder.push(name);
+        dir = match (openat(&dir, name, flags, Mode::empty()), create) {
+            (Err(rustix::io::Errno::NOENT), Some((conn, library_id))) => {
+                let created = match mkdirat(&dir, name, Mode::from_bits_truncate(0o777)) {
+                    Ok(()) => true,
+                    Err(rustix::io::Errno::EXIST) => false,
+                    Err(error) => return Err(error.into()),
+                };
+                let child = openat(&dir, name, flags, Mode::empty())?;
+                if created {
+                    let stat = fstat(&child)?;
+                    let path = folder
+                        .to_str()
+                        .ok_or_else(|| io::Error::other("invalid folder path"))?;
+                    conn.execute(
+                        "INSERT INTO generated_move_folders(library_id,path,device,inode) VALUES (?1,?2,?3,?4)
+                         ON CONFLICT(library_id,path) DO UPDATE SET device=excluded.device,inode=excluded.inode",
+                        rusqlite::params![library_id, path, stat.st_dev.to_string(), stat.st_ino.to_string()],
+                    ).map_err(io::Error::other)?;
+                    rustix::fs::fsync(&dir)?;
+                }
+                child
+            }
+            (result, _) => result?,
+        };
     }
     Ok(dir)
+}
+
+#[cfg(target_os = "linux")]
+fn cleanup_metadata_stage(conn: &rusqlite::Connection, root: &RootGuard, op: &mut Operation) {
+    use rustix::fs::{AtFlags, Mode, OFlags, openat, unlinkat};
+    use std::os::fd::AsRawFd;
+    if op.execution != tagwise_core::ExecutionStatus::Applied {
+        return;
+    }
+    let Some(path) = op.backup_reference.as_deref().map(Path::new) else {
+        return;
+    };
+    let cleanup = || -> Result<bool, Box<dyn std::error::Error>> {
+        let tracked: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM metadata_undo WHERE operation_id=?1)",
+            [&op.id],
+            |row| row.get(0),
+        )?;
+        if !tracked {
+            return Ok(false);
+        }
+        let relative = path.strip_prefix(&root.path)?;
+        let folder = relative
+            .parent()
+            .ok_or_else(|| io::Error::other("missing staging folder"))?;
+        let name = folder
+            .file_name()
+            .filter(|name| name.as_encoded_bytes().starts_with(b".tagwise-"))
+            .ok_or_else(|| io::Error::other("invalid staging folder"))?;
+        if relative.file_name() != Some(std::ffi::OsStr::new("replacement")) {
+            return Err(io::Error::other("invalid staging file").into());
+        }
+        root.check()?;
+        let parent = parent_fd(&root.path, folder, None)?;
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+        match openat(&parent, name, flags, Mode::empty()) {
+            Ok(dir) => {
+                check_parent_location(&dir, &root.path.join(folder))?;
+                let staged =
+                    PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd())).join("replacement");
+                match capture_state(&staged, true) {
+                    Ok(actual) if actual == op.expected => {
+                        unlinkat(&dir, "replacement", AtFlags::empty())?
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    _ => return Err(io::Error::other("staged original changed").into()),
+                }
+                check_parent_location(&dir, &root.path.join(folder))?;
+                unlinkat(&parent, name, AtFlags::REMOVEDIR)?;
+                rustix::fs::fsync(&parent)?;
+            }
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(error) => return Err(error.into()),
+        }
+        conn.execute(
+            "UPDATE operations SET operation_json=json_set(operation_json,'$.backup_reference',NULL)
+             WHERE id=?1 AND execution_status='applied' AND json_extract(operation_json,'$.backup_reference')=?2",
+            rusqlite::params![op.id, op.backup_reference],
+        )?;
+        Ok(true)
+    };
+    match cleanup() {
+        Ok(true) => op.backup_reference = None,
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(operation = %op.id, %error, "could not clean up metadata staging")
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn cleanup_move_folders(conn: &rusqlite::Connection, root: &RootGuard, op: &Operation) {
+    if op.execution != tagwise_core::ExecutionStatus::Applied
+        || !matches!(op.kind, OperationKind::MoveFile { .. })
+    {
+        return;
+    }
+    let cleanup = || -> Result<(), ValidationError> {
+        if matches!(
+            op.kind,
+            OperationKind::MoveFile {
+                remove_empty_source_folders: true,
+                ..
+            }
+        ) {
+            remove_empty_source_folders(root, Path::new(&op.target))?;
+        } else if undo_original(conn, &op.id)?.is_some() {
+            prune_generated_move_folders(conn, root, op)?;
+        }
+        Ok(())
+    };
+    if let Err(error) = cleanup() {
+        tracing::warn!(operation = %op.id, %error, "could not remove empty move folders");
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn remove_empty_source_folders(root: &RootGuard, source: &Path) -> io::Result<()> {
+    use rustix::fs::{AtFlags, unlinkat};
+
+    for folder in source
+        .ancestors()
+        .skip(1)
+        .filter(|path| !path.as_os_str().is_empty())
+    {
+        let parent = match parent_fd(&root.path, folder, None) {
+            Ok(parent) => parent,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        root.check()?;
+        check_parent_location(
+            &parent,
+            &root.path.join(folder.parent().unwrap_or(Path::new(""))),
+        )?;
+        let name = folder
+            .file_name()
+            .ok_or_else(|| io::Error::other("missing source folder name"))?;
+        match unlinkat(&parent, name, AtFlags::REMOVEDIR) {
+            Ok(()) => rustix::fs::fsync(&parent)?,
+            Err(rustix::io::Errno::NOENT) => continue,
+            Err(rustix::io::Errno::NOTEMPTY | rustix::io::Errno::EXIST) => break,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn prune_generated_move_folders(
+    conn: &rusqlite::Connection,
+    root: &RootGuard,
+    op: &Operation,
+) -> io::Result<()> {
+    use rusqlite::OptionalExtension;
+    use rustix::fs::{AtFlags, FileType, statat, unlinkat};
+
+    for folder in Path::new(&op.target)
+        .ancestors()
+        .skip(1)
+        .filter(|path| !path.as_os_str().is_empty())
+    {
+        let path = folder
+            .to_str()
+            .ok_or_else(|| io::Error::other("invalid folder path"))?;
+        let identity: Option<(String, String)> = conn
+            .query_row(
+                "SELECT device,inode FROM generated_move_folders WHERE library_id=?1 AND path=?2",
+                rusqlite::params![op.library_id, path],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(io::Error::other)?;
+        let Some(identity) = identity else { continue };
+        let parent = match parent_fd(&root.path, folder, None) {
+            Ok(parent) => parent,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        root.check()?;
+        check_parent_location(
+            &parent,
+            &root.path.join(folder.parent().unwrap_or(Path::new(""))),
+        )?;
+        let name = folder
+            .file_name()
+            .ok_or_else(|| io::Error::other("missing folder name"))?;
+        let stat = match statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => Some(stat),
+            Err(rustix::io::Errno::NOENT) => None,
+            Err(error) => return Err(error.into()),
+        };
+        if let Some(stat) = stat {
+            if FileType::from_raw_mode(stat.st_mode) != FileType::Directory
+                || identity != (stat.st_dev.to_string(), stat.st_ino.to_string())
+            {
+                break;
+            }
+            match unlinkat(&parent, name, AtFlags::REMOVEDIR) {
+                Ok(()) => {}
+                Err(rustix::io::Errno::NOTEMPTY | rustix::io::Errno::EXIST) => break,
+                Err(error) => return Err(error.into()),
+            }
+            rustix::fs::fsync(&parent)?;
+        }
+        conn.execute(
+            "DELETE FROM generated_move_folders WHERE library_id=?1 AND path=?2",
+            rusqlite::params![op.library_id, path],
+        )
+        .map_err(io::Error::other)?;
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -1251,8 +1496,7 @@ fn move_noclobber(
     let destination = Path::new(movement.destination);
     let source = Path::new(&op.target);
     let root = registered_root(&root_guard.path)?;
-    let source_parent = parent_fd(&root, source)?;
-    let dest_parent = parent_fd(&root, destination)?;
+    let source_parent = parent_fd(&root, source, None)?;
     let source_name = source
         .file_name()
         .ok_or_else(|| ValidationError::Invalid("missing source name".into()))?;
@@ -1274,6 +1518,9 @@ fn move_noclobber(
     let dest_parent_path = root.join(destination.parent().unwrap_or(Path::new("")));
     root_guard.check()?;
     check_parent_location(&source_parent, &source_parent_path)?;
+    let create =
+        (!movement.directory && !movement.rename).then_some((conn, op.library_id.as_str()));
+    let dest_parent = parent_fd(&root, destination, create)?;
     check_parent_location(&dest_parent, &dest_parent_path)?;
     let identity = move_identity(&anchored)?;
     conn.execute(
@@ -1551,9 +1798,11 @@ fn edit_metadata(
     batch_id: &str,
     op: &mut Operation,
 ) -> Result<(), ValidationError> {
+    use rusqlite::OptionalExtension;
     use rustix::fs::{Mode, OFlags, RenameFlags, open, renameat_with};
     use std::os::fd::AsRawFd;
-    use tagwise_metadata::{ArtworkEdit, LoftyMetadata, MetadataEdit, MetadataStore, TagEdit};
+    use tagwise_metadata::{LoftyMetadata, MetadataEdit, MetadataStore, TagEdit};
+    let original = undo_original(conn, &op.id)?;
     let mut edit = MetadataEdit::default();
     match &op.kind {
         OperationKind::UpdateTags { tags } => {
@@ -1581,16 +1830,29 @@ fn edit_metadata(
                 })
                 .collect()
         }
-        OperationKind::UpdateArtwork { artwork } => {
-            edit.artwork = ArtworkEdit::Replace(artwork.clone())
+        OperationKind::UpdateArtwork { .. } | OperationKind::RemoveArtwork {} => {
+            if original.is_none() {
+                return Err(ValidationError::Invalid(
+                    "artwork changes are no longer supported".into(),
+                ));
+            }
         }
-        OperationKind::RemoveArtwork {} => edit.artwork = ArtworkEdit::Remove,
         _ => return Err(ValidationError::Invalid("not a metadata operation".into())),
     }
-    let original = undo_original(conn, &op.id)?;
+    let previous_footer: Option<Option<Vec<u8>>> = if let Some(original) = &original {
+        conn.query_row(
+            "SELECT id3v1_footer FROM metadata_undo WHERE operation_id=?1",
+            [&original.id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| ValidationError::Invalid(error.to_string()))?
+    } else {
+        None
+    };
     let relative = Path::new(&op.target);
     let root = registered_root(&root_guard.path)?;
-    let parent = parent_fd(&root, relative)?;
+    let parent = parent_fd(&root, relative, None)?;
     let name = relative
         .file_name()
         .ok_or_else(|| ValidationError::Invalid("missing file name".into()))?;
@@ -1615,8 +1877,8 @@ fn edit_metadata(
     let before = LoftyMetadata
         .read(&source)
         .map_err(|e| ValidationError::Invalid(e.to_string()))?;
-    // The private directory is retained after exchange: the original is never
-    // deleted, including when a concurrent replacement is detected.
+    let footer = read_id3v1_footer(&source, relative)?;
+    // Keep the staging file until the result has been recorded durably.
     let temporary = tempfile::Builder::new()
         .prefix(".tagwise-")
         .tempdir_in(&parent_path)?;
@@ -1626,6 +1888,7 @@ fn edit_metadata(
             original.kind,
             OperationKind::UpdateTags { .. } | OperationKind::RemoveTags { .. }
         )
+        && previous_footer.is_none()
         && let Some(retained) = &original.backup_reference
     {
         use std::io::{Seek, SeekFrom};
@@ -1683,7 +1946,14 @@ fn edit_metadata(
             }
         }
         LoftyMetadata
-            .write_copy(&source, &staged, &edit)
+            .write_copy_restoring_footer(
+                &source,
+                &staged,
+                &edit,
+                previous_footer
+                    .as_ref()
+                    .and_then(|footer| footer.as_deref()),
+            )
             .map_err(|e| ValidationError::Invalid(e.to_string()))?;
     }
     let attributes = preserve_file_attributes(&source, &staged).map_err(|error| {
@@ -1705,12 +1975,6 @@ fn edit_metadata(
         file.sync_all()?;
     }
     let written = capture_state(&staged, true)?;
-    if matches!(
-        op.kind,
-        OperationKind::UpdateArtwork { .. } | OperationKind::RemoveArtwork {}
-    ) {
-        save_artwork_backup(conn, batch_id, op, &source)?;
-    }
     let current = capture_state(&source, op.expected.content_hash.is_some())
         .map_err(|error| classify_source_error(error, op))?;
     if current != op.expected {
@@ -1741,11 +2005,34 @@ fn edit_metadata(
         .ok_or_else(|| ValidationError::Invalid("missing backup name".into()))?;
     let backup_path = expected_parent.join(retained_name).join("replacement");
     op.backup_reference = Some(backup_path.to_string_lossy().into_owned());
-    op.previous_tags = Some(before.tags);
+    let edited_fields: std::collections::HashSet<_> = edit
+        .tags
+        .iter()
+        .filter_map(|edit| {
+            let field = match edit {
+                TagEdit::Set { field, .. } | TagEdit::Remove { field } => field,
+            };
+            tagwise_metadata::canonical_field(field).ok()
+        })
+        .collect();
+    op.previous_tags = Some(
+        before
+            .tags
+            .into_iter()
+            .filter(|(field, _)| edited_fields.contains(field.as_str()))
+            .collect(),
+    );
     let exchange = (|| {
-        tagwise_database::operation_store::record_stage(conn, batch_id, op, &written).map_err(
-            |error| ValidationError::Invalid(format!("could not record metadata staging: {error}")),
-        )?;
+        tagwise_database::operation_store::record_stage(
+            conn,
+            batch_id,
+            op,
+            &written,
+            footer.as_ref().map(|bytes| bytes.as_slice()),
+        )
+        .map_err(|error| {
+            ValidationError::Invalid(format!("could not record metadata staging: {error}"))
+        })?;
         use std::os::unix::fs::MetadataExt;
         let file =
             open_regular_nofollow(&source).map_err(|error| classify_source_error(error, op))?;
@@ -2251,6 +2538,10 @@ pub fn reconcile_batch(
         let event_id = format!("reconcile:{}:{}", op.id.len(), op.id);
         store::record_result(conn, batch_id, op, &event_id, timestamp, detail)?;
     }
+    for op in &mut batch.operations {
+        cleanup_move_folders(conn, &guard, op);
+        cleanup_metadata_stage(conn, &guard, op);
+    }
     batch.status = store::finish(conn, batch_id)?;
     Ok(batch)
 }
@@ -2276,66 +2567,6 @@ fn lock_library(guard: &RootGuard) -> Result<LibraryLock<'_>, ExecuteError> {
     Ok(LibraryLock(&guard.handle))
 }
 
-#[cfg(target_os = "linux")]
-fn save_artwork_backup(
-    conn: &rusqlite::Connection,
-    batch_id: &str,
-    op: &Operation,
-    source: &Path,
-) -> Result<(), ValidationError> {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .ok_or_else(|| ValidationError::Invalid("HOME must be an absolute path".into()))?;
-    let root = home.join(".local/share/tagwise/backups");
-    fs::create_dir_all(&root)?;
-    let root = registered_root(&root)?;
-    let batch_name = format!("batch-{:x}", Sha256::digest(batch_id.as_bytes()));
-    let batch_directory = root.join(batch_name);
-    match fs::create_dir(&batch_directory) {
-        Ok(()) => File::open(&root)?.sync_all()?,
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error.into()),
-    }
-    let batch_directory = registered_root(&batch_directory)?;
-    let directory = tempfile::Builder::new()
-        .prefix("operation-")
-        .tempdir_in(&batch_directory)?;
-    let path = directory.path().join("original");
-    let captured = copy_backup(source, &path)?;
-    if captured.content_hash != op.expected.content_hash || captured.size != op.expected.size {
-        return Err(ValidationError::Invalid(
-            "backup does not match the reviewed original".into(),
-        ));
-    }
-    File::open(directory.path())?.sync_all()?;
-    File::open(&batch_directory)?.sync_all()?;
-    let path = path
-        .to_str()
-        .ok_or_else(|| ValidationError::Invalid("backup path must be UTF-8".into()))?;
-    let id = format!("artwork:{}:{}:{}", batch_id.len(), batch_id, op.id);
-    // Keep the durable copy even when the outcome of the database write is uncertain.
-    let path = path.to_owned();
-    let _ = directory.keep();
-    conn.execute(
-        "INSERT INTO backups(id,operation_id,path,checksum,created_at)
-         SELECT ?1,o.id,?2,?3,b.created_at FROM operations o
-         JOIN operation_batches b ON b.id=o.batch_id
-         WHERE o.id=?4 AND b.id=?5 AND o.execution_status='applying'",
-        rusqlite::params![id, path, captured.content_hash, op.id, batch_id],
-    )
-    .map_err(|error| ValidationError::Invalid(format!("could not register backup: {error}")))
-    .and_then(|changed| {
-        if changed == 1 {
-            Ok(())
-        } else {
-            Err(ValidationError::Invalid(
-                "applying operation missing when recording backup".into(),
-            ))
-        }
-    })
-}
-
 /// Undo a selected applied operation, or an entire batch when no operation
 /// is selected. An undo attempt has its own caller-supplied batch identifier.
 pub fn rollback_batch(
@@ -2348,6 +2579,7 @@ pub fn rollback_batch(
     use tagwise_core::{BatchStatus, ExecutionStatus, OperationBatch};
     use tagwise_database::operation_store as store;
 
+    store::ensure_current_root(conn, batch_id)?;
     let original = store::load(conn, batch_id)?
         .ok_or_else(|| ExecuteError::Invalid("unknown batch".into()))?;
     if original.status == BatchStatus::Applying {
@@ -2374,6 +2606,7 @@ pub fn rollback_batch(
             } else {
                 OperationKind::MoveFile {
                     destination: op.target,
+                    remove_empty_source_folders: false,
                 }
             };
             (movement.destination.to_owned(), kind, op.expected)
@@ -2431,6 +2664,26 @@ fn undo_original(
                 .map_err(|error| ValidationError::Invalid(error.to_string()))
         })
         .transpose()
+}
+
+#[cfg(target_os = "linux")]
+fn read_id3v1_footer(source: &Path, relative: &Path) -> io::Result<Option<[u8; 128]>> {
+    use std::io::{Seek, SeekFrom};
+    if !relative
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mp3"))
+    {
+        return Ok(None);
+    }
+    let mut file = open_regular_nofollow(source)?;
+    if file.metadata()?.len() < 128 {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::End(-128))?;
+    let mut footer = [0; 128];
+    file.read_exact(&mut footer)?;
+    Ok(footer.starts_with(b"TAG").then_some(footer))
 }
 
 #[cfg(target_os = "linux")]

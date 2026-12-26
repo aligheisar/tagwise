@@ -201,8 +201,7 @@ fn run() -> Result<()> {
                 && scan.is_none();
             if can_navigate && matches!(key.code, KeyCode::Char('1'..='5')) {
                 let target = key.code;
-                if matches!(target, KeyCode::Char('2' | '3' | '4'))
-                    && welcome.active_library().is_none()
+                if matches!(target, KeyCode::Char('2'..='4')) && welcome.active_library().is_none()
                 {
                     continue;
                 }
@@ -294,7 +293,9 @@ fn run() -> Result<()> {
                         key if screen.editing() => screen.key(key, &mut plugins.conn),
                         KeyCode::Esc | KeyCode::Char('b') => review = None,
                         KeyCode::Char('p') => {
-                            apply = screen.batch_to_apply().map(apply::Apply::new);
+                            apply = screen
+                                .batch_to_apply()
+                                .map(|batch| apply::Apply::new(batch, screen.apply_summary()));
                         }
                         _ => screen.key(key.code, &mut plugins.conn),
                     }
