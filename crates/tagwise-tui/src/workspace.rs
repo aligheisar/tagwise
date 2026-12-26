@@ -420,25 +420,23 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
     }
 
     if inspector_visible || compact_details.height > 0 {
-        let details = if let Some(history) = history {
-            history.inspector(theme)
-        } else if let Some(review) = review {
-            review.inspector()
-        } else if let Some(producers) = producers {
-            producers.inspector()
-        } else if let Some(overview) = overview {
-            overview.inspector()
+        let area = if inspector_visible {
+            inspector
         } else {
-            welcome.inspector()
+            compact_details
         };
-        frame.render_widget(
-            components::inspector(details, theme),
-            if inspector_visible {
-                inspector
-            } else {
-                compact_details
-            },
-        );
+        let widget = if let Some(history) = history {
+            components::inspector(history.inspector(theme), theme)
+        } else if let Some(review) = review {
+            review.inspector(area, theme)
+        } else if let Some(producers) = producers {
+            components::inspector(producers.inspector(), theme)
+        } else if let Some(overview) = overview {
+            overview.inspector(area, theme)
+        } else {
+            components::inspector(welcome.inspector(), theme)
+        };
+        frame.render_widget(widget, area);
     }
     let dialog = history
         .and_then(|screen| {
