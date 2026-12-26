@@ -1478,7 +1478,10 @@ pub mod operation_store {
                     inverse_paths.insert(file_id, destination);
                 }
             }
-            tx.prepare_cached("INSERT INTO operations(id,batch_id,file_id,producer_id,operation_json,review_status,execution_status) VALUES (?1,?2,?3,?4,?5,?6,?7)")?.execute(params![op.id,batch.id,op.file_id,op.producer_id,json(op)?,status(&op.review)?,status(&op.execution)?])?;
+            let producer_id = (!(linked.contains(op.id.as_str())
+                && op.producer_id == MANUAL_REVIEW_PRODUCER))
+                .then_some(op.producer_id.as_str());
+            tx.prepare_cached("INSERT INTO operations(id,batch_id,file_id,producer_id,operation_json,review_status,execution_status) VALUES (?1,?2,?3,?4,?5,?6,?7)")?.execute(params![op.id,batch.id,op.file_id,producer_id,json(op)?,status(&op.review)?,status(&op.execution)?])?;
         }
         for (inverse, original) in undo_links {
             let inserted = tx.execute(
@@ -1580,6 +1583,65 @@ pub mod operation_store {
         Ok(())
     }
 
+    pub const MANUAL_REVIEW_PRODUCER: &str = "manual-review";
+
+    /// Insert or remove a manual edit at a position in a prepared batch.
+    pub fn set_manual_review(
+        conn: &Connection,
+        batch: &OperationBatch,
+        operation: &Operation,
+        index: usize,
+        insert: bool,
+    ) -> Result<()> {
+        ensure_current_root(conn, &batch.id)?;
+        if batch.status != BatchStatus::Prepared
+            || load(conn, &batch.id)?.as_ref() != Some(batch)
+            || (insert && index > batch.operations.len())
+            || (!insert && batch.operations.get(index) != Some(operation))
+            || operation.library_id != batch.library_id
+            || operation.producer_id != MANUAL_REVIEW_PRODUCER
+            || !matches!(
+                operation.kind,
+                tagwise_core::OperationKind::UpdateTags { .. }
+            )
+            || operation.execution != ExecutionStatus::Pending
+        {
+            return Err(DatabaseError::Invalid(
+                "manual edit changed; reopen review".into(),
+            ));
+        }
+        operation
+            .validate()
+            .map_err(|error| DatabaseError::Invalid(error.into()))?;
+        let changed = if insert {
+            conn.execute(
+                "INSERT INTO operations(id,batch_id,file_id,operation_json,review_status,execution_status)
+                 SELECT ?1,b.id,?2,?3,?4,'pending' FROM operation_batches b
+                 JOIN libraries l ON l.id=b.library_id AND l.active=1
+                 JOIN files f ON f.id=?2 AND f.library_id=b.library_id
+                 WHERE b.id=?5 AND b.state='prepared' AND f.path=?6",
+                params![operation.id, operation.file_id, json(operation)?, status(&operation.review)?, batch.id, operation.target],
+            )?
+        } else {
+            conn.execute(
+                "DELETE FROM operations WHERE id=?1 AND batch_id=?2 AND producer_id IS NULL
+                 AND json(operation_json)=json(?3)",
+                params![operation.id, batch.id, json(operation)?],
+            )?
+        };
+        if changed != 1 {
+            return Err(DatabaseError::Invalid("could not save manual edit".into()));
+        }
+        if insert && index < batch.operations.len() {
+            move_review_operations_to_end(
+                conn,
+                &batch.id,
+                std::iter::once(operation).chain(&batch.operations[index..]),
+            )?;
+        }
+        Ok(())
+    }
+
     /// Save a review decision or edit only if the stored proposal is still the one reviewed.
     pub fn save_review(
         conn: &Connection,
@@ -1634,20 +1696,33 @@ pub mod operation_store {
         if order.len() != batch.operations.len() || !unique.into_iter().eq(0..order.len()) {
             return Err(DatabaseError::Invalid("invalid review order".into()));
         }
+        move_review_operations_to_end(
+            &tx,
+            &batch.id,
+            order.iter().map(|&index| &batch.operations[index]),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn move_review_operations_to_end<'a>(
+        conn: &Connection,
+        batch_id: &str,
+        operations: impl IntoIterator<Item = &'a Operation>,
+    ) -> Result<()> {
         let end: i64 =
-            tx.query_row("SELECT coalesce(max(rowid),0) FROM operations", [], |row| {
+            conn.query_row("SELECT coalesce(max(rowid),0) FROM operations", [], |row| {
                 row.get(0)
             })?;
-        for (offset, index) in order.iter().enumerate() {
+        for (offset, op) in operations.into_iter().enumerate() {
             let rowid = end.checked_add(offset as i64 + 1).ok_or_else(|| {
                 DatabaseError::Invalid("review order exceeds database limits".into())
             })?;
-            tx.execute(
+            conn.execute(
                 "UPDATE operations SET rowid=?1 WHERE id=?2 AND batch_id=?3",
-                params![rowid, batch.operations[*index].id, batch.id],
+                params![rowid, op.id, batch_id],
             )?;
         }
-        tx.commit()?;
         Ok(())
     }
 

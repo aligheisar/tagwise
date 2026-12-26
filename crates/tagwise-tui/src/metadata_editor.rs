@@ -23,6 +23,7 @@ pub struct MetadataEditor {
     input: Option<(bool, TextInput)>,
     fields: Fields,
     inserting: bool,
+    can_add_field: bool,
     candidates: Vec<&'static str>,
     autocomplete: Autocomplete,
 }
@@ -64,9 +65,23 @@ impl MetadataEditor {
             input: None,
             fields,
             inserting: false,
+            can_add_field: true,
             candidates: Vec::new(),
             autocomplete: Autocomplete::default(),
         })
+    }
+
+    pub fn without_field_addition(mut self) -> Self {
+        self.can_add_field = false;
+        self
+    }
+
+    pub fn inserting_value(&self) -> bool {
+        self.inserting && self.typing_value()
+    }
+
+    pub fn select_row(&mut self, row: usize) {
+        self.cursor = row.min(self.rows.len().saturating_sub(1));
     }
 
     pub fn with_target(mut self, target: &str) -> Self {
@@ -105,6 +120,8 @@ impl MetadataEditor {
             "Enter Confirm text  ·  Ctrl+Backspace/Ctrl+W Delete word  ·  Delete Clear text  ·  Esc Cancel text"
         } else if matches!(self.fields, Fields::Destination(_)) {
             "Enter Edit value  ·  u/R Undo/redo  ·  Esc Close"
+        } else if !self.can_add_field {
+            "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  f Edit field  ·  Enter Edit value  ·  + Add value  ·  dd/Delete Remove row  ·  u/R Undo/redo  ·  Esc Close"
         } else {
             "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  f Edit field  ·  Enter Edit value  ·  n Add field  ·  + Add value  ·  dd/Delete Remove row  ·  u/R Undo/redo  ·  Esc Close"
         }
@@ -168,7 +185,9 @@ impl MetadataEditor {
             return Ok(None);
         }
         match key {
-            KeyCode::Char('n') if !matches!(self.fields, Fields::Destination(_)) => {
+            KeyCode::Char('n')
+                if self.can_add_field && !matches!(self.fields, Fields::Destination(_)) =>
+            {
                 self.inserting = true;
                 self.cursor = self.rows.len();
                 self.rows.push((String::new(), None));
@@ -222,6 +241,7 @@ impl MetadataEditor {
     pub fn refreshed(&self, kind: &OperationKind) -> Option<Self> {
         let mut editor = Self::new(kind)?;
         editor.candidates.clone_from(&self.candidates);
+        editor.can_add_field = self.can_add_field;
         // The operation groups tags by name. Keep the editor's visual order
         // for existing fields, while adopting the restored order of their values.
         editor.rows.sort_by_key(|(name, _)| {
@@ -281,12 +301,33 @@ impl MetadataEditor {
         }
     }
 
+    pub fn typing_value(&self) -> bool {
+        matches!(self.input, Some((false, _)))
+    }
+
     pub fn typing(&self) -> bool {
         self.input.is_some()
     }
 
     pub fn lines(&self, depth: usize, height: usize, theme: &Theme) -> Vec<Line<'static>> {
-        if self.rows.is_empty() && height > 0 {
+        self.render_lines(depth, height, theme, false)
+    }
+
+    pub fn inline_lines(&self, height: usize, theme: &Theme) -> Vec<Line<'static>> {
+        self.render_lines(0, height, theme, true)
+    }
+
+    fn render_lines(
+        &self,
+        depth: usize,
+        height: usize,
+        theme: &Theme,
+        inline: bool,
+    ) -> Vec<Line<'static>> {
+        if height == 0 {
+            return Vec::new();
+        }
+        if self.rows.is_empty() {
             return vec![theme.list_row(
                 depth,
                 false,
@@ -295,7 +336,8 @@ impl MetadataEditor {
         }
         let suggestions = self.suggestions();
         let popup_height = suggestions.len().min(5).min(height.saturating_sub(1));
-        let mut lines: Vec<_> = list::visible(&self.rows, self.cursor, height - popup_height)
+        let row_height = if inline { 1 } else { height - popup_height };
+        let mut lines: Vec<_> = list::visible(&self.rows, self.cursor, row_height)
             .map(|(index, (field, value))| {
                 let draft = self.input.as_ref().filter(|_| index == self.cursor);
                 let mut row = Vec::new();
