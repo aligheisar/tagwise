@@ -54,6 +54,7 @@ pub struct Review {
     collapsed_folders: HashSet<String>,
     collapsed_files: HashSet<String>,
     cursor: usize,
+    viewport: crate::list::Viewport,
     details_scroll: usize,
     metadata_editor: Option<crate::metadata_editor::MetadataEditor>,
     undo: HashMap<String, Undo<ReviewChanges>>,
@@ -78,6 +79,7 @@ impl Review {
             collapsed_folders: HashSet::new(),
             collapsed_files: HashSet::new(),
             cursor: 0,
+            viewport: crate::list::Viewport::default(),
             details_scroll: 0,
             metadata_editor: None,
             undo: HashMap::new(),
@@ -425,10 +427,17 @@ impl Review {
     }
 
     fn rebuild_rows(&mut self) {
-        self.rows.clear();
-        self.title_inputs.clear();
-        let Some(batch) = &self.batch else { return };
-        self.title_inputs = renamer_title_inputs(&batch.operations);
+        self.title_inputs = self.batch.as_ref().map_or_else(HashMap::new, |batch| {
+            renamer_title_inputs(&batch.operations)
+        });
+        self.rows = self.build_rows(false);
+    }
+
+    fn build_rows(&self, expanded: bool) -> Vec<(usize, Row)> {
+        let mut result = Vec::new();
+        let Some(batch) = &self.batch else {
+            return result;
+        };
         let mut blocked = Vec::new();
         let mut skipped = false;
         let mut messages = false;
@@ -442,20 +451,20 @@ impl Review {
             }
         }
         if messages && !self.organizer_batch(batch) {
-            self.rows.push((0, Row::Diagnostics));
+            result.push((0, Row::Diagnostics));
         }
         let trailing_rows = [
             (messages && self.organizer_batch(batch)).then_some((0, Row::Diagnostics)),
             skipped.then_some((0, Row::Skipped)),
         ];
         if batch.operations.is_empty() && blocked.is_empty() {
-            self.rows.extend(trailing_rows.into_iter().flatten());
-            return;
+            result.extend(trailing_rows.into_iter().flatten());
+            return result;
         }
-        self.rows.push((0, Row::Folder(String::new())));
-        if self.collapsed_folders.contains("") {
-            self.rows.extend(trailing_rows.into_iter().flatten());
-            return;
+        result.push((0, Row::Folder(String::new())));
+        if !expanded && self.collapsed_folders.contains("") {
+            result.extend(trailing_rows.into_iter().flatten());
+            return result;
         }
         let mut tree = Tree::default();
         let mut groups = Vec::<(&str, Vec<usize>)>::new();
@@ -479,7 +488,13 @@ impl Review {
             tree.push(path, TreeItem::Blocked(index));
         }
         let mut rows = Vec::new();
-        tree.visit(&self.collapsed_folders, |depth, entry| match entry {
+        let empty = HashSet::new();
+        let collapsed = if expanded {
+            &empty
+        } else {
+            &self.collapsed_folders
+        };
+        tree.visit(collapsed, |depth, entry| match entry {
             Entry::Folder(path) => rows.push((depth + 1, Row::Folder(path.into()))),
             Entry::File(TreeItem::Blocked(index)) => rows.push((depth + 1, Row::Blocked(*index))),
             Entry::File(TreeItem::Group(index)) => {
@@ -494,7 +509,7 @@ impl Review {
                     return;
                 }
                 rows.push((depth + 1, Row::File((*path).into())));
-                if !self.collapsed_files.contains(*path) {
+                if expanded || !self.collapsed_files.contains(*path) {
                     let effects = self.effect_indices(batch, operations);
                     rows.extend(
                         operations
@@ -505,8 +520,86 @@ impl Review {
                 }
             }
         });
-        self.rows.extend(rows);
-        self.rows.extend(trailing_rows.into_iter().flatten());
+        result.extend(rows);
+        result.extend(trailing_rows.into_iter().flatten());
+        result
+    }
+
+    pub fn find(&mut self, query: &crate::components::SearchQuery) -> bool {
+        if let Some(editor) = &mut self.metadata_editor {
+            return editor.find(query);
+        }
+        let Some(batch) = &self.batch else {
+            return false;
+        };
+        let rows = self.build_rows(true);
+        let cursor = self
+            .rows
+            .get(self.cursor)
+            .and_then(|row| rows.iter().position(|candidate| candidate == row));
+        let Some(index) = query.find(cursor.unwrap_or(usize::MAX), rows.len(), |index| {
+            self.matches(query, batch, &rows[index].1)
+        }) else {
+            return false;
+        };
+        for ancestor in tree::ancestors(&rows, index) {
+            match ancestor {
+                Row::Folder(path) => {
+                    self.collapsed_folders.remove(path);
+                }
+                Row::File(path) => {
+                    self.collapsed_files.remove(path);
+                }
+                _ => {}
+            }
+        }
+        self.rows = self.build_rows(false);
+        self.cursor = self
+            .rows
+            .iter()
+            .position(|row| row == &rows[index])
+            .unwrap_or(self.cursor);
+        self.details_scroll = 0;
+        true
+    }
+
+    fn matches(
+        &self,
+        query: &crate::components::SearchQuery,
+        batch: &OperationBatch,
+        row: &Row,
+    ) -> bool {
+        match row {
+            Row::Folder(path) if path.is_empty() => {
+                let label = if self.organizer_batch(batch) {
+                    "Organize by Artist"
+                } else {
+                    "Library root"
+                };
+                query.matches(&[label])
+            }
+            Row::Folder(path) | Row::File(path) => query.matches(&[path]),
+            Row::Operation(index) => {
+                let op = &batch.operations[*index];
+                query.matches(&[
+                    &op.target,
+                    destination(&op.kind).unwrap_or_default(),
+                    label(&op.kind),
+                    &op.producer_id,
+                    &format!("{:?}", op.review),
+                ])
+            }
+            Row::Blocked(index) => match &self.diagnostics[*index] {
+                BatchNotice::Placement(notice) => query.matches(&[
+                    &notice.source,
+                    notice.destination.as_deref().unwrap_or_default(),
+                    &notice.reason,
+                ]),
+                BatchNotice::Message(_) => false,
+            },
+            Row::Diagnostics => query.matches(&["Diagnostics"]),
+            Row::Skipped => query.matches(&["Skipped"]),
+        }
     }
 
     fn baseline(&self, op: &Operation) -> Option<&Tags> {
@@ -725,6 +818,32 @@ impl Review {
     }
 
     pub fn view(&self, height: u16, theme: &Theme) -> Text<'static> {
+        self.render(height, theme, &self.rows, None)
+    }
+
+    pub fn filter(
+        &self,
+        height: u16,
+        theme: &Theme,
+        query: &crate::components::SearchQuery,
+    ) -> Text<'static> {
+        if self.editing() {
+            return query.filter_text(self.view(u16::MAX, theme), height, theme);
+        }
+        let rows = self.batch.as_ref().map_or_else(Vec::new, |batch| {
+            tree::filter(self.build_rows(true), |row| self.matches(query, batch, row))
+        });
+        self.render(height, theme, &rows, Some(query))
+    }
+
+    fn render(
+        &self,
+        height: u16,
+        theme: &Theme,
+        rows: &[(usize, Row)],
+        query: Option<&crate::components::SearchQuery>,
+    ) -> Text<'static> {
+        let filtering = query.is_some();
         if self.editing() {
             let mut lines = Vec::new();
             let title = match tree::parent(&self.rows, self.cursor).map(|index| &self.rows[index].1)
@@ -799,7 +918,16 @@ impl Review {
             lines.push(crate::components::Status::Muted.line("No proposed changes", theme));
         }
         let count = usize::from(height).saturating_sub(lines.len());
-        for (index, (depth, row)) in crate::list::visible(&self.rows, self.cursor, count) {
+        if filtering && rows.is_empty() {
+            lines.push(Line::styled("No matches", theme.warning));
+        }
+        let cursor = if filtering { 0 } else { self.cursor };
+        let visible = if filtering {
+            crate::list::Viewport::default().visible(rows, cursor, count)
+        } else {
+            self.viewport.visible(rows, cursor, count)
+        };
+        for (index, (depth, row)) in visible {
             let content = match row {
                 Row::Folder(path) => {
                     let label = if path.is_empty() && organizer {
@@ -811,14 +939,17 @@ impl Review {
                     };
                     vec![tree::folder_label(
                         label,
-                        self.collapsed_folders.contains(path),
+                        !filtering && self.collapsed_folders.contains(path),
                         &self.folder_summary(path, batch),
                         theme,
                     )]
                 }
                 Row::File(path) => vec![
                     Span::styled(
-                        format!("{} ", tree::branch(self.collapsed_files.contains(path))),
+                        format!(
+                            "{} ",
+                            tree::branch(!filtering && self.collapsed_files.contains(path))
+                        ),
                         theme.muted,
                     ),
                     Span::styled(tree::name(path).escape_debug().to_string(), theme.file),
@@ -903,7 +1034,11 @@ impl Review {
                     spans
                 }
             };
-            lines.push(theme.list_row(*depth, index == self.cursor, content));
+            let mut line = theme.list_row(*depth, !filtering && index == cursor, content);
+            if query.is_some_and(|query| self.matches(query, batch, row)) {
+                line.style = line.style.patch(theme.search_match);
+            }
+            lines.push(line);
         }
         Text::from(lines)
     }
@@ -1580,6 +1715,20 @@ mod tests {
             .unwrap();
         assert_eq!(review.scope(false), vec![1]);
         assert_eq!(review.scope(true), vec![0, 1, 2]);
+
+        review
+            .collapsed_folders
+            .extend([String::new(), "album".into(), "albums".into()]);
+        review.cursor = 0;
+        review.rebuild_rows();
+        let target = review.batch.as_ref().unwrap().operations[1].target.clone();
+        let mut search = crate::components::Search::new();
+        for character in target.to_uppercase().chars() {
+            assert!(!search.key(KeyCode::Char(character), |_| unreachable!()));
+        }
+        assert!(search.key(KeyCode::Enter, |query| review.find(query)));
+        assert!(matches!(&review.rows[review.cursor].1, Row::File(path) if path == &target));
+        assert_eq!(review.collapsed_folders, HashSet::from(["albums".into()]));
     }
 
     #[test]

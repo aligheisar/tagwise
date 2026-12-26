@@ -79,6 +79,17 @@ impl Welcome {
             .collect();
     }
 
+    pub fn find(&mut self, query: &crate::components::SearchQuery) -> bool {
+        let found = query.find(self.cursor, self.libraries.len(), |index| {
+            let library = &self.libraries[index];
+            query.matches(&[&library.name, &library.root])
+        });
+        if let Some(index) = found {
+            self.cursor = index;
+        }
+        found.is_some()
+    }
+
     pub fn key(&mut self, key: KeyCode, conn: &mut Connection) -> Action {
         let mut service = LibraryService::new(conn);
         if self.removing {

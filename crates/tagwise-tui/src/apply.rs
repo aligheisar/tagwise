@@ -161,6 +161,20 @@ impl Apply {
         }
     }
 
+    pub fn find(&mut self, query: &crate::components::SearchQuery) -> bool {
+        let progress = self
+            .progress
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let found = query.find(self.scroll, progress.issues.len(), |index| {
+            query.matches(&[&progress.issues[index]])
+        });
+        if let Some(index) = found {
+            self.scroll = index;
+        }
+        found.is_some()
+    }
+
     pub fn jump(&mut self, key: crossterm::event::KeyCode) {
         let count = self
             .progress

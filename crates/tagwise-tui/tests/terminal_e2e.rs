@@ -281,8 +281,10 @@ fn opens_indexed_library_browses_files_and_returns_to_picker() {
             ("\x1b[?25l", b"\r"),
             ("complete", b"\r"),
             ("Browse", b"h"),
-            ("▸", b"l"),
-            ("second.mp3", b"jjkbq"),
+            ("▸", b"/"),
+            (" Find / ", b"SECOND.MP3"),
+            ("second.mp3", b"\r"),
+            ("Album/second.mp3", b"bq"),
         ],
     );
     let screen = String::from_utf8_lossy(&output);

@@ -15,6 +15,7 @@ pub struct Theme {
     pub warning: Style,
     pub rollback: Style,
     pub danger: Style,
+    pub search_match: Style,
     border: Style,
     selection: Style,
 }
@@ -40,6 +41,7 @@ impl Default for Theme {
                 .fg(Color::LightMagenta)
                 .add_modifier(Modifier::BOLD),
             danger: Style::new().fg(Color::LightRed),
+            search_match: Style::new().bg(Color::Rgb(28, 44, 44)),
             border: Style::new().fg(Color::Blue),
             selection: Style::new()
                 .bg(Color::Rgb(30, 48, 73))

@@ -110,6 +110,17 @@ impl MetadataEditor {
         }
     }
 
+    pub fn find(&mut self, query: &crate::components::SearchQuery) -> bool {
+        let found = query.find(self.cursor, self.rows.len(), |index| {
+            let (field, value) = &self.rows[index];
+            query.matches(&[field, value.as_deref().unwrap_or_default()])
+        });
+        if let Some(index) = found {
+            self.cursor = index;
+        }
+        found.is_some()
+    }
+
     pub fn key(&mut self, key: KeyCode) -> Result<Option<OperationKind>> {
         let suggestions = self.suggestions();
         if let Some((true, input)) = &mut self.input
