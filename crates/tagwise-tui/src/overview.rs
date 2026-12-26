@@ -11,7 +11,7 @@ use crate::{
     tree::{self, Entry, Tree},
 };
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Row {
     Folder(String),
     File(usize),
@@ -111,6 +111,33 @@ impl Overview {
                 return;
             }
             _ => {}
+        }
+        if let KeyCode::Char(key @ ('-' | '+')) = key {
+            let collapse = key == '-';
+            if let Some(depth) = tree::branch_level(&self.rows, collapse, |row| match row {
+                Row::Folder(path) => Some(self.collapsed.contains(path)),
+                Row::File(_) => None,
+            }) {
+                if collapse {
+                    self.cursor = tree::level_cursor(&self.rows, self.cursor, depth);
+                }
+                let focused = self.rows[self.cursor].1.clone();
+                for (level, row) in &self.rows {
+                    if *level == depth
+                        && let Row::Folder(path) = row
+                    {
+                        tree::update_branch(KeyCode::Char(key), path, &mut self.collapsed);
+                    }
+                }
+                self.rebuild();
+                self.cursor = self
+                    .rows
+                    .iter()
+                    .position(|(_, row)| *row == focused)
+                    .unwrap_or(0);
+                self.details_scroll.set(0);
+            }
+            return;
         }
         let key = tree::navigation_key(key);
         if matches!(key, KeyCode::Left | KeyCode::Right)
