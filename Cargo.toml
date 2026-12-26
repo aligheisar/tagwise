@@ -17,6 +17,14 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 
+[profile.dev]
+debug = 1
+incremental = false
+
+[profile.test]
+debug = 1
+incremental = false
+
 # Keep streaming file verification fast when running the TUI with cargo run.
 [profile.dev.package.sha2]
 opt-level = 3
