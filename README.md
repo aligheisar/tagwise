@@ -34,7 +34,7 @@ Tagwise remembers the selected library across launches. Number keys
 | Tab or a | Enter a library folder path |
 | ↑ / ↓ or k / j | Move through registered libraries |
 | Tab while typing | Complete the folder path |
-| Enter | Scan the typed folder or open the highlighted library |
+| Enter | Scan the typed folder or highlighted library, then press again on the library row to open it |
 | Delete | Remove the highlighted library from the picker |
 | ? | Show keyboard shortcuts |
 | p | Open producer selection |
@@ -46,10 +46,10 @@ entries. Move with `↑`/`↓` or `j`/`k`. Use `h`/`l` or `←`/`→` to collaps
 and expand folders, or `Enter` to toggle a folder. Select a file to see its
 metadata in the inspector. Press `Esc` or `b` to return to the picker.
 
-Press `s` in the overview to scan the active library. The scan screen shows
-indexing activity and the result. Press `Esc` during a scan to cancel it.
-Press `Enter` or `Esc` after the scan to
-return to the refreshed overview.
+Press `s` in the overview to scan the active library. The Scan panel shows
+indexing activity and the result below the current view. Press `Esc` during
+a scan to cancel it. Press `Enter` or `Esc` after the scan to dismiss the
+panel and see the refreshed overview.
 
 Press `p` in the overview to open producer selection. The step list starts
 empty. Press `a` to open the producer picker and `Enter` to add the highlighted
@@ -99,7 +99,7 @@ proposed changes, with `PgUp`/`PgDn` to scroll. Decisions and edits are saved
 as you make them. Audio files are only changed by the apply workflow.
 
 Press `p` in review, then `Enter` to confirm applying the accepted operations.
-The apply screen shows recorded progress, conflicts, and failures. Conflicting
+The Apply panel shows recorded progress, conflicts, and failures. Conflicting
 files are skipped. When the run finishes, press `Enter` or `Esc` to return to
 the refreshed library overview.
 

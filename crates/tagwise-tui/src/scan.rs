@@ -35,6 +35,7 @@ impl Progress {
 }
 
 pub struct Scan {
+    pub library: String,
     progress: Arc<Mutex<Progress>>,
     worker: Option<JoinHandle<tagwise_database::Result<()>>>,
     error: Option<String>,
@@ -48,9 +49,11 @@ impl Scan {
         let shared = Arc::clone(&progress);
         let cancel = Arc::new(AtomicBool::new(false));
         let requested = Arc::clone(&cancel);
+        let worker_library = library.clone();
         let spawn = thread::Builder::new()
             .name("tagwise-scan".into())
             .spawn(move || {
+                let library = worker_library;
                 crate::logging::timed("scan", || {
                     let mut conn = tagwise_database::open(database)?;
                     let concurrency =
@@ -79,6 +82,7 @@ impl Scan {
             Err(error) => (None, Some(error.to_string())),
         };
         Self {
+            library,
             progress,
             worker,
             error,
@@ -112,20 +116,8 @@ impl Scan {
         self.worker.is_some()
     }
 
-    pub fn status(&self) -> &'static str {
-        if self.running() {
-            if self.cancel.load(Ordering::Relaxed) {
-                "Cancelling scan"
-            } else {
-                "Scanning"
-            }
-        } else if self.cancelled {
-            "Scan cancelled"
-        } else if self.error.is_some() {
-            "Scan failed"
-        } else {
-            "Scan complete"
-        }
+    pub fn succeeded(&self) -> bool {
+        !self.running() && !self.cancelled && self.error.is_none()
     }
 
     pub fn view(&self, theme: &crate::theme::Theme) -> Text<'static> {
@@ -137,9 +129,12 @@ impl Scan {
             return progress(
                 "Scan failed",
                 Status::Error,
-                [String::new(), error.to_string()],
+                [error.escape_debug().to_string()],
                 theme,
             );
+        }
+        if self.running() && self.cancel.load(Ordering::Relaxed) {
+            return progress("Cancelling scan…", Status::Working, [], theme);
         }
         let state = self
             .progress
@@ -151,12 +146,9 @@ impl Scan {
             return progress(
                 "Scan complete",
                 Status::Success,
-                [
-                    String::new(),
-                    format!("{indexed} indexed"),
-                    format!("{unchanged} unchanged"),
-                    format!("{missing} missing"),
-                ],
+                [format!(
+                    "{indexed} indexed · {unchanged} unchanged · {missing} missing"
+                )],
                 theme,
             );
         }
@@ -170,7 +162,7 @@ impl Scan {
         progress(
             format!("{count} audio files found"),
             Status::Working,
-            [String::new(), activity],
+            [activity],
             theme,
         )
     }

@@ -214,7 +214,7 @@ impl Welcome {
             "Enter to make active"
         };
         Text::from(format!(
-            "{}\n{status}\n\nFolder\n{}",
+            "{}\n{status}\nFolder: {}",
             library.name.escape_debug(),
             library.root.escape_debug()
         ))
@@ -242,7 +242,7 @@ impl Welcome {
         if self.removing {
             return crate::components::confirmation(self.message.clone(), None, theme);
         }
-        let mut lines = vec![Line::styled("TagWise · Welcome", theme.heading)];
+        let mut lines = Vec::new();
         if let Some(input) = &self.input {
             lines.push(Line::from_iter(
                 std::iter::once(Span::styled("Library folder: ", theme.accent))
@@ -290,10 +290,6 @@ impl Welcome {
                                     .get(&library.id)
                                     .map_or_else(String::new, |status| format!(" [{status}]")),
                                 theme.warning,
-                            ),
-                            Span::styled(
-                                format!(" · {}", library.root.escape_debug()),
-                                theme.muted,
                             ),
                         ],
                     ),

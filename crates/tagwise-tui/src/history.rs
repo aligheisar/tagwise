@@ -246,9 +246,6 @@ impl History {
     }
 
     pub fn view(&self, height: u16, theme: &crate::theme::Theme) -> Text<'static> {
-        if self.running() {
-            return Text::from("Rolling back recorded changes…");
-        }
         if let Some(single) = self.confirmation {
             return crate::components::confirmation(
                 if single {
