@@ -23,8 +23,10 @@ impl Shortcuts {
         remove: bool,
         working: bool,
     ) -> Option<KeyCode> {
+        // Some terminals send Ctrl+H for Ctrl+Backspace.
         if key.code == DELETE_WORD
-            || (key.code == KeyCode::Char('w') && key.modifiers == KeyModifiers::CONTROL)
+            || (key.modifiers == KeyModifiers::CONTROL
+                && matches!(key.code, KeyCode::Backspace | KeyCode::Char('h' | 'w')))
         {
             self.clear();
             return typing.then_some(DELETE_WORD);
@@ -121,20 +123,31 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_w_deletes_a_word_in_text_and_numeric_inputs() {
+    fn word_delete_shortcuts_work_in_all_input_kinds() {
         use crate::components::{Edit, InputKind, TextInput};
 
         let mut shortcuts = Shortcuts::default();
-        let ctrl_w = KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL);
-        assert_eq!(shortcuts.key(ctrl_w, false, false, false), None);
-        let key = shortcuts.key(ctrl_w, true, false, false).unwrap();
-        for (start, kind, expected) in [
-            ("Björk 東京  ", InputKind::Text, "Björk "),
-            ("-1234", InputKind::Integer, ""),
-        ] {
-            let mut input = TextInput::new(start.into(), kind);
-            assert!(matches!(input.key(key), Edit::Pending));
-            assert!(matches!(input.key(KeyCode::Enter), Edit::Confirm(value) if value == expected));
+        let backspace = KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE);
+        assert_eq!(
+            shortcuts.key(backspace, true, false, false),
+            Some(KeyCode::Backspace)
+        );
+
+        for code in [KeyCode::Backspace, KeyCode::Char('h'), KeyCode::Char('w')] {
+            let event = KeyEvent::new(code, KeyModifiers::CONTROL);
+            assert_eq!(shortcuts.key(event, false, false, false), None);
+            let key = shortcuts.key(event, true, false, false).unwrap();
+            for (start, kind, expected) in [
+                ("Björk 東京  ", InputKind::Text, "Björk "),
+                ("-1234", InputKind::Integer, ""),
+                ("-1.25e+3", InputKind::Number, ""),
+            ] {
+                let mut input = TextInput::new(start.into(), kind);
+                assert!(matches!(input.key(key), Edit::Pending));
+                assert!(
+                    matches!(input.key(KeyCode::Enter), Edit::Confirm(value) if value == expected)
+                );
+            }
         }
     }
 }
