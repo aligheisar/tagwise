@@ -23,6 +23,8 @@ pub struct MetadataEditor {
     input: Option<(bool, TextInput)>,
     fields: Fields,
     inserting: bool,
+    candidates: Vec<&'static str>,
+    suggestion: Option<usize>,
 }
 
 impl MetadataEditor {
@@ -62,11 +64,44 @@ impl MetadataEditor {
             input: None,
             fields,
             inserting: false,
+            candidates: Vec::new(),
+            suggestion: None,
         })
     }
 
+    pub fn with_target(mut self, target: &str) -> Self {
+        self.candidates = tagwise_metadata::editable_fields(std::path::Path::new(target));
+        self
+    }
+
+    fn suggestions(&self) -> Vec<&'static str> {
+        let Some((true, input)) = &self.input else {
+            return Vec::new();
+        };
+        let normalize = |text: &str| {
+            text.chars()
+                .filter(char::is_ascii_alphanumeric)
+                .map(|ch| ch.to_ascii_lowercase())
+                .collect::<String>()
+        };
+        let query = normalize(input.value());
+        let mut matches: Vec<_> = self
+            .candidates
+            .iter()
+            .copied()
+            .filter(|name| normalize(name).contains(&query))
+            .collect();
+        matches.sort_by_key(|name| {
+            let name = normalize(name);
+            (name != query, !name.starts_with(&query))
+        });
+        matches
+    }
+
     pub fn shortcuts(&self) -> &'static str {
-        if self.input.is_some() {
+        if matches!(self.input, Some((true, _))) {
+            "↑↓ Select field  ·  Tab Complete field  ·  Enter Confirm field  ·  Esc Cancel text"
+        } else if self.input.is_some() {
             "Enter Confirm text  ·  Ctrl+W Delete word  ·  Delete Clear text  ·  Esc Cancel text"
         } else if matches!(self.fields, Fields::Destination(_)) {
             "Enter Edit value  ·  u/R Undo/redo  ·  Esc Close"
@@ -76,6 +111,44 @@ impl MetadataEditor {
     }
 
     pub fn key(&mut self, key: KeyCode) -> Result<Option<OperationKind>> {
+        let suggestions = self.suggestions();
+        if let Some((true, input)) = &mut self.input
+            && !suggestions.is_empty()
+        {
+            match key {
+                KeyCode::Up => {
+                    self.suggestion = Some(
+                        self.suggestion
+                            .and_then(|index| index.checked_sub(1))
+                            .unwrap_or(suggestions.len() - 1),
+                    );
+                    return Ok(None);
+                }
+                KeyCode::Down => {
+                    self.suggestion =
+                        Some(self.suggestion.map_or(1 % suggestions.len(), |index| {
+                            (index + 1) % suggestions.len()
+                        }));
+                    return Ok(None);
+                }
+                KeyCode::Tab => {
+                    *input = TextInput::new(
+                        suggestions[self.suggestion.unwrap_or(0)].into(),
+                        InputKind::Text,
+                    );
+                    self.suggestion = None;
+                    return Ok(None);
+                }
+                KeyCode::Enter => {
+                    *input = TextInput::new(
+                        suggestions[self.suggestion.unwrap_or(0)].into(),
+                        InputKind::Text,
+                    );
+                }
+                _ => {}
+            }
+        }
+        self.suggestion = None;
         if let Some((field, input)) = &mut self.input {
             match input.key(key) {
                 Edit::Cancel => {
@@ -159,6 +232,7 @@ impl MetadataEditor {
 
     pub fn refreshed(&self, kind: &OperationKind) -> Option<Self> {
         let mut editor = Self::new(kind)?;
+        editor.candidates.clone_from(&self.candidates);
         editor.cursor = self.cursor.min(editor.rows.len().saturating_sub(1));
         Some(editor)
     }
@@ -212,7 +286,9 @@ impl MetadataEditor {
                 [Span::styled("No fields · n Add field", theme.muted)],
             )];
         }
-        list::visible(&self.rows, self.cursor, height)
+        let suggestions = self.suggestions();
+        let popup_height = suggestions.len().min(5).min(height.saturating_sub(1));
+        let mut lines: Vec<_> = list::visible(&self.rows, self.cursor, height - popup_height)
             .map(|(index, (field, value))| {
                 let draft = self.input.as_ref().filter(|_| index == self.cursor);
                 let mut row = Vec::new();
@@ -236,13 +312,56 @@ impl MetadataEditor {
                 }
                 theme.list_row(depth, index == self.cursor, row)
             })
-            .collect()
+            .collect();
+        lines.extend(
+            list::visible(&suggestions, self.suggestion.unwrap_or(0), popup_height).map(
+                |(index, name)| {
+                    theme.list_row(
+                        depth + 1,
+                        index == self.suggestion.unwrap_or(0),
+                        [Span::raw(*name)],
+                    )
+                },
+            ),
+        );
+        lines
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completes_format_specific_fields_in_tag_proposals() {
+        let kind = OperationKind::UpdateTags {
+            tags: Tags::from([("title".into(), vec!["Track".into()])]),
+        };
+        let mut editor = MetadataEditor::new(&kind)
+            .unwrap()
+            .with_target("track.FLAC");
+        editor.key(KeyCode::Char('n')).unwrap();
+        assert!(editor.suggestions().contains(&"bpm"));
+        assert!(!editor.suggestions().contains(&"synchronized_lyrics"));
+        for ch in "r128".chars() {
+            editor.key(KeyCode::Char(ch)).unwrap();
+        }
+        assert_eq!(editor.suggestions(), ["r128_album_gain", "r128_track_gain"]);
+        editor.key(KeyCode::Down).unwrap();
+        let Some(OperationKind::UpdateTags { tags }) = editor.key(KeyCode::Enter).unwrap() else {
+            panic!("expected an updated tag proposal");
+        };
+        assert!(tags.contains_key("r128_track_gain"));
+
+        editor.key(KeyCode::Char('n')).unwrap();
+        for ch in "originalrelease".chars() {
+            editor.key(KeyCode::Char(ch)).unwrap();
+        }
+        let Some(OperationKind::UpdateTags { tags }) = editor.key(KeyCode::Enter).unwrap() else {
+            panic!("expected an updated tag proposal");
+        };
+        assert!(tags.contains_key("original_release_date"));
+    }
 
     #[test]
     fn edits_rename_destination_through_the_shared_value_row() {

@@ -320,7 +320,7 @@ impl Review {
             KeyCode::Char('e') => {
                 if let Some(op) = self.selected() {
                     if let Some(editor) = crate::metadata_editor::MetadataEditor::new(&op.kind) {
-                        self.metadata_editor = Some(editor);
+                        self.metadata_editor = Some(editor.with_target(&op.target));
                         self.message = None;
                         return;
                     }
