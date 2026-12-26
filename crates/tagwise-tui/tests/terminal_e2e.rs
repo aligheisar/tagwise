@@ -542,7 +542,7 @@ fn main() {{
             ("Pending", b"j"),
             ("proposed.mp3", b"e"),
             ("Destination", b"\r\x1b[3~second.mp3\r"),
-            ("exists", b"\r\x1b[3~edited.mp3\r jjr"),
+            ("Batch 1/1", b" jjr"),
             ("Title", b"q"),
         ],
     );
@@ -553,14 +553,14 @@ fn main() {{
     assert_eq!(
         batch.operations[0].kind,
         OperationKind::RenameFile {
-            destination: "edited.mp3".into()
+            destination: "second.mp3".into()
         }
     );
     assert_eq!(batch.operations[0].review, ReviewStatus::Accepted);
     assert_eq!(batch.operations[1].review, ReviewStatus::Rejected);
     assert_eq!(std::fs::read(root.join("first.mp3")).unwrap(), audio);
     assert_eq!(std::fs::read(root.join("second.mp3")).unwrap(), audio);
-    assert!(!root.join("edited.mp3").exists());
+    assert!(!root.join("proposed.mp3").exists());
     drop(conn);
 
     let output = run_from_overview(
@@ -569,12 +569,12 @@ fn main() {{
         &[
             ("\x1b[?25l", b"\rvv"),
             ("Rejected", b"j"),
-            ("edited.mp3", b"e"),
+            ("second.mp3", b"e"),
             ("Destination", b"q"),
         ],
     );
     let screen = String::from_utf8_lossy(&output);
-    assert!(screen.contains("edited.mp3"), "{screen}");
+    assert!(screen.contains("second.mp3"), "{screen}");
 }
 
 #[cfg(target_os = "linux")]
