@@ -669,17 +669,10 @@ pub fn synchronize(
     metadata: &(impl tagwise_metadata::MetadataStore + Sync),
     event: impl FnMut(SyncEvent),
 ) -> Result<()> {
-    synchronize_with_mode(conn, library_id, metadata, SyncMode::Fast, event)
+    synchronize_cancellable(conn, library_id, metadata, 1, || false, event)
 }
 
-/// Select whether unchanged attributes are trusted or content is rehashed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SyncMode {
-    Fast,
-    VerifyContent,
-}
-
-/// Check the fast-scan attributes without changing the saved index.
+/// Check whether the saved index matches the library's file attributes.
 pub fn library_index_is_current(conn: &Connection, library: &RegisteredLibrary) -> Result<bool> {
     let root = Path::new(&library.root);
     let identity = root_identity(root)?;
@@ -726,21 +719,10 @@ pub fn library_index_is_current(conn: &Connection, library: &RegisteredLibrary) 
     Ok(root_identity(root)? == identity)
 }
 
-pub fn synchronize_with_mode(
-    conn: &mut Connection,
-    library_id: &str,
-    metadata: &(impl tagwise_metadata::MetadataStore + Sync),
-    mode: SyncMode,
-    event: impl FnMut(SyncEvent),
-) -> Result<()> {
-    synchronize_cancellable(conn, library_id, metadata, mode, 1, || false, event)
-}
-
 pub fn synchronize_cancellable(
     conn: &mut Connection,
     library_id: &str,
     metadata: &(impl tagwise_metadata::MetadataStore + Sync),
-    mode: SyncMode,
     concurrency: usize,
     cancelled: impl Fn() -> bool + Sync,
     mut event: impl FnMut(SyncEvent),
@@ -749,7 +731,6 @@ pub fn synchronize_cancellable(
         conn,
         library_id,
         metadata,
-        mode,
         concurrency,
         &cancelled,
         &mut event,
@@ -817,22 +798,17 @@ struct IndexedMetadata {
 fn read_scan_input(
     input: &ScanInput<'_>,
     metadata: &impl tagwise_metadata::MetadataStore,
-    mode: SyncMode,
     cancelled: &impl Fn() -> bool,
 ) -> Result<Option<IndexedMetadata>> {
     if cancelled() {
         return Err(DatabaseError::ScanCancelled);
     }
     let file = input.file;
-    if input.current_hash.is_some() && mode == SyncMode::Fast {
+    if input.current_hash.is_some() {
         ensure_unchanged(file, &std::fs::symlink_metadata(&file.path)?)?;
         return Ok(None);
     }
     let before = hash_file(&file.path)?;
-    if input.current_hash.as_ref() == Some(&before) {
-        ensure_unchanged(file, &std::fs::symlink_metadata(&file.path)?)?;
-        return Ok(None);
-    }
     if cancelled() {
         return Err(DatabaseError::ScanCancelled);
     }
@@ -864,7 +840,6 @@ fn synchronize_inner(
     conn: &mut Connection,
     library_id: &str,
     metadata: &(impl tagwise_metadata::MetadataStore + Sync),
-    mode: SyncMode,
     concurrency: usize,
     cancelled: &(impl Fn() -> bool + Sync),
     event: &mut impl FnMut(SyncEvent),
@@ -951,38 +926,37 @@ fn synchronize_inner(
             .map(|file| scan_input(&tx, root, library_id, file))
             .collect::<Result<Vec<_>>>()?;
         for input in &inputs {
-            if mode == SyncMode::VerifyContent || input.current_hash.is_none() {
+            if input.current_hash.is_none() {
                 event(SyncEvent::Reading(input.file.path.clone()));
             }
         }
-        let results = if inputs.len() == 1
-            || (mode == SyncMode::Fast && inputs.iter().all(|input| input.current_hash.is_some()))
-        {
-            inputs
-                .iter()
-                .map(|input| read_scan_input(input, metadata, mode, cancelled))
-                .collect::<Result<Vec<_>>>()?
-        } else {
-            use rayon::prelude::*;
-
-            let pool = match &readers {
-                Some(pool) => pool,
-                None => readers.insert(
-                    rayon::ThreadPoolBuilder::new()
-                        .num_threads(concurrency.clamp(1, 256).min(scan.files.len()))
-                        .thread_name(|index| format!("tagwise-scan-reader-{index}"))
-                        .build()
-                        .map_err(|error| DatabaseError::Invalid(error.to_string()))?,
-                ),
-            };
-            let results: Vec<_> = pool.install(|| {
+        let results =
+            if inputs.len() == 1 || inputs.iter().all(|input| input.current_hash.is_some()) {
                 inputs
-                    .par_iter()
-                    .map(|input| read_scan_input(input, metadata, mode, cancelled))
-                    .collect()
-            });
-            results.into_iter().collect::<Result<Vec<_>>>()?
-        };
+                    .iter()
+                    .map(|input| read_scan_input(input, metadata, cancelled))
+                    .collect::<Result<Vec<_>>>()?
+            } else {
+                use rayon::prelude::*;
+
+                let pool = match &readers {
+                    Some(pool) => pool,
+                    None => readers.insert(
+                        rayon::ThreadPoolBuilder::new()
+                            .num_threads(concurrency.clamp(1, 256).min(scan.files.len()))
+                            .thread_name(|index| format!("tagwise-scan-reader-{index}"))
+                            .build()
+                            .map_err(|error| DatabaseError::Invalid(error.to_string()))?,
+                    ),
+                };
+                let results: Vec<_> = pool.install(|| {
+                    inputs
+                        .par_iter()
+                        .map(|input| read_scan_input(input, metadata, cancelled))
+                        .collect()
+                });
+                results.into_iter().collect::<Result<Vec<_>>>()?
+            };
         for (input, result) in inputs.into_iter().zip(results) {
             let ScanInput {
                 path,
@@ -1023,7 +997,7 @@ fn synchronize_inner(
     }
     check_root()?;
     tx.commit()?;
-    tracing::info!(target: "tagwise::scan", library_id, ?mode, indexed, unchanged, missing, duration_ms = indexing.elapsed().as_secs_f64() * 1000.0, "indexing finished");
+    tracing::info!(target: "tagwise::scan", library_id, indexed, unchanged, missing, duration_ms = indexing.elapsed().as_secs_f64() * 1000.0, "indexing finished");
     event(SyncEvent::Finished {
         indexed,
         unchanged,

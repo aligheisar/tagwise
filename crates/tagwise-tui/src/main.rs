@@ -79,7 +79,7 @@ fn run() -> Result<()> {
         let mut overview = None;
         let mut scan = welcome
             .startup_library()
-            .map(|id| scan::Scan::start(plugins.database.clone(), id, preferences.scan_mode()));
+            .map(|id| scan::Scan::start(plugins.database.clone(), id));
         let mut scanned_library = None;
         let mut help = false;
         let mut search: Option<components::Search> = None;
@@ -484,7 +484,6 @@ fn run() -> Result<()> {
                             scan = Some(scan::Scan::start(
                                 plugins.database.clone(),
                                 library.id.clone(),
-                                preferences.scan_mode(),
                             ));
                         }
                     }
@@ -539,15 +538,13 @@ fn run() -> Result<()> {
                     }
                     welcome::Action::Scan => {
                         if let Some(library) = welcome.active_library() {
-                            let mode = preferences.scan_mode();
                             if opening_row
                                 && (scanned_library.as_ref() == Some(&library.id)
-                                    || (mode == tagwise_database::SyncMode::Fast
-                                        && tagwise_database::library_index_is_current(
-                                            &plugins.conn,
-                                            library,
-                                        )
-                                        .unwrap_or(false)))
+                                    || tagwise_database::library_index_is_current(
+                                        &plugins.conn,
+                                        library,
+                                    )
+                                    .unwrap_or(false))
                             {
                                 scan = None;
                                 scanned_library = None;
@@ -557,7 +554,6 @@ fn run() -> Result<()> {
                                 scan = Some(scan::Scan::start(
                                     plugins.database.clone(),
                                     library.id.clone(),
-                                    mode,
                                 ));
                             }
                         }

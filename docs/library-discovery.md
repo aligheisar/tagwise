@@ -35,15 +35,12 @@ same database connection. A panic or process interruption before commit rolls
 back the transaction. SQLite migration 3 adds hashes; older indexed rows gain
 hashes and snapshots when next synchronized.
 
-The default fast mode compares size and nanosecond modification time and skips
-metadata and content reads when both match. `synchronize_with_mode` with
-`SyncMode::VerifyContent` hashes even unchanged candidates, detecting changed
-content with preserved attributes. Changed and newly discovered files are
-hashed before and after the metadata read; a mismatch aborts synchronization.
-This costs two full reads of each changed file. A fast scan can miss a change
-that preserves both attributes; callers needing stronger detection must use
-verification mode. Neither mode creates an atomic filesystem snapshot or
-replaces the operation engine's immediate conflict checks. Concurrent directory
+A scan reuses indexed metadata when the file size and nanosecond modification
+time match and the index has a current content hash. A change that preserves
+both attributes can go undetected. The scanner hashes changed and newly
+discovered files before and after reading metadata and aborts if the hashes
+differ. The operation engine performs its own immediate conflict checks.
+Concurrent directory
 or symlink changes may still race traversal; callers should rescan if the
 library is being modified concurrently.
 
