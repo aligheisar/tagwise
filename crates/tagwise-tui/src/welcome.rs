@@ -232,7 +232,7 @@ impl Welcome {
         if self.removing {
             "Enter Remove library  ·  Esc Cancel"
         } else if self.input.is_some() {
-            "Tab Complete folder  ·  Ctrl+W Delete word  ·  Enter Scan  ·  Esc Cancel"
+            "Tab Complete folder  ·  Ctrl+Backspace/Ctrl+W Delete word  ·  Enter Scan  ·  Esc Cancel"
         } else {
             "↑↓ j/k Move  ·  Enter Open  ·  H History  ·  a/Tab Add folder  ·  dd/Delete Remove  ·  p Producers  ·  , Settings  ·  q Quit"
         }

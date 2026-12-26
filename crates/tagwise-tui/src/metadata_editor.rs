@@ -100,9 +100,9 @@ impl MetadataEditor {
 
     pub fn shortcuts(&self) -> &'static str {
         if matches!(self.input, Some((true, _))) {
-            "↑↓ Select field  ·  Tab Complete field  ·  Enter Confirm field  ·  Esc Cancel text"
+            "↑↓ Select field  ·  Tab Complete field  ·  Enter Confirm field  ·  Ctrl+Backspace/Ctrl+W Delete word  ·  Esc Cancel text"
         } else if self.input.is_some() {
-            "Enter Confirm text  ·  Ctrl+W Delete word  ·  Delete Clear text  ·  Esc Cancel text"
+            "Enter Confirm text  ·  Ctrl+Backspace/Ctrl+W Delete word  ·  Delete Clear text  ·  Esc Cancel text"
         } else if matches!(self.fields, Fields::Destination(_)) {
             "Enter Edit value  ·  u/R Undo/redo  ·  Esc Close"
         } else {
