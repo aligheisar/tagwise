@@ -1835,8 +1835,17 @@ fn rollback_preserves_external_changes_and_continues_independent_moves() {
     };
     execute_batch(&mut conn, &mut batch, "now").unwrap();
     fs::write(root.join("second-moved.mp3"), b"external edit").unwrap();
-    let undo =
-        tagwise_operations::rollback_batch(&mut conn, "moves", None, "undo", "later").unwrap();
+    let mut progress = Vec::new();
+    let undo = tagwise_operations::rollback_batch_with_progress(
+        &mut conn,
+        "moves",
+        None,
+        "undo",
+        "later",
+        |completed, total| progress.push((completed, total)),
+    )
+    .unwrap();
+    assert_eq!(progress, [(0, 2), (1, 2), (2, 2)]);
     assert_eq!(undo.status, BatchStatus::PartiallyApplied);
     assert_eq!(undo.operations[0].execution, ExecutionStatus::Conflict);
     assert_eq!(undo.operations[1].execution, ExecutionStatus::Applied);
