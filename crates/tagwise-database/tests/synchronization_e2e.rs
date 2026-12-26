@@ -132,56 +132,6 @@ fn changed_files_and_libraries_are_isolated_and_history_is_retained() {
 }
 
 #[test]
-fn verify_content_detects_same_size_same_time_replacement() {
-    use std::fs::{File, FileTimes};
-    use tagwise_database::{SyncMode, indexed_files, synchronize_with_mode};
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("song.mp3");
-    std::fs::write(
-        &path,
-        include_bytes!("../../tagwise-metadata/tests/fixtures/silence.mp3"),
-    )
-    .unwrap();
-    let mut conn = tagwise_database::open_in_memory().unwrap();
-    LibraryService::new(&mut conn)
-        .register("a", "A", tmp.path(), "now")
-        .unwrap();
-    synchronize(&mut conn, "a", &LoftyMetadata, |_| {}).unwrap();
-    let before = indexed_files(&conn, "a").unwrap().remove(0);
-    let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
-    let mut bytes = std::fs::read(&path).unwrap();
-    let last = bytes.len() - 1;
-    bytes[last] ^= 1;
-    std::fs::write(&path, bytes).unwrap();
-    File::options()
-        .write(true)
-        .open(&path)
-        .unwrap()
-        .set_times(FileTimes::new().set_modified(mtime))
-        .unwrap();
-    let mut events = Vec::new();
-    synchronize_with_mode(
-        &mut conn,
-        "a",
-        &LoftyMetadata,
-        SyncMode::VerifyContent,
-        |e| events.push(e),
-    )
-    .unwrap();
-    let after = indexed_files(&conn, "a").unwrap().remove(0);
-    assert_ne!(before.state.content_hash, after.state.content_hash);
-    assert_eq!(before.state.size, after.state.size);
-    assert_eq!(
-        before.state.modified_unix_nanos,
-        after.state.modified_unix_nanos
-    );
-    assert!(matches!(
-        events.last(),
-        Some(SyncEvent::Finished { indexed: 1, .. })
-    ));
-}
-
-#[test]
 fn interrupted_transaction_rolls_back_changes() {
     let tmp = tempfile::tempdir().unwrap();
     let fixture = include_bytes!("../../tagwise-metadata/tests/fixtures/silence.mp3");

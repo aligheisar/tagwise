@@ -388,7 +388,7 @@ fn adds_duplicate_producer_steps_from_an_empty_selection() {
             ("1. Alpha Producer", b"a"),
             ("Alpha Producer", b"\r"),
             ("2. Alpha Producer", b","),
-            ("Scan mode:", b"\x1b"),
+            ("Inspector:", b"\x1b"),
             ("2. Alpha Producer", b"q"),
         ],
     );
@@ -801,41 +801,28 @@ fn browses_history_and_rolls_back_one_operation_then_the_batch() {
 }
 
 #[test]
-fn saves_preferences_and_uses_them_after_restart() {
-    use std::fs::{File, FileTimes};
-    use tagwise_database::{LibraryService, indexed_files, synchronize};
+fn saves_inspector_preference_and_uses_it_after_restart() {
     let data = tempfile::tempdir().unwrap();
     let root = data.path().join("Music");
     std::fs::create_dir(&root).unwrap();
-    let audio = root.join("track.mp3");
-    let mut bytes = include_bytes!("../../tagwise-metadata/tests/fixtures/silence.mp3").to_vec();
-    std::fs::write(&audio, &bytes).unwrap();
-    let database = data.path().join("tagwise.sqlite3");
-    let mut conn = tagwise_database::open(&database).unwrap();
-    LibraryService::new(&mut conn)
+    std::fs::write(
+        root.join("track.mp3"),
+        include_bytes!("../../tagwise-metadata/tests/fixtures/silence.mp3"),
+    )
+    .unwrap();
+    let mut conn = tagwise_database::open(data.path().join("tagwise.sqlite3")).unwrap();
+    tagwise_database::LibraryService::new(&mut conn)
         .register("music", "Music", &root, "2026-01-01")
         .unwrap();
-    synchronize(&mut conn, "music", &tagwise_metadata::LoftyMetadata, |_| {}).unwrap();
-    let before = indexed_files(&conn, "music").unwrap().remove(0).state;
     drop(conn);
 
-    run_from_overview(data.path(), &root, &[("\x1b[?25l", b", j "), ("ff", b"q")]);
-    let mtime = std::fs::metadata(&audio).unwrap().modified().unwrap();
-    *bytes.last_mut().unwrap() ^= 1;
-    std::fs::write(&audio, &bytes).unwrap();
-    File::options()
-        .write(true)
-        .open(&audio)
-        .unwrap()
-        .set_times(FileTimes::new().set_modified(mtime))
-        .unwrap();
+    run_from_overview(
+        data.path(),
+        &root,
+        &[("\x1b[?25l", b","), ("Inspector:", b" "), ("ff", b"q")],
+    );
 
     let output = run_terminal_steps(data.path(), Some(&root), &[("complete", b"q")]);
     let screen = String::from_utf8_lossy(&output);
     assert!(!screen.contains("Inspector"), "{screen}");
-    let conn = tagwise_database::open(database).unwrap();
-    let after = indexed_files(&conn, "music").unwrap().remove(0).state;
-    assert_eq!(before.size, after.size);
-    assert_eq!(before.modified_unix_nanos, after.modified_unix_nanos);
-    assert_ne!(before.content_hash, after.content_hash);
 }

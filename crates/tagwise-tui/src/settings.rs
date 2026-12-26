@@ -3,7 +3,6 @@ use crossterm::event::KeyCode;
 use ratatui::text::Text;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use tagwise_database::SyncMode;
 
 pub fn read_limit(name: &str, default: usize, maximum: usize) -> Result<usize> {
     let Some(value) = std::env::var_os(name) else {
@@ -19,14 +18,12 @@ pub fn read_limit(name: &str, default: usize, maximum: usize) -> Result<usize> {
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Debug)]
 #[serde(default)]
 pub struct Preferences {
-    verify_content: bool,
     pub show_inspector: bool,
 }
 
 impl Default for Preferences {
     fn default() -> Self {
         Self {
-            verify_content: false,
             show_inspector: true,
         }
     }
@@ -48,14 +45,6 @@ impl Preferences {
             .unwrap_or_default())
     }
 
-    pub fn scan_mode(self) -> SyncMode {
-        if self.verify_content {
-            SyncMode::VerifyContent
-        } else {
-            SyncMode::Fast
-        }
-    }
-
     fn save(self, conn: &Connection) -> Result<()> {
         conn.execute(
             "INSERT INTO settings (key,value_json) VALUES ('tui_preferences',?1)
@@ -69,7 +58,6 @@ impl Preferences {
 pub struct Settings {
     current: Preferences,
     undo: crate::undo::Undo<Preferences>,
-    cursor: usize,
     message: Option<String>,
 }
 
@@ -78,43 +66,22 @@ impl Settings {
         Self {
             current: preferences,
             undo: crate::undo::Undo::default(),
-            cursor: 0,
             message,
         }
     }
 
     pub fn find(&mut self, query: &crate::components::SearchQuery) -> bool {
-        let found = query.find(self.cursor, 2, |index| {
-            query.matches(&[["Scan mode", "Inspector"][index]])
-        });
-        if let Some(index) = found {
-            self.cursor = index;
-        }
-        found.is_some()
+        query
+            .find(0, 1, |_| query.matches(&["Inspector"]))
+            .is_some()
     }
 
     pub fn key(&mut self, key: KeyCode, conn: &Connection, preferences: &mut Preferences) {
-        if let Some(position) = crate::list::edge(key, 2) {
-            self.cursor = position;
-            return;
-        }
         let direction = crate::undo::Direction::from_key(key);
         let mut next = self.current;
         match key {
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.cursor = 0;
-                return;
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                self.cursor = 1;
-                return;
-            }
             KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right => {
-                if self.cursor == 0 {
-                    next.verify_content = !next.verify_content;
-                } else {
-                    next.show_inspector = !next.show_inspector;
-                }
+                next.show_inspector = !next.show_inspector;
             }
             KeyCode::Char('d') => next = Preferences::default(),
             KeyCode::Char('u' | 'R') => {
@@ -142,26 +109,15 @@ impl Settings {
     }
 
     pub fn view(&self) -> Text<'static> {
-        let scan = if self.current.verify_content {
-            "Verify content"
-        } else {
-            "Fast"
-        };
         let inspector = if self.current.show_inspector {
             "On"
         } else {
             "Off"
         };
-        let marker = |index| if self.cursor == index { ">" } else { " " };
         let mut lines = vec![
-            format!("{} Scan mode: {scan}", marker(0)),
-            format!("{} Inspector: {inspector}", marker(1)),
+            format!("> Inspector: {inspector}"),
             String::new(),
-            if self.cursor == 0 {
-                "Fast trusts unchanged size and timestamps. Verify content also checks file contents."
-            } else {
-                "Show contextual details beside the workspace when space permits."
-            }.into(),
+            "Show contextual details beside the workspace when space permits.".into(),
         ];
         lines.extend(
             self.message
@@ -183,10 +139,7 @@ mod tests {
         assert_eq!(preferences, Preferences::default());
         let mut screen = Settings::new(preferences, None);
         screen.key(KeyCode::Enter, &conn, &mut preferences);
-        screen.key(KeyCode::Down, &conn, &mut preferences);
-        screen.key(KeyCode::Enter, &conn, &mut preferences);
 
-        assert_eq!(preferences.scan_mode(), SyncMode::VerifyContent);
         assert!(!preferences.show_inspector);
         assert_eq!(Preferences::load(&conn).unwrap(), preferences);
         let modified = preferences;

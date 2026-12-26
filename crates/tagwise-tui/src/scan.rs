@@ -8,7 +8,7 @@ use std::{
 };
 
 use ratatui::text::Text;
-use tagwise_database::{SyncEvent, SyncMode};
+use tagwise_database::SyncEvent;
 
 #[derive(Default)]
 struct Progress {
@@ -44,7 +44,7 @@ pub struct Scan {
 }
 
 impl Scan {
-    pub fn start(database: PathBuf, library: String, mode: SyncMode) -> Self {
+    pub fn start(database: PathBuf, library: String) -> Self {
         let progress = Arc::new(Mutex::new(Progress::default()));
         let shared = Arc::clone(&progress);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -66,7 +66,6 @@ impl Scan {
                         &mut conn,
                         &library,
                         &tagwise_metadata::LoftyMetadata,
-                        mode,
                         concurrency,
                         || requested.load(Ordering::Relaxed),
                         &mut |event| {
