@@ -637,7 +637,7 @@ fn confirms_and_applies_only_accepted_operations_and_reports_conflict() {
         &root,
         &[
             ("\x1b[?25l", b"\rvp"),
-            ("Confirm apply", b"\x1b"),
+            ("Confirm apply", b"n"),
             ("Switch", b"v"),
             ("Rejected", b"q"),
         ],
@@ -655,7 +655,7 @@ fn confirms_and_applies_only_accepted_operations_and_reports_conflict() {
         &root,
         &[
             ("\x1b[?25l", b"\rvp"),
-            ("Confirm apply", b"\r"),
+            ("Confirm apply", b"y"),
             ("issues", b"\r"),
             ("applied.mp3", b"H\rj"),
             ("exists", b"q"),
@@ -751,7 +751,7 @@ fn browses_history_and_rolls_back_one_operation_then_the_batch() {
         &root,
         &[
             ("\x1b[?25l", b"\rH\ru"),
-            ("rollback", b"\r"),
+            ("Confirm rollback", b"y"),
             ("new-first.mp3", b"q"),
         ],
     );
@@ -763,7 +763,7 @@ fn browses_history_and_rolls_back_one_operation_then_the_batch() {
         &root,
         &[
             ("\x1b[?25l", b"\rHj\rU"),
-            ("rollback", b"\r"),
+            ("Confirm rollback", b"y"),
             ("new-second.mp3", b"q"),
         ],
     );

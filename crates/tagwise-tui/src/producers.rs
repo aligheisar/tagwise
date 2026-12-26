@@ -75,6 +75,10 @@ impl Producers {
             || self.picker.is_some()
     }
 
+    pub fn confirming(&self) -> bool {
+        self.removing.is_some()
+    }
+
     pub fn typing(&self) -> bool {
         self.config.as_ref().is_some_and(Config::typing)
             || self.creation.as_ref().is_some_and(Config::typing)
@@ -173,7 +177,7 @@ impl Producers {
 
     pub fn edit_shortcuts(&self) -> &'static str {
         if self.removing.is_some() {
-            return "Enter Remove producer  ·  Esc Cancel";
+            return "y OK  ·  n No";
         }
         if let Some(form) = &self.creation {
             return if form.editing() {
@@ -466,6 +470,21 @@ impl Producers {
         self.cursor = next;
     }
 
+    pub fn confirmation(&self, theme: &crate::theme::Theme) -> Option<Text<'static>> {
+        if let Some(id) = &self.removing {
+            return Some(crate::components::confirmation(
+                format!(
+                    "Remove {} ({})?",
+                    self.registry.producers[id].metadata().title.escape_debug(),
+                    id.escape_debug()
+                ),
+                None,
+                theme,
+            ));
+        }
+        None
+    }
+
     pub fn view(&self, height: u16, theme: &crate::theme::Theme) -> Text<'static> {
         if self.creating.is_some() {
             return Text::from("Creating custom producer…");
@@ -479,17 +498,6 @@ impl Producers {
         let mut lines = Vec::new();
         if let Some(message) = &self.message {
             lines.push(message.escape_debug().to_string());
-        }
-        if let Some(id) = &self.removing {
-            return crate::components::confirmation(
-                format!(
-                    "Remove {} ({})?",
-                    self.registry.producers[id].metadata().title.escape_debug(),
-                    id.escape_debug()
-                ),
-                None,
-                theme,
-            );
         }
         if let Some(diagnostic) = self.registry.diagnostics.first() {
             lines.push(format!("{} unavailable", self.registry.diagnostics.len()));
