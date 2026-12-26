@@ -1,4 +1,4 @@
-use crate::components::{InputKind, TextInput};
+use crate::components::{Autocomplete, InputKind, TextInput};
 use std::{
     collections::HashMap,
     fs,
@@ -24,7 +24,9 @@ pub struct Welcome {
     selected: Option<String>,
     unavailable: HashMap<String, &'static str>,
     cursor: usize,
-    input: Option<TextInput>,
+    input: TextInput,
+    input_focused: bool,
+    autocomplete: Autocomplete,
     message: String,
     startup: Option<String>,
     removing: bool,
@@ -46,12 +48,15 @@ impl Welcome {
             selected: None,
             unavailable: HashMap::new(),
             cursor: 0,
-            input: None,
+            input: TextInput::new(String::new(), InputKind::Text),
+            input_focused: false,
+            autocomplete: Autocomplete::default(),
             message,
             startup,
             removing: false,
         };
         screen.reload(&service)?;
+        screen.input_focused = screen.libraries.is_empty();
         Ok(screen)
     }
 
@@ -106,7 +111,10 @@ impl Welcome {
                             .map_err(anyhow::Error::from)
                             .and_then(|_| self.reload(&service));
                         self.message = match result {
-                            Ok(()) => "Library removed".into(),
+                            Ok(()) => {
+                                self.input_focused = self.libraries.is_empty();
+                                "Library removed".into()
+                            }
                             Err(error) => format!("Could not remove library: {error}"),
                         };
                     }
@@ -115,38 +123,45 @@ impl Welcome {
             }
             return Action::Stay;
         }
-        if let Some(input) = &mut self.input {
+        if self.input_focused {
+            let input = &mut self.input;
             match key {
                 KeyCode::Esc => {
-                    self.input = None;
+                    *input = TextInput::new(String::new(), InputKind::Text);
+                    self.input_focused = false;
+                    self.autocomplete.reset();
                     self.message.clear();
                 }
-                KeyCode::Delete => {}
+                KeyCode::BackTab => self.input_focused = false,
+                KeyCode::Up | KeyCode::Down => {
+                    self.autocomplete
+                        .navigate(key, completions(input.value()).len(), false);
+                }
                 KeyCode::Tab => {
-                    if let Some(path) = completions(input.value()).first() {
-                        *input = TextInput::new(
-                            format!("{path}{}", std::path::MAIN_SEPARATOR),
-                            InputKind::Text,
-                        );
+                    if let Some(path) = self.autocomplete.selected(&completions(input.value())) {
+                        *input = completed_folder(path);
+                        self.autocomplete.reset();
+                    } else {
+                        self.input_focused = false;
                     }
                 }
                 KeyCode::Enter => {
-                    let typed = expand_home(input.value());
-                    let path = if typed.is_dir() || input.value().is_empty() {
-                        typed
-                    } else {
-                        match completions(input.value()).as_slice() {
-                            [only] => PathBuf::from(only),
-                            _ => typed,
-                        }
-                    };
+                    let typed = input.value();
+                    let mut path = expand_home(typed);
+                    if (typed.ends_with(['/', std::path::MAIN_SEPARATOR]) || !path.is_dir())
+                        && let Some(suggestion) = self.autocomplete.selected(&completions(typed))
+                    {
+                        path = PathBuf::from(suggestion);
+                    }
                     let result = service.open_folder(&path);
                     match result
                         .map_err(anyhow::Error::from)
                         .and_then(|_| self.reload(&service))
                     {
                         Ok(()) => {
-                            self.input = None;
+                            self.input = TextInput::new(String::new(), InputKind::Text);
+                            self.input_focused = false;
+                            self.autocomplete.reset();
                             self.message.clear();
                             return Action::Scan;
                         }
@@ -155,6 +170,7 @@ impl Welcome {
                 }
                 _ => {
                     input.key(key);
+                    self.autocomplete.reset();
                 }
             }
             return Action::Stay;
@@ -174,7 +190,7 @@ impl Welcome {
                 }
             }
             KeyCode::Tab | KeyCode::Char('a') => {
-                self.input = Some(TextInput::new(String::new(), InputKind::Text));
+                self.input_focused = true;
                 self.message.clear();
             }
 
@@ -232,21 +248,66 @@ impl Welcome {
     }
 
     pub fn typing(&self) -> bool {
-        self.input.is_some()
+        self.input_focused
     }
 
     pub fn editing(&self) -> bool {
-        self.input.is_some() || self.removing
+        self.input_focused || self.removing
     }
 
     pub fn shortcuts(&self) -> &'static str {
         if self.removing {
             "Enter Remove library  ·  Esc Cancel"
-        } else if self.input.is_some() {
-            "Tab Complete folder  ·  Ctrl+Backspace/Ctrl+W Delete word  ·  Enter Scan  ·  Esc Cancel"
+        } else if self.input_focused {
+            "↑↓/Ctrl+N/P Suggestions  ·  Tab Complete  ·  Enter Scan  ·  Shift+Tab Browse  ·  Esc Cancel"
         } else {
             "↑↓ j/k Move  ·  Enter Open  ·  H History  ·  a/Tab Add folder  ·  dd/Delete Remove  ·  p Producers  ·  , Settings  ·  q Quit"
         }
+    }
+
+    pub fn add_view(&self, height: u16, theme: &crate::theme::Theme) -> Text<'static> {
+        let mut field = vec![Span::styled("Folder path  ", theme.muted)];
+        if self.input.value().is_empty() {
+            if self.input_focused {
+                field.extend(self.input.spans(theme));
+            } else {
+                field.push(Span::raw(" "));
+            }
+            field.push(Span::styled(
+                "~/Music",
+                theme.muted.add_modifier(ratatui::style::Modifier::DIM),
+            ));
+        } else if self.input_focused {
+            field.extend(self.input.spans(theme));
+        } else {
+            field.push(Span::raw(self.input.value().escape_debug().to_string()));
+        }
+        let mut lines = vec![Line::from(field)];
+        if self.input_focused {
+            let paths = completions(self.input.value());
+            let reserved = 1 + usize::from(!self.message.is_empty());
+            let available = usize::from(height).saturating_sub(reserved);
+            if !paths.is_empty() && available >= 2 {
+                lines.push(Line::styled("  Folder suggestions", theme.muted));
+                lines.extend(self.autocomplete.rows(
+                    &paths,
+                    (available - 1).min(4),
+                    1,
+                    theme,
+                    |path| {
+                        let name = Path::new(path)
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or(path);
+                        Span::styled(format!("{}/", name.escape_debug()), theme.folder)
+                    },
+                ));
+            }
+        }
+        if self.input_focused && !self.message.is_empty() {
+            lines.push(crate::components::Status::Muted.line(self.message.clone(), theme));
+        }
+        Text::from(lines)
     }
 
     pub fn view(&self, height: u16, theme: &crate::theme::Theme) -> Text<'static> {
@@ -254,29 +315,7 @@ impl Welcome {
             return crate::components::confirmation(self.message.clone(), None, theme);
         }
         let mut lines = Vec::new();
-        if let Some(input) = &self.input {
-            lines.push(Line::from_iter(
-                std::iter::once(Span::styled("Library folder: ", theme.accent))
-                    .chain(input.spans(theme)),
-            ));
-            lines.extend(
-                completions(input.value())
-                    .into_iter()
-                    .take(4)
-                    .enumerate()
-                    .map(|(index, path)| {
-                        Line::styled(
-                            format!(
-                                "{} {}",
-                                if index == 0 { "Tab →" } else { "     " },
-                                path.escape_debug()
-                            ),
-                            theme.muted,
-                        )
-                    }),
-            );
-        }
-        if !self.message.is_empty() {
+        if !self.input_focused && !self.message.is_empty() {
             lines.push(crate::components::Status::Muted.line(self.message.clone(), theme));
         }
         if self.libraries.is_empty() {
@@ -292,7 +331,7 @@ impl Welcome {
                 lines.push(
                     theme.list_row(
                         0,
-                        index == self.cursor,
+                        index == self.cursor && !self.input_focused,
                         [
                             Span::raw(library.name.escape_debug().to_string()),
                             Span::styled(active, theme.success),
@@ -309,6 +348,13 @@ impl Welcome {
         }
         Text::from(lines)
     }
+}
+
+fn completed_folder(path: &str) -> TextInput {
+    TextInput::new(
+        format!("{path}{}", std::path::MAIN_SEPARATOR),
+        InputKind::Text,
+    )
 }
 
 fn folder_status(library: &RegisteredLibrary) -> Option<&'static str> {
@@ -333,9 +379,11 @@ fn expand_home(input: &str) -> PathBuf {
 }
 
 fn completions(input: &str) -> Vec<String> {
+    if input.is_empty() {
+        return Vec::new();
+    }
     let path = expand_home(input);
-    let at_directory =
-        input.is_empty() || input == "~" || input.ends_with(['/', std::path::MAIN_SEPARATOR]);
+    let at_directory = input == "~" || input.ends_with(['/', std::path::MAIN_SEPARATOR]);
     let (parent, prefix) = if at_directory {
         (path.as_path(), "")
     } else {
@@ -410,16 +458,20 @@ mod tests {
                 .to_string(),
             "No libraries registered"
         );
+        assert!(screen.typing());
         screen.key(KeyCode::Down, &mut conn);
         screen.key(KeyCode::Enter, &mut conn);
         assert!(screen.selected.is_none());
 
-        screen.key(KeyCode::Tab, &mut conn);
-        screen.key(KeyCode::Enter, &mut conn);
-        assert_eq!(screen.input.as_ref().map(TextInput::value), Some(""));
+        assert_eq!(screen.input.value(), "");
         assert!(screen.message.contains("Could not open folder"));
         assert!(matches!(screen.key(KeyCode::Esc, &mut conn), Action::Stay));
-        assert!(screen.input.is_none());
+        assert!(!screen.typing());
+        assert!(
+            screen.add_view(10, &crate::theme::Theme::default()).lines[0]
+                .to_string()
+                .contains("Folder path")
+        );
         assert!(screen.message.is_empty());
         assert!(matches!(screen.key(KeyCode::Esc, &mut conn), Action::Quit));
     }
