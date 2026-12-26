@@ -187,6 +187,41 @@ fn run() -> Result<()> {
                 }
                 continue;
             }
+            if history.as_ref().is_some_and(history::History::confirming)
+                || apply.as_ref().is_some_and(apply::Apply::confirming)
+                || producers
+                    .as_ref()
+                    .is_some_and(producers::Producers::confirming)
+                || welcome.confirming()
+            {
+                if key.kind != KeyEventKind::Press
+                    || key.modifiers.intersects(
+                        crossterm::event::KeyModifiers::CONTROL
+                            | crossterm::event::KeyModifiers::ALT,
+                    )
+                {
+                    continue;
+                }
+                let code = match key.code {
+                    KeyCode::Char('y' | 'Y') | KeyCode::Enter => KeyCode::Enter,
+                    KeyCode::Char('n' | 'N') | KeyCode::Esc => KeyCode::Esc,
+                    _ => continue,
+                };
+                if let Some(screen) = history.as_mut().filter(|screen| screen.confirming()) {
+                    screen.key(code, &plugins.conn, &plugins.database);
+                } else if let Some(screen) = apply.as_mut().filter(|screen| screen.confirming()) {
+                    match code {
+                        KeyCode::Enter => screen.start(plugins.database.clone()),
+                        _ => apply = None,
+                    }
+                } else if let Some(screen) = producers.as_mut().filter(|screen| screen.confirming())
+                {
+                    screen.edit(code, &mut plugins);
+                } else {
+                    welcome.key(code, &mut plugins.conn);
+                }
+                continue;
+            }
             let mut find = |query: &components::SearchQuery| {
                 if let Some(screen) = &mut settings {
                     screen.find(query)
@@ -325,10 +360,7 @@ fn run() -> Result<()> {
                     KeyCode::Esc => settings = None,
                     _ => screen.key(key.code, &plugins.conn, &mut preferences),
                 }
-            } else if key.code == KeyCode::Char(',')
-                && can_navigate
-                && !history.as_ref().is_some_and(history::History::confirming)
-            {
+            } else if key.code == KeyCode::Char(',') && can_navigate {
                 scan = None;
                 settings = Some(settings::Settings::new(
                     preferences,
@@ -345,13 +377,7 @@ fn run() -> Result<()> {
                     }
                 }
             } else if let Some(screen) = &mut apply {
-                if screen.confirming() {
-                    match key.code {
-                        KeyCode::Enter => screen.start(plugins.database.clone()),
-                        KeyCode::Esc => apply = None,
-                        _ => {}
-                    }
-                } else if !screen.running() {
+                if !screen.running() {
                     match key.code {
                         KeyCode::Char('q') => break,
                         KeyCode::Char('G') | KeyCode::Home | KeyCode::End => screen.jump(key.code),
