@@ -645,3 +645,159 @@ fn id3_leading_zero_track_and_disc_numbers_survive_unrelated_edit() {
     }
     assert_eq!(after.tags["composer"], ["TagWise E2E"]);
 }
+
+#[test]
+fn expanded_fields_can_be_set_and_removed() {
+    for ext in ["mp3", "flac", "m4a", "mp4"] {
+        let common = [
+            ("release_type", "album"),
+            ("bpm", if ext == "flac" { "128.5" } else { "128" }),
+            ("initial_key", "Am"),
+            ("mood", "Calm"),
+            ("grouping", "Group"),
+            ("track_subtitle", "Subtitle"),
+            ("disc_subtitle", "Disc"),
+            ("conductor", "Conductor"),
+            ("lyricist", "Lyricist"),
+            ("producer", "Producer"),
+            ("engineer", "Engineer"),
+            ("remixer", "Remixer"),
+            ("label", "Label"),
+            ("release_date", "2025-03-01"),
+            ("original_release_date", "2024-02-01"),
+            ("release_country", "US"),
+            ("isrc", "USABC2400001"),
+            ("barcode", "123456789012"),
+            ("catalog_number", "ABC123"),
+            ("language", "eng"),
+            ("compilation", "1"),
+        ];
+        let specific: &[(&str, &str)] = match ext {
+            "mp3" => &[
+                ("artist_url", "https://example.com/artist"),
+                ("publisher_url", "https://example.com/publisher"),
+                ("original_filename", "original.mp3"),
+                ("tagging_time", "2025-03-01"),
+                ("radio_station_name", "Station"),
+                ("radio_station_owner", "Owner"),
+                ("rating", "user@example.com|3|42"),
+                (
+                    "synchronized_lyrics",
+                    r#"{"language":"eng","description":"","unit":"milliseconds","lines":[[100,"First"],[250,"Second"]]}"#,
+                ),
+            ],
+            "flac" => &[
+                ("performer", "Performer"),
+                ("arranger", "Arranger"),
+                ("publisher", "Publisher"),
+                ("description", "Description"),
+                ("license", "License"),
+                ("r128_track_gain", "-128"),
+                ("r128_album_gain", "-256"),
+            ],
+            _ => &[
+                ("podcast", "1"),
+                ("podcast_description", "Description"),
+                ("podcast_category", "Music"),
+                ("podcast_url", "https://example.com/feed"),
+                ("podcast_episode_id", "episode-1"),
+                ("podcast_keywords", "Music"),
+                ("parental_advisory", "1"),
+            ],
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut failures = Vec::new();
+        for &(field, value) in common.iter().chain(specific) {
+            let dest = dir.path().join(format!("{field}.{ext}"));
+            let removed = dir.path().join(format!("{field}-removed.{ext}"));
+            let result = LoftyMetadata.write_copy(
+                Path::new(&fixture(ext)),
+                &dest,
+                &MetadataEdit {
+                    tags: vec![set(field, &[value])],
+                    ..Default::default()
+                },
+            );
+            if let Err(error) = result {
+                failures.push(format!("{field}: {error}"));
+                continue;
+            }
+            assert_eq!(
+                LoftyMetadata.read(&dest).unwrap().tags[field],
+                [value],
+                "{ext} {field}"
+            );
+            LoftyMetadata
+                .write_copy(
+                    &dest,
+                    &removed,
+                    &MetadataEdit {
+                        tags: vec![TagEdit::Remove {
+                            field: field.into(),
+                        }],
+                        ..Default::default()
+                    },
+                )
+                .unwrap_or_else(|error| panic!("{ext} removing {field}: {error}"));
+            assert!(
+                !LoftyMetadata
+                    .read(&removed)
+                    .unwrap()
+                    .tags
+                    .contains_key(field)
+            );
+        }
+        assert!(failures.is_empty(), "{ext}: {failures:#?}");
+    }
+}
+
+#[test]
+fn synchronized_lyrics_are_independent_of_plain_lyrics_and_reject_invalid_timings() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first.mp3");
+    let second = dir.path().join("second.mp3");
+    let invalid = dir.path().join("invalid.mp3");
+    let english =
+        r#"{"language":"eng","description":"","unit":"milliseconds","lines":[[100,"First"]]}"#;
+    let french =
+        r#"{"language":"fra","description":"","unit":"mpeg_frames","lines":[[50,"Premier"]]}"#;
+    let backwards = r#"{"language":"eng","description":"","unit":"milliseconds","lines":[[100,"First"],[50,"Second"]]}"#;
+
+    LoftyMetadata
+        .write_copy(
+            Path::new(&fixture("mp3")),
+            &first,
+            &MetadataEdit {
+                tags: vec![
+                    set("synchronized_lyrics", &[english, french]),
+                    set("lyrics", &["Plain lyrics"]),
+                ],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    LoftyMetadata
+        .write_copy(
+            &first,
+            &second,
+            &MetadataEdit {
+                tags: vec![set("lyrics", &["Revised plain lyrics"])],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let tags = LoftyMetadata.read(&second).unwrap().tags;
+    assert_eq!(tags["synchronized_lyrics"], [english, french]);
+    assert_eq!(tags["lyrics"], ["Revised plain lyrics"]);
+
+    let result = LoftyMetadata.write_copy(
+        &second,
+        &invalid,
+        &MetadataEdit {
+            tags: vec![set("synchronized_lyrics", &[backwards])],
+            ..Default::default()
+        },
+    );
+    assert!(matches!(result, Err(MetadataError::InvalidEdit(_))));
+    assert!(!invalid.exists());
+}
