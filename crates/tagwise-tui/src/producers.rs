@@ -183,11 +183,11 @@ impl Producers {
             return if form.editing() {
                 form.shortcuts()
             } else {
-                "↑↓ j/k Move  ·  Enter Edit  ·  s Create  ·  Esc Cancel"
+                "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  Enter Edit  ·  s Create  ·  Esc Cancel"
             };
         }
         if self.picker.is_some() {
-            return "↑↓ j/k Move  ·  Enter Add  ·  n Create  ·  dd/Delete Remove  ·  Esc Back";
+            return "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  Enter Add  ·  n Create  ·  dd/Delete Remove  ·  Esc Back";
         }
         self.config.as_ref().map_or("", Config::shortcuts)
     }

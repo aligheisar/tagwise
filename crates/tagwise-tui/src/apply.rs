@@ -157,7 +157,7 @@ impl Apply {
         } else if self.running() {
             "Applying accepted operations…"
         } else {
-            "↑↓ j/k Scroll issues  ·  Enter/Esc Overview  ·  q Quit"
+            "↑↓ j/k Scroll issues  ·  Home/gg and End/G First/last issue  ·  Enter/Esc Overview  ·  q Quit"
         }
     }
 

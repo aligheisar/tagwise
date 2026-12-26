@@ -124,12 +124,6 @@ pub fn update_branch(
     match key {
         KeyCode::Left => collapsed.insert(path.to_owned()),
         KeyCode::Right => collapsed.remove(path),
-        KeyCode::Enter => {
-            if !collapsed.remove(path) {
-                collapsed.insert(path.to_owned());
-            }
-            true
-        }
         _ => false,
     }
 }

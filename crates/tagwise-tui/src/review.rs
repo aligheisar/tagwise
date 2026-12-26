@@ -232,13 +232,17 @@ impl Review {
         } else if let Some(editor) = &self.metadata_editor {
             editor.shortcuts()
         } else {
-            "j/k Move  ·  h/l Collapse/expand  ·  Space Accept/reset  ·  a/r Accept/reject  ·  A/D Accept/reject all  ·  u/R Undo/redo  ·  e Edit  ·  p Apply  ·  [/] Switch batch  ·  v All proposals/effects  ·  PgUp/PgDn Details  ·  , Settings  ·  Esc Back"
+            "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  Space Accept/reset  ·  a/r Accept/reject  ·  A/R Accept/reject all  ·  u/D Undo/redo  ·  e Edit  ·  p Apply  ·  [/] Switch batch  ·  v All proposals/effects  ·  PgUp/PgDn Details  ·  Esc/b Back  ·  q Quit"
         }
     }
 
     pub fn key(&mut self, key: KeyCode, conn: &mut Connection) {
         if !self.typing()
-            && let Some(direction) = Direction::from_key(key)
+            && let Some(direction) = (match key {
+                KeyCode::Char('u') => Some(Direction::Undo),
+                KeyCode::Char('D') => Some(Direction::Redo),
+                _ => None,
+            })
         {
             self.message = self
                 .restore_review(conn, direction)
@@ -299,7 +303,7 @@ impl Review {
             return;
         }
         match key {
-            KeyCode::Left | KeyCode::Right | KeyCode::Enter => self.tree_key(key),
+            KeyCode::Left | KeyCode::Right => self.tree_key(key),
             KeyCode::Up | KeyCode::Char('k') => {
                 self.cursor = self.cursor.saturating_sub(1);
                 self.details_scroll.set(0);
@@ -331,11 +335,11 @@ impl Review {
                     self.message = Some("Artwork changes are no longer supported".into());
                 }
             }
-            KeyCode::Char(' ' | 'a' | 'r' | 'A' | 'D') => {
-                let indices = self.scope(matches!(key, KeyCode::Char('A' | 'D')));
+            KeyCode::Char(' ' | 'a' | 'r' | 'A' | 'R') => {
+                let indices = self.scope(matches!(key, KeyCode::Char('A' | 'R')));
                 let Some(batch) = &self.batch else { return };
                 let status = match key {
-                    KeyCode::Char('r' | 'D') => ReviewStatus::Rejected,
+                    KeyCode::Char('r' | 'R') => ReviewStatus::Rejected,
                     KeyCode::Char(' ')
                         if indices.iter().all(|index| {
                             batch.operations[*index].review == ReviewStatus::Accepted
@@ -349,7 +353,7 @@ impl Review {
                     conn,
                     &indices,
                     status,
-                    matches!(key, KeyCode::Char('A' | 'D')),
+                    matches!(key, KeyCode::Char('A' | 'R')),
                 );
                 if result.is_ok() && !indices.is_empty() {
                     self.advance_after_review(key);
@@ -1665,15 +1669,15 @@ mod tests {
         assert_eq!(stored(&conn).kind, edited);
         review.key(KeyCode::Char('u'), &mut conn);
         assert_eq!(stored(&conn).kind, kind);
-        review.key(KeyCode::Char('R'), &mut conn);
+        review.key(KeyCode::Char('D'), &mut conn);
         assert_eq!(stored(&conn).kind, edited);
         review.key(KeyCode::Esc, &mut conn);
 
-        review.key(KeyCode::Char('D'), &mut conn);
+        review.key(KeyCode::Char('R'), &mut conn);
         assert_eq!(stored(&conn).review, ReviewStatus::Rejected);
         review.key(KeyCode::Char('u'), &mut conn);
         assert_eq!(stored(&conn).review, ReviewStatus::Pending);
-        review.key(KeyCode::Char('R'), &mut conn);
+        review.key(KeyCode::Char('D'), &mut conn);
         assert_eq!(stored(&conn).review, ReviewStatus::Rejected);
     }
 

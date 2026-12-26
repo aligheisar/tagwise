@@ -81,7 +81,7 @@ fn run() -> Result<()> {
             .startup_library()
             .map(|id| scan::Scan::start(plugins.database.clone(), id, preferences.scan_mode()));
         let mut scanned_library = None;
-        let mut help = false;
+        let mut help: Option<u16> = None;
         let mut search: Option<components::Search> = None;
         let mut last_find = None;
         let mut last_scope = None;
@@ -144,7 +144,7 @@ fn run() -> Result<()> {
                 history: history.as_ref(),
                 settings: settings.as_ref(),
                 show_inspector: preferences.show_inspector,
-                help,
+                help: help.as_mut(),
                 search: search.as_ref(),
                 last_find: None,
             };
@@ -181,10 +181,18 @@ fn run() -> Result<()> {
             if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
                 continue;
             }
-            if help {
-                if matches!(key.code, KeyCode::Esc | KeyCode::Char('?')) {
-                    help = false;
+            if let Some(scroll) = &mut help {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('?') | KeyCode::F(1) => help = None,
+                    KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+                    KeyCode::Down | KeyCode::Char('j') => *scroll = scroll.saturating_add(1),
+                    _ => {}
                 }
+                continue;
+            }
+            if key.code == KeyCode::F(1) {
+                shortcuts.clear();
+                help = Some(0);
                 continue;
             }
             if history.as_ref().is_some_and(history::History::confirming)
@@ -287,7 +295,7 @@ fn run() -> Result<()> {
                     .is_some_and(producers::Producers::editing)
             {
                 shortcuts.clear();
-                help = true;
+                help = Some(0);
                 continue;
             }
             let (typing, remove) = if settings.is_some() || history.is_some() || apply.is_some() {
