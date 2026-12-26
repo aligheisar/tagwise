@@ -15,16 +15,47 @@ pub fn read_limit(name: &str, default: usize, maximum: usize) -> Result<usize> {
         .ok_or_else(|| anyhow::anyhow!("{name} must be an integer between 1 and {maximum}"))
 }
 
+#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryLayout {
+    #[default]
+    Flat,
+    Grouped,
+    Tree,
+}
+
+impl HistoryLayout {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Flat => "Flat",
+            Self::Grouped => "Grouped",
+            Self::Tree => "Tree",
+        }
+    }
+
+    fn cycle(self, backwards: bool) -> Self {
+        match (self, backwards) {
+            (Self::Flat, false) | (Self::Tree, true) => Self::Grouped,
+            (Self::Grouped, false) | (Self::Flat, true) => Self::Tree,
+            (Self::Tree, false) | (Self::Grouped, true) => Self::Flat,
+        }
+    }
+}
+
+const SETTINGS: [&str; 2] = ["Inspector", "History layout"];
+
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Debug)]
 #[serde(default)]
 pub struct Preferences {
     pub show_inspector: bool,
+    pub history_layout: HistoryLayout,
 }
 
 impl Default for Preferences {
     fn default() -> Self {
         Self {
             show_inspector: true,
+            history_layout: HistoryLayout::default(),
         }
     }
 }
@@ -57,6 +88,7 @@ impl Preferences {
 
 pub struct Settings {
     current: Preferences,
+    cursor: usize,
     undo: crate::undo::Undo<Preferences>,
     message: Option<String>,
 }
@@ -65,23 +97,37 @@ impl Settings {
     pub fn new(preferences: Preferences, message: Option<String>) -> Self {
         Self {
             current: preferences,
+            cursor: 0,
             undo: crate::undo::Undo::default(),
             message,
         }
     }
 
     pub fn find(&mut self, query: &crate::components::SearchQuery) -> bool {
-        query
-            .find(0, 1, |_| query.matches(&["Inspector"]))
-            .is_some()
+        let Some(index) = query.find(self.cursor, SETTINGS.len(), |index| {
+            query.matches(&[SETTINGS[index]])
+        }) else {
+            return false;
+        };
+        self.cursor = index;
+        true
     }
 
     pub fn key(&mut self, key: KeyCode, conn: &Connection, preferences: &mut Preferences) {
+        if let Some(cursor) = crate::list::navigate(self.cursor, key, SETTINGS.len()) {
+            self.cursor = cursor;
+            return;
+        }
+
         let direction = crate::undo::Direction::from_key(key);
         let mut next = self.current;
         match key {
             KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right => {
-                next.show_inspector = !next.show_inspector;
+                if self.cursor == 0 {
+                    next.show_inspector = !next.show_inspector;
+                } else {
+                    next.history_layout = next.history_layout.cycle(key == KeyCode::Left);
+                }
             }
             KeyCode::Char('d') => next = Preferences::default(),
             KeyCode::Char('u' | 'R') => {
@@ -115,9 +161,20 @@ impl Settings {
             "Off"
         };
         let mut lines = vec![
-            format!("> Inspector: {inspector}"),
+            format!("{} {}: {inspector}", self.marker(0), SETTINGS[0]),
+            format!(
+                "{} {}: {}",
+                self.marker(1),
+                SETTINGS[1],
+                self.current.history_layout.label()
+            ),
             String::new(),
-            "Show contextual details beside the workspace when space permits.".into(),
+            if self.cursor == 0 {
+                "Show contextual details beside the workspace when space permits."
+            } else {
+                "Grouped places rollbacks below their source. Tree also indents them."
+            }
+            .into(),
         ];
         lines.extend(
             self.message
@@ -126,11 +183,35 @@ impl Settings {
         );
         Text::from(lines.join("\n"))
     }
+
+    fn marker(&self, index: usize) -> &'static str {
+        if self.cursor == index { ">" } else { " " }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_layout_defaults_to_flat_for_existing_preferences_and_persists_changes() {
+        let conn = tagwise_database::open_in_memory().unwrap();
+        conn.execute(
+            "INSERT INTO settings (key,value_json) VALUES ('tui_preferences',?1)",
+            [r#"{"show_inspector":false}"#],
+        )
+        .unwrap();
+        let mut preferences = Preferences::load(&conn).unwrap();
+        assert_eq!(preferences.history_layout, HistoryLayout::Flat);
+        let mut screen = Settings::new(preferences, None);
+        screen.key(KeyCode::Down, &conn, &mut preferences);
+        screen.key(KeyCode::Right, &conn, &mut preferences);
+        assert_eq!(preferences.history_layout, HistoryLayout::Grouped);
+        screen.key(KeyCode::Right, &conn, &mut preferences);
+        assert_eq!(preferences.history_layout, HistoryLayout::Tree);
+        assert!(!preferences.show_inspector);
+        assert_eq!(Preferences::load(&conn).unwrap(), preferences);
+    }
 
     #[test]
     fn changes_take_effect_immediately_and_defaults_can_be_restored() {

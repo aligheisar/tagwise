@@ -340,7 +340,11 @@ fn run() -> Result<()> {
                     }
                     KeyCode::Char('4') => {
                         history = welcome.active_library().map(|library| {
-                            history::History::open(&plugins.conn, library.id.clone())
+                            history::History::open(
+                                &plugins.conn,
+                                library.id.clone(),
+                                preferences.history_layout,
+                            )
                         });
                     }
                     KeyCode::Char('5') => {
@@ -359,7 +363,12 @@ fn run() -> Result<()> {
                 match key.code {
                     KeyCode::Char('q') => break,
                     KeyCode::Esc => settings = None,
-                    _ => screen.key(key.code, &plugins.conn, &mut preferences),
+                    _ => {
+                        screen.key(key.code, &plugins.conn, &mut preferences);
+                        if let Some(history) = &mut history {
+                            history.set_layout(preferences.history_layout);
+                        }
+                    }
                 }
             } else if key.code == KeyCode::Char(',') && can_navigate {
                 scan = None;
@@ -470,8 +479,11 @@ fn run() -> Result<()> {
                     KeyCode::Char('H') => {
                         scan = None;
                         if let Some(library) = welcome.active_library() {
-                            history =
-                                Some(history::History::open(&plugins.conn, library.id.clone()));
+                            history = Some(history::History::open(
+                                &plugins.conn,
+                                library.id.clone(),
+                                preferences.history_layout,
+                            ));
                         }
                     }
                     KeyCode::Char('v') => {
@@ -537,7 +549,11 @@ fn run() -> Result<()> {
                     }
                     welcome::Action::History(id) => {
                         scan = None;
-                        history = Some(history::History::open(&plugins.conn, id));
+                        history = Some(history::History::open(
+                            &plugins.conn,
+                            id,
+                            preferences.history_layout,
+                        ));
                     }
                     welcome::Action::Scan => {
                         if let Some(library) = welcome.active_library() {
