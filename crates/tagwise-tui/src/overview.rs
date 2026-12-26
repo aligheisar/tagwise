@@ -113,7 +113,7 @@ impl Overview {
             _ => {}
         }
         let key = tree::navigation_key(key);
-        if matches!(key, KeyCode::Left | KeyCode::Right | KeyCode::Enter)
+        if matches!(key, KeyCode::Left | KeyCode::Right)
             && let Some((_, row)) = self.rows.get(self.cursor)
         {
             if let Row::Folder(path) = row

@@ -68,11 +68,11 @@ impl Config {
 
     pub fn shortcuts(&self) -> &'static str {
         if self.choices.is_some() {
-            "↑↓ j/k Move  ·  Space Toggle  ·  Enter Confirm  ·  Esc Cancel edit"
+            "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  Space Toggle  ·  Enter Confirm  ·  Esc Cancel edit"
         } else if self.editing() {
             "Enter Set value  ·  Ctrl+Backspace/Ctrl+W Delete word  ·  Delete Clear text  ·  Esc Cancel edit"
         } else {
-            "↑↓ j/k Move  ·  Enter/Space Edit  ·  ←/→ Cycle  ·  d Reset  ·  u/R Undo/redo  ·  Esc Back"
+            "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  Enter/Space Edit  ·  ←/→ Cycle  ·  d Reset  ·  u/R Undo/redo  ·  Esc Back"
         }
     }
 

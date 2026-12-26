@@ -7,7 +7,7 @@ use ratatui::{
 
 use crate::{
     apply::Apply,
-    components::{self, Search, SearchQuery, Shortcuts},
+    components::{self, Search, SearchQuery},
     history::History,
     overview::Overview,
     producers::Producers,
@@ -29,7 +29,7 @@ pub struct Workspace<'a> {
     pub history: Option<&'a History>,
     pub settings: Option<&'a Settings>,
     pub show_inspector: bool,
-    pub help: bool,
+    pub help: Option<&'a mut u16>,
     pub search: Option<&'a Search>,
     pub last_find: Option<&'a SearchQuery>,
 }
@@ -73,7 +73,6 @@ impl Workspace<'_> {
 }
 
 pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
-    let searchable = workspace.searchable();
     let Workspace {
         theme,
         welcome,
@@ -108,8 +107,10 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         |library| library.name.escape_debug().to_string(),
     );
     let rail_visible = area.width >= 70;
-    let shortcuts = if settings.is_some() {
-        "↑↓ j/k Move  ·  Enter/Space Change  ·  d Defaults  ·  u/R Undo/redo  ·  Esc Back"
+    let shortcuts = if search.is_some() {
+        "Enter Jump to match  ·  Esc Cancel search"
+    } else if settings.is_some() {
+        "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  Enter/Space/←/→ Change  ·  d Defaults  ·  u/R Undo/redo  ·  Esc Back"
     } else if let Some(history) = history {
         history.shortcuts()
     } else if let Some(apply) = apply {
@@ -122,59 +123,50 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         } else if producers.editing() {
             producers.edit_shortcuts()
         } else {
-            "↑↓ j/k Move  ·  J/K Reorder  ·  a Add producer  ·  Enter Configure  ·  x Run steps  ·  X Run selected  ·  n Create custom  ·  dd/Delete Remove step  ·  u/R Undo/redo  ·  r Refresh  ·  , Settings  ·  Esc/b Back  ·  q Quit"
+            "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  J/K Reorder  ·  a Add producer  ·  Enter Configure  ·  x Run steps  ·  X Run selected  ·  n Create custom  ·  dd/Delete Remove step  ·  u/R Undo/redo  ·  r Refresh  ·  Esc/b Back"
         }
     } else if overview.is_some() && scan.is_some_and(Scan::running) {
-        "j/k Browse  ·  h/l Collapse/expand  ·  Esc Cancel scan  ·  q Quit"
+        "↑↓ j/k Browse  ·  Home/gg and End/G First/last  ·  PgUp/PgDn Scroll details  ·  Esc Cancel scan"
     } else if overview.is_some() && scan.is_some() {
-        "j/k Browse  ·  h/l Collapse/expand  ·  s Scan  ·  p Producers  ·  v Review  ·  H History  ·  , Settings  ·  Esc Dismiss scan  ·  b Libraries  ·  q Quit"
+        "↑↓ j/k Browse  ·  Home/gg and End/G First/last  ·  PgUp/PgDn Scroll details  ·  s Scan  ·  Esc Dismiss scan  ·  b Libraries"
     } else if overview.is_some() {
-        "j/k Browse  ·  h/l Collapse/expand  ·  s Scan  ·  p Producers  ·  v Review  ·  H History  ·  , Settings  ·  Esc/b Libraries  ·  q Quit"
+        "↑↓ j/k Browse  ·  Home/gg and End/G First/last  ·  PgUp/PgDn Scroll details  ·  s Scan  ·  Esc/b Libraries"
     } else if scan.is_some_and(Scan::running) && !welcome.editing() {
-        "↑↓ j/k Move  ·  Esc Cancel scan  ·  q Quit"
+        "↑↓ j/k Move  ·  Esc Cancel scan"
     } else {
         welcome.shortcuts()
     };
-    let shortcuts = if rail_visible {
-        shortcuts
-            .split("  ·  ")
-            .filter(|hint| {
-                !matches!(
-                    *hint,
-                    "p Producers" | "v Review" | "H History" | ", Settings"
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("  ·  ")
-    } else {
-        shortcuts.to_owned()
-    };
-    let search_shortcuts;
-    let shortcuts = if search.is_some() {
-        "Enter Jump to match  ·  Esc Clear filter"
-    } else if searchable {
-        search_shortcuts = if last_find.is_some() {
-            format!("{shortcuts}  ·  / Find  ·  n/N Next/previous match")
-        } else {
-            format!("{shortcuts}  ·  / Find")
-        };
-        &search_shortcuts
-    } else {
-        &shortcuts
-    };
-    let shortcuts = Shortcuts::new(shortcuts, search.is_none());
-    let footer_height = shortcuts.height(area.width);
+    let hints = shortcuts
+        .split("  ·  ")
+        .filter(|hint| {
+            !matches!(
+                *hint,
+                "↑↓ j/k Move"
+                    | "↑↓ j/k Browse"
+                    | "Home/gg and End/G First/last"
+                    | "q Quit"
+                    | "Esc/q Quit"
+                    | "Ctrl+Backspace/Ctrl+W Delete word"
+                    | "Delete Clear text"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("  ·  ");
+    let status = Paragraph::new(hints)
+        .style(theme.muted)
+        .wrap(Wrap { trim: true });
+    let status_height = status.line_count(area.width).min(3) as u16;
     let [header, body, footer] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(1),
-        Constraint::Length(footer_height),
+        Constraint::Length(status_height),
     ])
     .areas(area);
     frame.render_widget(
         Paragraph::new(Line::styled(" TagWise", theme.accent)),
         header,
     );
-    frame.render_widget(shortcuts.footer(theme), footer);
+    frame.render_widget(status, footer);
 
     let inspector_visible = show_inspector && settings.is_none() && body.width >= 100;
     let [rail, workspace, inspector] = Layout::horizontal([
@@ -481,7 +473,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
             buttons,
         );
     }
-    if help {
+    if let Some(scroll) = help {
         let [_, overlay, _] = Layout::horizontal([
             Constraint::Percentage(12),
             Constraint::Percentage(76),
@@ -494,9 +486,33 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
             Constraint::Percentage(14),
         ])
         .areas(overlay);
-        frame.render_widget(Clear, overlay);
-        frame.render_widget(
-            shortcuts.help("Use h/l or ←/→ to collapse and expand tree branches. Enter toggles the selected branch.\nSpace and r act on the selected folder, file or operation in Review.\ngg/G jumps to the first/last item. [/] switches saved review batches. Esc or ? closes help.", theme), overlay,
+        let text = format!(
+            "↑↓ j/k Scroll help  ·  Esc/?/F1 Close help\n\n{shortcuts}\n\n\
+             Navigation while browsing\n\
+             See the Navigate sidebar for page shortcuts.\n\
+             Overview, Review and History require an active library.\n\
+             q Quit when available  ·  ↑↓ j/k Move in lists  ·  Home/gg and End/G First/last where supported\n\n\
+             Tree navigation\n\
+             ←/h Collapse or move to parent  ·  →/l Expand\n\n\
+             Search on supported screens\n\
+             / Find  ·  n/N Next/previous match  ·  Esc Clear active match\n\n\
+             Text editing\n\
+             ←/→ Move cursor  ·  Home/End Start/end  ·  Ctrl+←/→ Move by word\n\
+             Backspace Delete character  ·  Delete Clear text  ·  Ctrl+Backspace/Ctrl+W (Ctrl+H in some terminals) Delete previous word\n\n\
+             Confirmations\n\
+             y/Y/Enter Confirm  ·  n/N/Esc Cancel"
         );
+        let panel = theme.panel(" Keyboard shortcuts ");
+        let inner = panel.inner(overlay);
+        let paragraph = Paragraph::new(text)
+            .style(theme.text)
+            .wrap(Wrap { trim: true });
+        let max_scroll = paragraph
+            .line_count(inner.width)
+            .saturating_sub(usize::from(inner.height));
+        *scroll = (*scroll).min(max_scroll.try_into().unwrap_or(u16::MAX));
+        frame.render_widget(Clear, overlay);
+        frame.render_widget(panel, overlay);
+        frame.render_widget(paragraph.scroll((*scroll, 0)), inner);
     }
 }

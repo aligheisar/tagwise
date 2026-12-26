@@ -179,9 +179,9 @@ impl History {
         } else if self.confirming() {
             "y OK  ·  n No"
         } else if self.detail.is_some() {
-            "↑↓ j/k Move  ·  u Undo operation  ·  U Undo batch  ·  PgUp/PgDn Details  ·  r Select source  ·  , Settings  ·  Esc Back"
+            "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  u Undo operation  ·  U Undo batch  ·  PgUp/PgDn Details  ·  r Select source  ·  Esc/b Back  ·  q Quit"
         } else {
-            "↑↓ j/k Move  ·  Enter Open batch  ·  r Select source  ·  PgUp/PgDn Details  ·  , Settings  ·  Esc Overview  ·  q Quit"
+            "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  Enter Open batch  ·  r Select source  ·  PgUp/PgDn Details  ·  Esc/b Overview  ·  q Quit"
         }
     }
 

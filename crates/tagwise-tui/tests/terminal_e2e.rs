@@ -33,7 +33,7 @@ fn run_from_overview(
     startup.extend(steps.iter().map(|(marker, key)| {
         (
             if *marker == "\x1b[?25l" {
-                "Browse"
+                "overview"
             } else {
                 *marker
             },
@@ -236,7 +236,7 @@ fn adds_switches_and_remembers_libraries() {
     assert!(screen.contains("Scan complete"), "{screen}");
     assert!(!screen.contains("Library overview"), "{screen}");
     assert_eq!(selected_name(data), "Records");
-    let output = run_terminal_steps(data, None, &[("\x1b[?25l", b"k\r"), ("Browse", b"q")]);
+    let output = run_terminal_steps(data, None, &[("\x1b[?25l", b"k\r"), ("overview", b"q")]);
     assert!(String::from_utf8_lossy(&output).contains("Records"));
     assert_eq!(selected_name(data), "Albums");
 
@@ -285,11 +285,11 @@ fn opens_indexed_library_browses_files_and_returns_to_picker() {
         &[
             ("\x1b[?25l", b"\r"),
             ("complete", b"\r"),
-            ("Browse", b"h"),
+            ("overview", b"h"),
             ("▸", b"/"),
             (" Find / ", b"SECOND.MP3"),
             ("second.mp3", b"\r"),
-            ("Album/second.mp3", b"bq"),
+            ("artwork", b"bq"),
         ],
     );
     let screen = String::from_utf8_lossy(&output);
@@ -308,7 +308,11 @@ fn opens_indexed_library_browses_files_and_returns_to_picker() {
     );
     assert_eq!(selected_name(data.path()), "Music");
 
-    let output = run_terminal_steps(data.path(), None, &[("\x1b[?25l", b"\r"), ("Browse", b"q")]);
+    let output = run_terminal_steps(
+        data.path(),
+        None,
+        &[("\x1b[?25l", b"\r"), ("overview", b"q")],
+    );
     let screen = String::from_utf8_lossy(&output);
     assert!(!screen.contains("Scan complete"), "{screen}");
 }
@@ -381,7 +385,7 @@ fn adds_duplicate_producer_steps_from_an_empty_selection() {
             ("\x1b[?25l", b"\x1b[Zp"),
             ("Press a to add a producer", b"a"),
             ("Alpha Producer", b"\r"),
-            ("Enter Configure", b"a"),
+            ("1. Alpha Producer", b"a"),
             ("Alpha Producer", b"\r"),
             ("2. Alpha Producer", b","),
             ("Inspector:", b"\x1b"),
@@ -444,7 +448,7 @@ fn keeps_confirmed_arguments_when_reopening_a_step() {
             ("Mix▏", b"extraq"),
             ("q▏", b"\x1b"),
             ("prefix: Mix", b"\x1b"),
-            ("Enter Configure", b"\r"),
+            ("1. Typed Producer", b"\r"),
             ("Mix", b"q"),
         ],
     );
@@ -468,14 +472,14 @@ fn redirects_runs_to_missing_required_arguments() {
         data.path(),
         &library,
         &[
-            ("Browse", b"p"),
+            ("overview", b"p"),
             ("Press a to add a producer", b"a"),
             ("Required Argument Producer", b"\r"),
             ("artist*", b"\x1b"),
             ("[Missing args]", b"x"),
             ("Required argument", b"\rExample Artist\r"),
             ("Example Artist", b"\x1b"),
-            ("Enter Configure", b"q"),
+            ("selection", b"q"),
         ],
     );
 }
@@ -532,7 +536,7 @@ fn main() {{
             ("\x1b[?25l", b"\rp"),
             ("Press a to add a producer", b"a"),
             ("Reviewer", b"\r"),
-            ("Enter Configure", b"x"),
+            ("1. Reviewer", b"x"),
             ("Pending", b"h"),
             ("▸", b"l"),
             ("Pending", b"jj"),
@@ -637,8 +641,8 @@ fn confirms_and_applies_only_accepted_operations_and_reports_conflict() {
         &root,
         &[
             ("\x1b[?25l", b"\rvp"),
-            ("Confirm apply", b"n"),
-            ("Switch", b"v"),
+            ("Confirm apply", b"n?"),
+            ("Keyboard shortcuts", b"?v"),
             ("Rejected", b"q"),
         ],
     );
@@ -656,7 +660,7 @@ fn confirms_and_applies_only_accepted_operations_and_reports_conflict() {
         &[
             ("\x1b[?25l", b"\rvp"),
             ("Confirm apply", b"y"),
-            ("issues", b"\r"),
+            ("Partially applied", b"\r"),
             ("applied.mp3", b"H\rj"),
             ("exists", b"q"),
         ],
