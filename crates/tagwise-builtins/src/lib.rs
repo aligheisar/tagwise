@@ -226,7 +226,7 @@ impl Builtin {
         let updated = match self {
             Self::RemixTag if !title.ends_with(REMIX_SUFFIX) => format!("{title}{REMIX_SUFFIX}"),
             Self::RemoveRemixTag => trim(title.strip_suffix(REMIX_SUFFIX)?).to_owned(),
-            Self::Renamer => return rename(&file.path, title),
+            Self::Renamer => return rename_from_title(&file.path, title),
             _ => return None,
         };
         (!updated.is_empty()).then(|| OperationKind::UpdateTags {
@@ -411,13 +411,13 @@ fn organize(
     output
 }
 
-fn rename(path: &str, title: &str) -> Option<OperationKind> {
+pub fn rename_from_title(path: &str, title: &str) -> Option<OperationKind> {
     let path = Path::new(path);
     let extension = path
         .extension()
         .and_then(|ext| ext.to_str())
         .map_or_else(String::new, |ext| format!(".{ext}"));
-    let mut stem = safe_name(title);
+    let mut stem = safe_name(trim(title));
     if reserved(&stem) {
         return None;
     }

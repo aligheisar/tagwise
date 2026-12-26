@@ -36,7 +36,7 @@ Tagwise remembers the selected library across launches. Number keys
 | Tab while typing | Complete the folder path |
 | Enter | Open an up-to-date library, or scan it and press Enter again to open it. Typed folders are scanned first. |
 | Delete | Remove the highlighted library from the picker |
-| ? or F1 | Show keyboard shortcuts. F1 also works while typing. |
+| ? | Show keyboard shortcuts when outside a text input. |
 | p | Open producer selection |
 | Esc | Cancel folder entry, return from producer selection, or exit from the welcome screen |
 | q | Exit when no text field is active |

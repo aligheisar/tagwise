@@ -26,7 +26,10 @@ use std::{
 
 use anyhow::Result;
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEventKind},
+    event::{
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+        MouseEvent, MouseEventKind,
+    },
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
@@ -73,7 +76,7 @@ fn run() -> Result<()> {
     enable_raw_mode()?;
     let result = (|| -> Result<()> {
         let mut stdout = io::stdout();
-        execute!(stdout, EnterAlternateScreen)?;
+        execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
         let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
         let theme = theme::Theme::default();
         let mut overview = None;
@@ -175,24 +178,53 @@ fn run() -> Result<()> {
             if !event::poll(timeout)? {
                 continue;
             }
-            let Event::Key(key) = event::read()? else {
-                continue;
+            let key = match event::read()? {
+                Event::Key(key) => key,
+                // Without mouse capture, terminals can emit several arrow keys per wheel tick.
+                Event::Mouse(MouseEvent {
+                    kind: kind @ (MouseEventKind::ScrollUp | MouseEventKind::ScrollDown),
+                    modifiers,
+                    ..
+                }) => {
+                    let code = if kind == MouseEventKind::ScrollUp {
+                        KeyCode::Up
+                    } else {
+                        KeyCode::Down
+                    };
+                    KeyEvent::new(code, modifiers)
+                }
+                _ => continue,
             };
             if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
                 continue;
             }
             if let Some(scroll) = &mut help {
                 match key.code {
-                    KeyCode::Esc | KeyCode::Char('?') | KeyCode::F(1) => help = None,
+                    KeyCode::Esc | KeyCode::Char('?') if key.kind == KeyEventKind::Press => {
+                        help = None;
+                    }
                     KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
                     KeyCode::Down | KeyCode::Char('j') => *scroll = scroll.saturating_add(1),
                     _ => {}
                 }
                 continue;
             }
-            if key.code == KeyCode::F(1) {
-                shortcuts.clear();
-                help = Some(0);
+            let (typing, remove) = if settings.is_some() || history.is_some() || apply.is_some() {
+                (false, false)
+            } else if let Some(screen) = &review {
+                (screen.typing(), screen.can_remove_row())
+            } else if let Some(screen) = &producers {
+                (screen.typing(), screen.can_remove())
+            } else if overview.is_some() {
+                (false, false)
+            } else {
+                (welcome.typing(), !welcome.editing())
+            };
+            if key.code == KeyCode::Char('?') && !typing && search.is_none() {
+                if key.kind == KeyEventKind::Press {
+                    shortcuts.clear();
+                    help = Some(0);
+                }
                 continue;
             }
             if history.as_ref().is_some_and(history::History::confirming)
@@ -287,28 +319,6 @@ fn run() -> Result<()> {
                 search = Some(components::Search::new());
                 continue;
             }
-            if key.code == KeyCode::Char('?')
-                && !welcome.editing()
-                && !review.as_ref().is_some_and(review::Review::editing)
-                && !producers
-                    .as_ref()
-                    .is_some_and(producers::Producers::editing)
-            {
-                shortcuts.clear();
-                help = Some(0);
-                continue;
-            }
-            let (typing, remove) = if settings.is_some() || history.is_some() || apply.is_some() {
-                (false, false)
-            } else if let Some(screen) = &review {
-                (screen.typing(), screen.can_remove_row())
-            } else if let Some(screen) = &producers {
-                (screen.typing(), screen.can_remove())
-            } else if overview.is_some() {
-                (false, false)
-            } else {
-                (welcome.typing(), !welcome.editing())
-            };
             let Some(code) = shortcuts.key(key, typing, remove, working) else {
                 continue;
             };
@@ -347,7 +357,11 @@ fn run() -> Result<()> {
                     }
                     KeyCode::Char('4') => {
                         history = welcome.active_library().map(|library| {
-                            history::History::open(&plugins.conn, library.id.clone())
+                            history::History::open(
+                                &plugins.conn,
+                                library.id.clone(),
+                                preferences.history_layout,
+                            )
                         });
                     }
                     KeyCode::Char('5') => {
@@ -366,7 +380,12 @@ fn run() -> Result<()> {
                 match key.code {
                     KeyCode::Char('q') => break,
                     KeyCode::Esc => settings = None,
-                    _ => screen.key(key.code, &plugins.conn, &mut preferences),
+                    _ => {
+                        screen.key(key.code, &plugins.conn, &mut preferences);
+                        if let Some(history) = &mut history {
+                            history.set_layout(preferences.history_layout);
+                        }
+                    }
                 }
             } else if key.code == KeyCode::Char(',') && can_navigate {
                 scan = None;
@@ -477,8 +496,11 @@ fn run() -> Result<()> {
                     KeyCode::Char('H') => {
                         scan = None;
                         if let Some(library) = welcome.active_library() {
-                            history =
-                                Some(history::History::open(&plugins.conn, library.id.clone()));
+                            history = Some(history::History::open(
+                                &plugins.conn,
+                                library.id.clone(),
+                                preferences.history_layout,
+                            ));
                         }
                     }
                     KeyCode::Char('v') => {
@@ -544,7 +566,11 @@ fn run() -> Result<()> {
                     }
                     welcome::Action::History(id) => {
                         scan = None;
-                        history = Some(history::History::open(&plugins.conn, id));
+                        history = Some(history::History::open(
+                            &plugins.conn,
+                            id,
+                            preferences.history_layout,
+                        ));
                     }
                     welcome::Action::Scan => {
                         if let Some(library) = welcome.active_library() {
@@ -575,7 +601,12 @@ fn run() -> Result<()> {
         Ok(())
     })();
     let raw = disable_raw_mode();
-    let screen = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
+    let screen = execute!(
+        io::stdout(),
+        DisableMouseCapture,
+        LeaveAlternateScreen,
+        crossterm::cursor::Show
+    );
     result?;
     raw?;
     screen?;

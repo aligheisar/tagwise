@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     path::PathBuf,
     sync::Arc,
     thread::{self, JoinHandle},
@@ -26,6 +27,7 @@ pub struct Producers {
     registry: Arc<Registry>,
     ids: Vec<String>,
     cursor: usize,
+    details_scroll: Cell<u16>,
     steps: Vec<ProducerStep>,
     undo: Undo<Vec<ProducerStep>>,
     picker: Option<usize>,
@@ -61,6 +63,7 @@ impl Producers {
             registry: Arc::new(Registry::default()),
             ids: Vec::new(),
             cursor: 0,
+            details_scroll: Cell::new(0),
             steps: Vec::new(),
             undo: Undo::default(),
             picker: None,
@@ -90,6 +93,7 @@ impl Producers {
     }
 
     pub fn begin_create(&mut self) {
+        self.details_scroll.set(0);
         let fields = [
             ("Name", "Cargo package and directory name", true),
             ("ID", "Unique producer ID. Defaults to Name", false),
@@ -121,11 +125,13 @@ impl Producers {
     }
 
     pub fn begin_picker(&mut self) {
+        self.details_scroll.set(0);
         self.message = None;
         self.picker = Some(0);
     }
 
     pub fn remove_step(&mut self) {
+        self.details_scroll.set(0);
         if self.cursor < self.steps.len() {
             let before = self.steps.clone();
             self.steps.remove(self.cursor);
@@ -135,6 +141,7 @@ impl Producers {
     }
 
     pub fn begin_arguments(&mut self) {
+        self.details_scroll.set(0);
         let Some(step) = self.steps.get(self.cursor) else {
             return;
         };
@@ -187,12 +194,20 @@ impl Producers {
             };
         }
         if self.picker.is_some() {
-            return "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  Enter Add  ·  n Create  ·  dd/Delete Remove  ·  Esc Back";
+            return "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  PgUp/PgDn Scroll details  ·  Enter Add  ·  n Create  ·  dd/Delete Remove  ·  Esc Back";
         }
         self.config.as_ref().map_or("", Config::shortcuts)
     }
 
     pub fn edit(&mut self, key: KeyCode, plugins: &mut Plugins) {
+        if self.picker.is_some()
+            && !self.configuring()
+            && !self.confirming()
+            && self.scroll_details(key)
+        {
+            return;
+        }
+        self.details_scroll.set(0);
         if let Some(form) = &mut self.creation {
             match key {
                 KeyCode::Esc if !form.editing() => self.creation = None,
@@ -438,12 +453,17 @@ impl Producers {
         };
         if let Some((cursor, index)) = found {
             *cursor = index;
+            self.details_scroll.set(0);
             return true;
         }
         false
     }
 
     pub fn key(&mut self, key: KeyCode) {
+        if self.scroll_details(key) {
+            return;
+        }
+        self.details_scroll.set(0);
         if let Some(direction) = Direction::from_key(key) {
             if let Some((_, steps)) = self.undo.change(direction) {
                 let focused = self.steps.get(self.cursor);
@@ -562,7 +582,26 @@ impl Producers {
         theme.list_row(0, selected, spans)
     }
 
-    pub fn inspector(&self) -> Text<'static> {
+    fn scroll_details(&self, key: KeyCode) -> bool {
+        let offset = self.details_scroll.get();
+        let next = match key {
+            KeyCode::PageUp => offset.saturating_sub(1),
+            KeyCode::PageDown => offset.saturating_add(1),
+            _ => return false,
+        };
+        self.details_scroll.set(next);
+        true
+    }
+
+    pub fn inspector(
+        &self,
+        area: ratatui::layout::Rect,
+        theme: &crate::theme::Theme,
+    ) -> ratatui::widgets::Paragraph<'static> {
+        crate::components::scrollable_inspector(self.details(), theme, area, &self.details_scroll)
+    }
+
+    fn details(&self) -> Text<'static> {
         if let Some(config) = self.creation.as_ref().or(self.config.as_ref()) {
             return config.inspector();
         }
@@ -578,47 +617,52 @@ impl Producers {
         let Some(id) = id else {
             return Text::default();
         };
-        let producer = self.registry.producers.get(id);
-        let mut details = match producer {
-            Some(producer) => {
-                let metadata = producer.metadata();
-                format!(
-                    "{}\n{} · v{}\n\n{}",
-                    metadata.title.escape_debug(),
-                    id.escape_debug(),
-                    metadata.version.escape_debug(),
-                    metadata.description.escape_debug()
-                )
+        let mut details;
+        let arguments: Vec<_>;
+        if let Some(producer) = self.registry.producers.get(id) {
+            let metadata = producer.metadata();
+            details = format!(
+                "{}\n{} · v{}",
+                metadata.title.escape_debug(),
+                id.escape_debug(),
+                metadata.version.escape_debug()
+            );
+            if !metadata.tags.is_empty() {
+                details.push_str(&format!(
+                    "\nTags: {}",
+                    metadata.tags.join(", ").escape_debug()
+                ));
             }
-            None => format!("{} · Unavailable", id.escape_debug()),
-        };
+            if !metadata.description.is_empty() {
+                details.push_str(&format!("\n\n{}", metadata.description.escape_debug()));
+            }
+            arguments = metadata
+                .arguments
+                .iter()
+                .map(|field| {
+                    let configured_value = step.and_then(|step| step.arguments.get(&field.name));
+                    let value = configured_value.or(field.value.as_ref());
+                    let suffix = if configured_value.is_none() && value.is_some() {
+                        " [default]"
+                    } else {
+                        ""
+                    };
+                    argument_line(&field.name, value, suffix)
+                })
+                .collect();
+        } else {
+            details = format!("{} · Unavailable", id.escape_debug());
+            arguments = step
+                .into_iter()
+                .flat_map(|step| &step.arguments)
+                .map(|(name, value)| argument_line(name, Some(value), ""))
+                .collect();
+        }
+        if !arguments.is_empty() {
+            details.push_str("\n\nArguments\n");
+            details.push_str(&arguments.join("\n"));
+        }
         if let Some(step) = step {
-            let arguments: Vec<_> = match producer {
-                Some(producer) => producer
-                    .metadata()
-                    .arguments
-                    .iter()
-                    .map(|field| {
-                        let override_value = step.arguments.get(&field.name);
-                        let value = override_value.or(field.value.as_ref());
-                        let suffix = if override_value.is_none() && value.is_some() {
-                            " [default]"
-                        } else {
-                            ""
-                        };
-                        argument_line(&field.name, value, suffix)
-                    })
-                    .collect(),
-                None => step
-                    .arguments
-                    .iter()
-                    .map(|(name, value)| argument_line(name, Some(value), ""))
-                    .collect(),
-            };
-            if !arguments.is_empty() {
-                details.push_str("\n\nArguments\n");
-                details.push_str(&arguments.join("\n"));
-            }
             details.push_str(&format!("\n\nStep ID {}", step.instance_id));
         }
         Text::from(details)
