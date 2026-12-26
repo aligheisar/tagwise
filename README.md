@@ -34,7 +34,7 @@ Tagwise remembers the selected library across launches. Number keys
 | Tab or a | Enter a library folder path |
 | ↑ / ↓ or k / j | Move through registered libraries |
 | Tab while typing | Complete the folder path |
-| Enter | Scan the typed folder or open the highlighted library |
+| Enter | Open an up-to-date library, or scan it and press Enter again to open it. Typed folders are scanned first. |
 | Delete | Remove the highlighted library from the picker |
 | ? | Show keyboard shortcuts |
 | p | Open producer selection |
@@ -46,10 +46,9 @@ entries. Move with `↑`/`↓` or `j`/`k`. Use `h`/`l` or `←`/`→` to collaps
 and expand folders, or `Enter` to toggle a folder. Select a file to see its
 metadata in the inspector. Press `Esc` or `b` to return to the picker.
 
-Press `s` in the overview to scan the active library. The scan screen shows
-indexing activity and the result. Press `Esc` during a scan to cancel it.
-Press `Enter` or `Esc` after the scan to
-return to the refreshed overview.
+Press `s` in the overview to scan the active library. The Scan panel shows
+indexing activity and the result below the overview. Press `Esc` during
+a scan to cancel it. The overview refreshes automatically when the scan completes.
 
 Press `p` in the overview to open producer selection. The step list starts
 empty. Press `a` to open the producer picker and `Enter` to add the highlighted
@@ -93,13 +92,16 @@ Use `h`/`l` to collapse and expand branches. Use `Space` to accept or reset
 the selected branch or proposal, `r` to reject it, and `A`/`R` to accept or
 reject the selected folder or the focused item’s containing folder. Use `J`/`K` on a file to
 reorder it among its siblings. Use `e` on a proposal to edit its destination
-or edit tag fields and values individually. A successful edit
+or edit tag fields and values individually. When adding a field with `n` or
+renaming one with `f`, type to filter suggestions and highlight the best match.
+Press `Enter` to confirm it, or use `↑`/`↓` to select a different field. Use
+`Tab` to fill in the name before confirming. A successful edit
 returns the proposal to pending for another review. The inspector shows the
 proposed changes, with `PgUp`/`PgDn` to scroll. Decisions and edits are saved
 as you make them. Audio files are only changed by the apply workflow.
 
 Press `p` in review, then `Enter` to confirm applying the accepted operations.
-The apply screen shows recorded progress, conflicts, and failures. Conflicting
+The Apply panel shows recorded progress, conflicts, and failures. Conflicting
 files are skipped. When the run finishes, press `Enter` or `Esc` to return to
 the refreshed library overview.
 

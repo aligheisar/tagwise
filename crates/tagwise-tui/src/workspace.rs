@@ -1,13 +1,13 @@
 use ratatui::{
     Frame,
     layout::{Constraint, Layout},
-    text::{Line, Span},
+    text::Line,
     widgets::{Clear, Paragraph, Wrap},
 };
 
 use crate::{
     apply::Apply,
-    components::{self, Search, SearchQuery, Shortcuts, Status},
+    components::{self, Search, SearchQuery, Shortcuts},
     history::History,
     overview::Overview,
     producers::Producers,
@@ -44,8 +44,6 @@ impl Workspace<'_> {
             ("Apply", false)
         } else if let Some(review) = self.review {
             ("Review", review.editing())
-        } else if self.scan.is_some() {
-            ("Scan", false)
         } else if let Some(producers) = self.producers {
             ("Producers", producers.editing())
         } else if self.overview.is_some() {
@@ -64,7 +62,7 @@ impl Workspace<'_> {
             !screen.running() && !screen.confirming()
         } else if let Some(screen) = self.review {
             !screen.running() && !screen.typing()
-        } else if self.scan.is_some() {
+        } else if self.scan.is_some_and(Scan::running) {
             false
         } else if let Some(screen) = self.producers {
             screen.searchable()
@@ -96,8 +94,6 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         "Settings"
     } else if history.is_some() {
         "History"
-    } else if apply.is_some() {
-        "Apply"
     } else if review.is_some() {
         "Review"
     } else if producers.is_some() {
@@ -111,28 +107,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         || "No active library".into(),
         |library| library.name.escape_debug().to_string(),
     );
-    let status = if history.is_some_and(History::running) {
-        "Rolling back"
-    } else if let Some(apply) = apply {
-        apply.status()
-    } else if review.is_some_and(Review::running) {
-        "Generating"
-    } else if review.is_some_and(Review::editing) {
-        "Editing"
-    } else if let Some(scan) = scan {
-        scan.status()
-    } else if producers.is_some_and(Producers::loading) {
-        "Discovering"
-    } else if producers.is_some_and(Producers::editing) || welcome.editing() {
-        "Editing"
-    } else {
-        "Ready"
-    };
-    let status_style = match status {
-        "Ready" | "Scan complete" | "Apply complete" => Status::Success,
-        "Scan failed" | "Apply stopped" | "No operations applied" => Status::Error,
-        _ => Status::Working,
-    };
+    let rail_visible = area.width >= 70;
     let shortcuts = if settings.is_some() {
         "↑↓ j/k Move  ·  Enter/Space Change  ·  d Defaults  ·  u/R Undo/redo  ·  Esc Back"
     } else if let Some(history) = history {
@@ -141,12 +116,6 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         apply.shortcuts()
     } else if let Some(review) = review {
         review.shortcuts()
-    } else if let Some(scan) = scan {
-        if scan.running() {
-            "Esc Cancel scan"
-        } else {
-            "Enter/Esc Overview  ·  q Quit"
-        }
     } else if let Some(producers) = producers {
         if producers.loading() {
             "Discovering producers…"
@@ -155,10 +124,30 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         } else {
             "↑↓ j/k Move  ·  J/K Reorder  ·  a Add producer  ·  Enter Configure  ·  x Run steps  ·  X Run selected  ·  n Create custom  ·  dd/Delete Remove step  ·  u/R Undo/redo  ·  r Refresh  ·  , Settings  ·  Esc/b Back  ·  q Quit"
         }
+    } else if overview.is_some() && scan.is_some_and(Scan::running) {
+        "j/k Browse  ·  h/l Collapse/expand  ·  Esc Cancel scan  ·  q Quit"
+    } else if overview.is_some() && scan.is_some() {
+        "j/k Browse  ·  h/l Collapse/expand  ·  s Scan  ·  p Producers  ·  v Review  ·  H History  ·  , Settings  ·  Esc Dismiss scan  ·  b Libraries  ·  q Quit"
     } else if overview.is_some() {
         "j/k Browse  ·  h/l Collapse/expand  ·  s Scan  ·  p Producers  ·  v Review  ·  H History  ·  , Settings  ·  Esc/b Libraries  ·  q Quit"
+    } else if scan.is_some_and(Scan::running) && !welcome.editing() {
+        "↑↓ j/k Move  ·  Esc Cancel scan  ·  q Quit"
     } else {
         welcome.shortcuts()
+    };
+    let shortcuts = if rail_visible {
+        shortcuts
+            .split("  ·  ")
+            .filter(|hint| {
+                !matches!(
+                    *hint,
+                    "p Producers" | "v Review" | "H History" | ", Settings"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("  ·  ")
+    } else {
+        shortcuts.to_owned()
     };
     let search_shortcuts;
     let shortcuts = if search.is_some() {
@@ -171,7 +160,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         };
         &search_shortcuts
     } else {
-        shortcuts
+        &shortcuts
     };
     let shortcuts = Shortcuts::new(shortcuts, search.is_none());
     let footer_height = shortcuts.height(area.width);
@@ -182,28 +171,12 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
     ])
     .areas(area);
     frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(" TagWise ", theme.accent),
-            Span::styled(
-                concat!("v", env!("CARGO_PKG_VERSION"), "  ·  "),
-                theme.muted,
-            ),
-            Span::styled(section, theme.heading),
-            Span::styled("  ·  Library: ", theme.muted),
-            Span::styled(active.as_str(), theme.text),
-            Span::styled("  ·  ", theme.muted),
-            Span::styled(status, status_style.style(theme)),
-        ])),
+        Paragraph::new(Line::styled(" TagWise", theme.accent)),
         header,
     );
     frame.render_widget(shortcuts.footer(theme), footer);
 
-    let rail_visible = body.width >= 70;
-    let inspector_visible = show_inspector
-        && settings.is_none()
-        && apply.is_none()
-        && scan.is_none()
-        && body.width >= 100;
+    let inspector_visible = show_inspector && settings.is_none() && body.width >= 100;
     let [rail, workspace, inspector] = Layout::horizontal([
         Constraint::Length(if rail_visible { 17 } else { 0 }),
         Constraint::Min(1),
@@ -273,23 +246,70 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         );
     }
 
-    let progress = history.and_then(History::progress_ratio).or_else(|| {
-        apply
-            .filter(|screen| !screen.confirming())
-            .map(Apply::ratio)
-    });
+    let live_query = search.and_then(Search::query);
+    let activity_height = if let Some(apply) = apply {
+        if apply.confirming() {
+            6
+        } else {
+            (workspace.height / 3).clamp(7, 12)
+        }
+    } else if scan.is_some() {
+        5
+    } else {
+        0
+    };
+    let [workspace, activity] = Layout::vertical([
+        Constraint::Min(1),
+        Constraint::Length(activity_height.min(workspace.height.saturating_sub(1))),
+    ])
+    .areas(workspace);
+    if let Some(apply) = apply {
+        let title = if apply.confirming() {
+            " Confirm apply "
+        } else {
+            " Apply "
+        };
+        let meter_height = u16::from(apply.running() && activity.height >= 5);
+        let [details, meter] =
+            Layout::vertical([Constraint::Min(1), Constraint::Length(meter_height)])
+                .areas(activity);
+        let mut text = apply.view(theme);
+        if let Some(query) = &live_query {
+            text = query.filter_text(text, details.height.saturating_sub(2), theme);
+        }
+        if let Some(query) = live_query
+            .as_ref()
+            .or(last_find.filter(|_| search.is_none()))
+        {
+            query.highlight(&mut text, theme);
+        }
+        frame.render_widget(
+            Paragraph::new(text)
+                .block(theme.panel(title))
+                .wrap(Wrap { trim: false }),
+            details,
+        );
+        if meter_height > 0 {
+            frame.render_widget(components::progress_meter(apply.ratio(), theme), meter);
+        }
+    } else if let Some(scan) = scan {
+        frame.render_widget(
+            Paragraph::new(scan.view(theme))
+                .block(theme.panel(" Scan "))
+                .wrap(Wrap { trim: false }),
+            activity,
+        );
+    }
+
+    let progress = history.and_then(History::progress_ratio);
     let block = theme.panel(if settings.is_some() {
         " Preferences "
     } else if history.is_some() {
         " Operation history "
-    } else if apply.is_some() {
-        " Apply progress "
     } else if review.is_some_and(Review::editing) {
         " Edit proposal "
     } else if review.is_some() {
         " Operation review "
-    } else if scan.is_some() {
-        " Scan progress "
     } else if producers.is_some_and(Producers::configuring) {
         " Producer configuration "
     } else if producers.is_some() {
@@ -301,9 +321,10 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
     });
     let [workspace, compact_details] = if show_inspector
         && settings.is_none()
-        && apply.is_none()
-        && scan.is_none()
-        && (review.is_some() || overview.is_some() || producers.is_some_and(Producers::configuring))
+        && (section == "Libraries" && !welcome.editing()
+            || review.is_some()
+            || overview.is_some()
+            || producers.is_some_and(Producers::configuring))
         && !inspector_visible
         && workspace.height >= 12
     {
@@ -322,12 +343,8 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
             settings.view()
         } else if let Some(history) = history {
             history.view(height, theme)
-        } else if let Some(apply) = apply {
-            apply.view(theme)
         } else if let Some(review) = review {
             review.view(height, theme)
-        } else if let Some(scan) = scan {
-            scan.view(theme)
         } else if let Some(producers) = producers {
             producers.view(height, theme)
         } else if let Some(overview) = overview {
@@ -337,13 +354,11 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         }
     };
     let height = content_area.height;
-    let live_query = search.and_then(Search::query);
-    let mut text = if let Some(query) = &live_query {
+    let mut text = if let Some(query) = live_query.as_ref().filter(|_| apply.is_none()) {
         if settings.is_none() && history.is_none() && apply.is_none() {
             if let Some(review) = review {
                 review.filter(height, theme, query)
-            } else if scan.is_none()
-                && producers.is_none()
+            } else if producers.is_none()
                 && let Some(overview) = overview
             {
                 overview.filter(height, theme, query)
@@ -359,13 +374,12 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
     if let Some(query) = live_query
         .as_ref()
         .or(last_find.filter(|_| search.is_none()))
+        .filter(|_| apply.is_none())
     {
         query.highlight(&mut text, theme);
     }
     let content = Paragraph::new(text).style(theme.text);
     let content = if settings.is_some()
-        || apply.is_some()
-        || scan.is_some()
         || producers.is_some_and(|screen| screen.editing() && !screen.configuring())
         || welcome.editing()
     {

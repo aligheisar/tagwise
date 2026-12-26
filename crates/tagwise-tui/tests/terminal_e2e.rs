@@ -222,15 +222,16 @@ fn adds_switches_and_remembers_libraries() {
         None,
         &[("\x1b[?25l", keys.as_bytes()), ("complete", b"q")],
     );
-    assert!(String::from_utf8_lossy(&output).contains("Welcome"));
+    assert!(String::from_utf8_lossy(&output).contains("Library selection"));
     assert_eq!(selected_name(data), "Albums");
 
-    let output = run_terminal_steps(data, Some(&records), &[("complete", b"q")]);
+    let output = run_terminal_steps(data, Some(&records), &[("complete", b"\x1bq")]);
     let screen = String::from_utf8_lossy(&output);
     assert!(screen.contains("Navigate"), "{screen}");
-    assert!(screen.contains("Scan progress"), "{screen}");
+    assert!(screen.contains("Scan complete"), "{screen}");
+    assert!(!screen.contains("Library overview"), "{screen}");
     assert_eq!(selected_name(data), "Records");
-    let output = run_terminal_steps(data, None, &[("\x1b[?25l", b"k\r"), ("complete", b"q")]);
+    let output = run_terminal_steps(data, None, &[("\x1b[?25l", b"k\r"), ("Browse", b"q")]);
     assert!(String::from_utf8_lossy(&output).contains("Records"));
     assert_eq!(selected_name(data), "Albums");
 
@@ -301,6 +302,10 @@ fn opens_indexed_library_browses_files_and_returns_to_picker() {
         "{screen}"
     );
     assert_eq!(selected_name(data.path()), "Music");
+
+    let output = run_terminal_steps(data.path(), None, &[("\x1b[?25l", b"\r"), ("Browse", b"q")]);
+    let screen = String::from_utf8_lossy(&output);
+    assert!(!screen.contains("Scan complete"), "{screen}");
 }
 
 #[test]
@@ -352,7 +357,7 @@ fn deleted_library_blocks_exploration_and_keeps_history_access() {
     );
     let screen = String::from_utf8_lossy(&output);
     assert!(screen.contains("[deleted]"), "{screen}");
-    assert!(!screen.contains("Scan progress"), "{screen}");
+    assert!(!screen.contains("Scan complete"), "{screen}");
 }
 
 #[test]
@@ -628,7 +633,7 @@ fn confirms_and_applies_only_accepted_operations_and_reports_conflict() {
         &[
             ("\x1b[?25l", b"\rvp"),
             ("Confirm apply", b"\x1b"),
-            ("Batch", b"v"),
+            ("Switch", b"v"),
             ("Rejected", b"q"),
         ],
     );

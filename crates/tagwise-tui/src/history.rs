@@ -305,26 +305,6 @@ impl History {
     }
 
     pub fn view(&self, height: u16, theme: &crate::theme::Theme) -> Text<'static> {
-        if let Some(progress) = &self.progress {
-            let progress = progress.lock().unwrap_or_else(|error| error.into_inner());
-            let line = if progress.total == 0 {
-                "Preparing rollback…".into()
-            } else {
-                format!(
-                    "{}/{} operations recorded",
-                    progress.completed, progress.total
-                )
-            };
-            return crate::components::progress(
-                "Rolling back batch",
-                crate::components::Status::Working,
-                vec![line],
-                theme,
-            );
-        }
-        if self.running() {
-            return Text::from("Rolling back recorded changes…");
-        }
         if let Some(single) = self.confirmation {
             return crate::components::confirmation(
                 if single {
@@ -342,6 +322,18 @@ impl History {
             .iter()
             .map(|message| Line::styled(message.escape_debug().to_string(), theme.warning))
             .collect::<Vec<_>>();
+        if let Some(progress) = &self.progress {
+            let progress = progress.lock().unwrap_or_else(|error| error.into_inner());
+            let status = if progress.total == 0 {
+                "Preparing rollback…".into()
+            } else {
+                format!(
+                    "Rollback · {}/{} operations recorded",
+                    progress.completed, progress.total
+                )
+            };
+            lines.insert(0, crate::components::Status::Working.line(status, theme));
+        }
         let count = usize::from(height).saturating_sub(lines.len() + 1);
         if let Some(BatchDetail { batch, .. }) = &self.detail {
             lines.push(Line::from(vec![

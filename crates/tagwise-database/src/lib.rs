@@ -3,7 +3,8 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::path::Path;
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 15;
+const SCHEMA_VERSION: i64 = 16;
+const TAG_INDEX_FIELD_SET_VERSION: i64 = 2;
 
 #[derive(Debug, Error)]
 pub enum DatabaseError {
@@ -176,12 +177,12 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
                 notices_json TEXT NOT NULL
             );",
         )?;
-        let has_release_type_index: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('file_tag_index') WHERE name='includes_release_type')",
+        let has_tag_index_version: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('file_tag_index') WHERE name IN ('includes_release_type', 'field_set_version'))",
             [],
             |row| row.get(0),
         )?;
-        if !has_release_type_index {
+        if !has_tag_index_version {
             tx.execute_batch(
                 "ALTER TABLE file_tag_index ADD COLUMN includes_release_type INTEGER NOT NULL DEFAULT 0;",
             )?;
@@ -233,6 +234,21 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
             );",
         )?;
         tx.pragma_update(None, "user_version", 15)?;
+        tx.commit()?;
+    }
+    if version < 16 {
+        let tx = conn.transaction()?;
+        let has_legacy_version: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('file_tag_index') WHERE name='includes_release_type')",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_legacy_version {
+            tx.execute_batch(
+                "ALTER TABLE file_tag_index RENAME COLUMN includes_release_type TO field_set_version;",
+            )?;
+        }
+        tx.pragma_update(None, "user_version", 16)?;
         tx.commit()?;
     }
     Ok(())
@@ -663,6 +679,53 @@ pub enum SyncMode {
     VerifyContent,
 }
 
+/// Check the fast-scan attributes without changing the saved index.
+pub fn library_index_is_current(conn: &Connection, library: &RegisteredLibrary) -> Result<bool> {
+    let root = Path::new(&library.root);
+    let identity = root_identity(root)?;
+    if registered_root_identity(conn, &library.id)? != identity {
+        return Ok(false);
+    }
+    let scan = tagwise_filesystem::scan(root)?;
+    let count: usize = conn.query_row(
+        "SELECT count(*) FROM files WHERE library_id=?1 AND missing=0",
+        [&library.id],
+        |row| row.get(0),
+    )?;
+    if !scan.errors.is_empty() || scan.files.len() != count {
+        return Ok(false);
+    }
+    let mut matches_index = conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM files f
+         JOIN file_tag_index t ON t.file_id=f.id
+         JOIN file_content_hashes h ON h.file_id=f.id
+         WHERE f.library_id=?1 AND f.path=?2 AND f.size=?3 AND f.modified_at=?4
+         AND f.missing=0 AND t.field_set_version=?5)",
+    )?;
+    for file in scan.files {
+        let Some(path) = file.path.strip_prefix(root).ok().and_then(Path::to_str) else {
+            return Ok(false);
+        };
+        let Ok(size) = i64::try_from(file.size) else {
+            return Ok(false);
+        };
+        let modified = unix_nanos(file.modified)?.to_string();
+        if !matches_index.query_row(
+            params![
+                library.id,
+                path,
+                size,
+                modified,
+                TAG_INDEX_FIELD_SET_VERSION
+            ],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Ok(false);
+        }
+    }
+    Ok(root_identity(root)? == identity)
+}
+
 pub fn synchronize_with_mode(
     conn: &mut Connection,
     library_id: &str,
@@ -724,11 +787,11 @@ fn scan_input<'a>(
     tx.prepare_cached("INSERT INTO sync_seen(path) VALUES (?1)")?
         .execute([path])?;
     let current: Option<(String, Option<String>)> = tx.prepare_cached(
-        "SELECT f.id, CASE WHEN f.size=?3 AND f.modified_at=?4 AND t.includes_release_type=1 THEN h.content_hash END
+        "SELECT f.id, CASE WHEN f.size=?3 AND f.modified_at=?4 AND t.field_set_version=?5 THEN h.content_hash END
          FROM files f LEFT JOIN file_tag_index t ON t.file_id=f.id
          LEFT JOIN file_content_hashes h ON h.file_id=f.id WHERE f.library_id=?1 AND f.path=?2",
     )?.query_row(
-        params![library_id,path,size,modified], |r| Ok((r.get(0)?,r.get(1)?)),
+        params![library_id,path,size,modified,TAG_INDEX_FIELD_SET_VERSION], |r| Ok((r.get(0)?,r.get(1)?)),
     ).optional()?;
     let (id, current_hash) = match current {
         Some((id, hash)) => (Some(id), hash),
@@ -946,7 +1009,7 @@ fn synchronize_inner(
             };
             tx.prepare_cached("INSERT INTO files(id,library_id,path,size,modified_at,missing) VALUES (?1,?2,?3,?4,?5,0) ON CONFLICT(id) DO UPDATE SET size=excluded.size,modified_at=excluded.modified_at,missing=0")?.execute(params![id,library_id,path,size,modified])?;
             tx.prepare_cached("INSERT INTO file_metadata(file_id,snapshot_json,captured_at) VALUES (?1,?2,datetime('now')) ON CONFLICT(file_id) DO UPDATE SET snapshot_json=excluded.snapshot_json,captured_at=excluded.captured_at")?.execute(params![id,metadata.snapshot_json])?;
-            tx.prepare_cached("INSERT INTO file_tag_index(file_id,tags_json,artwork_count,includes_release_type) VALUES (?1,?2,?3,1) ON CONFLICT(file_id) DO UPDATE SET tags_json=excluded.tags_json,artwork_count=excluded.artwork_count,includes_release_type=1")?.execute(params![id,metadata.tags_json,metadata.artwork_count])?;
+            tx.prepare_cached("INSERT INTO file_tag_index(file_id,tags_json,artwork_count,field_set_version) VALUES (?1,?2,?3,?4) ON CONFLICT(file_id) DO UPDATE SET tags_json=excluded.tags_json,artwork_count=excluded.artwork_count,field_set_version=excluded.field_set_version")?.execute(params![id,metadata.tags_json,metadata.artwork_count,TAG_INDEX_FIELD_SET_VERSION])?;
             tx.prepare_cached("INSERT INTO file_content_hashes(file_id,content_hash) VALUES (?1,?2) ON CONFLICT(file_id) DO UPDATE SET content_hash=excluded.content_hash")?.execute(params![id,metadata.hash])?;
             indexed += 1;
         }
@@ -1000,8 +1063,8 @@ fn reconcile_scanned_moves(tx: &Transaction<'_>, library_id: &str) -> Result<()>
             params![old, new],
         )?;
         tx.execute(
-            "INSERT OR REPLACE INTO file_tag_index(file_id,tags_json,artwork_count,includes_release_type)
-             SELECT ?1,tags_json,artwork_count,includes_release_type FROM file_tag_index WHERE file_id=?2", params![old,new],
+            "INSERT OR REPLACE INTO file_tag_index(file_id,tags_json,artwork_count,field_set_version)
+             SELECT ?1,tags_json,artwork_count,field_set_version FROM file_tag_index WHERE file_id=?2", params![old,new],
         )?;
         tx.execute("DELETE FROM files WHERE id=?1", [&new])?;
         tx.execute(

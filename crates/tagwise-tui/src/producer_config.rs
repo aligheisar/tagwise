@@ -70,7 +70,7 @@ impl Config {
         if self.choices.is_some() {
             "↑↓ j/k Move  ·  Space Toggle  ·  Enter Confirm  ·  Esc Cancel edit"
         } else if self.editing() {
-            "Enter Set value  ·  Ctrl+W Delete word  ·  Delete Clear text  ·  Esc Cancel edit"
+            "Enter Set value  ·  Ctrl+Backspace/Ctrl+W Delete word  ·  Delete Clear text  ·  Esc Cancel edit"
         } else {
             "↑↓ j/k Move  ·  Enter/Space Edit  ·  ←/→ Cycle  ·  d Reset  ·  u/R Undo/redo  ·  Esc Back"
         }

@@ -242,13 +242,12 @@ impl Apply {
         }
         if let Some(Err(error)) = &self.result {
             lines.push(format!("Error: {}", error.to_string().escape_debug()));
-        } else if let Some(path) = &progress.current {
+        } else if self.running()
+            && let Some(path) = &progress.current
+        {
             lines.push(format!("Current: {}", path.escape_debug()));
         }
-        if !progress.issues.is_empty() {
-            lines.push(String::new());
-            lines.extend(progress.issues.iter().skip(self.scroll).cloned());
-        }
+        lines.extend(progress.issues.iter().skip(self.scroll).cloned());
         let status = match self.status() {
             "Apply complete" => crate::components::Status::Success,
             "Apply stopped" | "No operations applied" => crate::components::Status::Error,

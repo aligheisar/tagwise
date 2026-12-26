@@ -322,7 +322,7 @@ impl Review {
             KeyCode::Char('e') => {
                 if let Some(op) = self.selected() {
                     if let Some(editor) = crate::metadata_editor::MetadataEditor::new(&op.kind) {
-                        self.metadata_editor = Some(editor);
+                        self.metadata_editor = Some(editor.with_target(&op.target));
                         self.message = None;
                         return;
                     }
@@ -864,9 +864,6 @@ impl Review {
                 lines.extend(editor.lines(0, remaining, theme));
             }
             return Text::from(lines);
-        }
-        if self.running() {
-            return Text::from(Line::styled("Generating operations…", theme.warning));
         }
         let mut lines = Vec::new();
         if let Some(message) = &self.message {

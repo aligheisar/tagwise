@@ -225,7 +225,7 @@ impl Welcome {
             "Enter to make active"
         };
         Text::from(format!(
-            "{}\n{status}\n\nFolder\n{}",
+            "{}\n{status}\nFolder: {}",
             library.name.escape_debug(),
             library.root.escape_debug()
         ))
@@ -243,7 +243,7 @@ impl Welcome {
         if self.removing {
             "Enter Remove library  ·  Esc Cancel"
         } else if self.input.is_some() {
-            "Tab Complete folder  ·  Ctrl+W Delete word  ·  Enter Scan  ·  Esc Cancel"
+            "Tab Complete folder  ·  Ctrl+Backspace/Ctrl+W Delete word  ·  Enter Scan  ·  Esc Cancel"
         } else {
             "↑↓ j/k Move  ·  Enter Open  ·  H History  ·  a/Tab Add folder  ·  dd/Delete Remove  ·  p Producers  ·  , Settings  ·  q Quit"
         }
@@ -253,7 +253,7 @@ impl Welcome {
         if self.removing {
             return crate::components::confirmation(self.message.clone(), None, theme);
         }
-        let mut lines = vec![Line::styled("TagWise · Welcome", theme.heading)];
+        let mut lines = Vec::new();
         if let Some(input) = &self.input {
             lines.push(Line::from_iter(
                 std::iter::once(Span::styled("Library folder: ", theme.accent))
@@ -301,10 +301,6 @@ impl Welcome {
                                     .get(&library.id)
                                     .map_or_else(String::new, |status| format!(" [{status}]")),
                                 theme.warning,
-                            ),
-                            Span::styled(
-                                format!(" · {}", library.root.escape_debug()),
-                                theme.muted,
                             ),
                         ],
                     ),
