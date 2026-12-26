@@ -39,6 +39,13 @@ enum TreeItem {
 
 type ReviewChanges = Vec<(usize, Operation)>;
 
+struct FileEditorRow {
+    operation: usize,
+    source: String,
+    field: String,
+    value: String,
+}
+
 pub struct Review {
     library: String,
     root: Option<PathBuf>,
@@ -58,6 +65,8 @@ pub struct Review {
     viewport: crate::list::Viewport,
     details_scroll: std::cell::Cell<u16>,
     metadata_editor: Option<crate::metadata_editor::MetadataEditor>,
+    file_editor_cursor: Option<usize>,
+    adding_manual: bool,
     undo: HashMap<String, Undo<ReviewChanges>>,
     message: Option<String>,
 }
@@ -83,6 +92,8 @@ impl Review {
             viewport: crate::list::Viewport::default(),
             details_scroll: std::cell::Cell::new(0),
             metadata_editor: None,
+            file_editor_cursor: None,
+            adding_manual: false,
             undo: HashMap::new(),
             message: None,
         }
@@ -135,7 +146,7 @@ impl Review {
         self.generation.is_some()
     }
     pub fn editing(&self) -> bool {
-        self.metadata_editor.is_some()
+        self.metadata_editor.is_some() || self.file_editor_cursor.is_some()
     }
 
     pub fn typing(&self) -> bool {
@@ -148,6 +159,10 @@ impl Review {
         self.metadata_editor
             .as_ref()
             .is_some_and(|editor| !editor.is_destination())
+            || (self.file_editor_cursor.is_some()
+                && self
+                    .editor_index()
+                    .is_some_and(|index| self.is_manual(index)))
     }
 
     pub fn update(&mut self, conn: &Connection) {
@@ -231,7 +246,13 @@ impl Review {
         if self.running() {
             "Generating proposals…"
         } else if let Some(editor) = &self.metadata_editor {
-            editor.shortcuts()
+            if self.file_editor_cursor.is_some() && editor.typing_value() {
+                "Enter Save  ·  Tab Save and edit next  ·  Esc Cancel"
+            } else {
+                editor.shortcuts()
+            }
+        } else if self.file_editor_cursor.is_some() {
+            "↑↓ j/k Move  ·  Enter Edit change  ·  + Add value  ·  n Add manual field  ·  dd/Delete Remove manual change  ·  u/R Undo/redo  ·  Esc Close"
         } else {
             "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  -/+ Collapse/expand  ·  Space Accept/reset  ·  a/r Accept/reject  ·  A/D Accept/reject all  ·  u/R Undo/redo  ·  e Edit  ·  Enter Apply  ·  [/] Switch batch  ·  v All proposals/effects  ·  PgUp/PgDn Details  ·  Esc/b Back  ·  q Quit"
         }
@@ -249,27 +270,88 @@ impl Review {
         }
         if let Some(mut editor) = self.metadata_editor.take() {
             if key == KeyCode::Esc && !editor.typing() {
+                self.adding_manual = false;
                 self.message = None;
                 return;
             }
+            if self.adding_manual && key == KeyCode::Esc {
+                self.adding_manual = false;
+                return;
+            }
+            let advance =
+                key == KeyCode::Tab && self.file_editor_cursor.is_some() && editor.typing_value();
+            let key = if advance { KeyCode::Enter } else { key };
             let previous = matches!(key, KeyCode::Enter | KeyCode::Delete).then(|| editor.clone());
-            let selected = self.selected_index();
+            let selected = self.editor_index();
             match editor.key(key).and_then(|kind| {
                 if let Some(kind) = kind {
-                    if self.selected().is_some_and(|op| op.kind != kind) {
-                        self.update_proposal(conn, kind, ReviewStatus::Pending)?;
+                    if self.adding_manual {
+                        let index = self.add_manual(conn, kind)?;
+                        self.adding_manual = false;
+                        self.file_editor_cursor =
+                            Some(self.file_editor_rows().len().saturating_sub(1));
+                        self.open_operation_editor(index);
+                        if let Some(editor) = &mut self.metadata_editor {
+                            let _ = editor.key(KeyCode::Enter);
+                        }
+                        editor = self.metadata_editor.take().unwrap();
+                        return Ok(false);
                     }
-                    return Ok(editor.is_destination() || self.selected_index() != selected);
+                    if let Some(index) = selected
+                        && self.batch.as_ref().unwrap().operations[index].kind != kind
+                    {
+                        self.update_proposal(conn, index, kind, ReviewStatus::Pending)?;
+                    }
+                    return Ok(self.file_editor_cursor.is_some()
+                        || editor.is_destination()
+                        || self.editor_index() != selected);
                 }
-                Ok(false)
+                Ok(self.file_editor_cursor.is_some() && !editor.typing())
             }) {
                 Ok(close) => {
                     self.metadata_editor = (!close).then_some(editor);
                     self.message = None;
+                    if advance
+                        && close
+                        && let Some(cursor) = self.file_editor_cursor
+                    {
+                        let rows = self.file_editor_rows();
+                        if cursor + 1 < rows.len() {
+                            self.file_editor_cursor = Some(cursor + 1);
+                            self.edit_file_row(&rows, cursor + 1, KeyCode::Enter);
+                        }
+                    }
                 }
                 Err(error) => {
                     self.metadata_editor = previous.or(Some(editor));
                     self.message = Some(error.to_string());
+                }
+            }
+            return;
+        }
+        if let Some(cursor) = self.file_editor_cursor {
+            let rows = self.file_editor_rows();
+            if let Some(next) = crate::list::navigate(cursor, key, rows.len()) {
+                self.file_editor_cursor = Some(next);
+            } else {
+                match key {
+                    KeyCode::Esc => self.file_editor_cursor = None,
+                    KeyCode::Enter | KeyCode::Tab => {
+                        self.edit_file_row(&rows, cursor, KeyCode::Enter)
+                    }
+                    KeyCode::Char('+') => self.edit_file_row(&rows, cursor, key),
+                    KeyCode::Delete => {
+                        self.message = self
+                            .remove_manual_row(conn, &rows, cursor)
+                            .err()
+                            .map(|error| error.to_string());
+                    }
+                    KeyCode::Char('n') => {
+                        if let Some(row) = rows.get(cursor) {
+                            self.open_manual_editor(row.operation);
+                        }
+                    }
+                    _ => {}
                 }
             }
             return;
@@ -324,13 +406,11 @@ impl Review {
                 self.refresh_rows();
             }
             KeyCode::Char('e') => {
-                if let Some(op) = self.selected() {
-                    if let Some(editor) = crate::metadata_editor::MetadataEditor::new(&op.kind) {
-                        self.metadata_editor = Some(editor.with_target(&op.target));
-                        self.message = None;
-                        return;
-                    }
-                    self.message = Some("Artwork changes are no longer supported".into());
+                if let Some(index) = self.selected_index() {
+                    self.open_operation_editor(index);
+                } else if matches!(self.rows.get(self.cursor), Some((_, Row::File(_)))) {
+                    self.file_editor_cursor = Some(0);
+                    self.message = None;
                 }
             }
             KeyCode::Char(' ' | 'a' | 'r' | 'A' | 'D') => {
@@ -383,15 +463,194 @@ impl Review {
         }
     }
 
+    fn editor_index(&self) -> Option<usize> {
+        match self.file_editor_cursor {
+            Some(cursor) => self.file_editor_rows().get(cursor).map(|row| row.operation),
+            None => self.selected_index(),
+        }
+    }
+
+    fn edit_file_row(&mut self, rows: &[FileEditorRow], cursor: usize, key: KeyCode) {
+        if let Some(selected) = rows.get(cursor) {
+            let row = rows[..cursor]
+                .iter()
+                .rev()
+                .take_while(|row| row.operation == selected.operation)
+                .count();
+            self.open_operation_editor(selected.operation);
+            if let Some(editor) = &mut self.metadata_editor {
+                editor.select_row(row);
+                let _ = editor.key(key);
+                if !editor.typing() {
+                    self.metadata_editor = None;
+                }
+            }
+        }
+    }
+
+    fn open_operation_editor(&mut self, index: usize) {
+        let op = &self.batch.as_ref().unwrap().operations[index];
+        self.metadata_editor = crate::metadata_editor::MetadataEditor::new(&op.kind)
+            .map(|editor| editor.with_target(&op.target).without_field_addition());
+        self.message = self
+            .metadata_editor
+            .is_none()
+            .then(|| "Artwork changes are no longer supported".into());
+    }
+
+    fn open_manual_editor(&mut self, index: usize) -> bool {
+        let op = &self.batch.as_ref().unwrap().operations[index];
+        if op.file_id.is_none() {
+            self.message = Some("Manual fields require an indexed file".into());
+            return false;
+        }
+        let mut editor = crate::metadata_editor::MetadataEditor::new(&OperationKind::UpdateTags {
+            tags: Tags::new(),
+        })
+        .unwrap()
+        .with_target(&op.target);
+        let _ = editor.key(KeyCode::Char('n'));
+        self.metadata_editor = Some(editor);
+        self.adding_manual = true;
+        self.message = None;
+        true
+    }
+
+    fn file_editor_rows(&self) -> Vec<FileEditorRow> {
+        let Some(batch) = &self.batch else {
+            return Vec::new();
+        };
+        let mut rows = Vec::new();
+        let mut source_order = HashMap::new();
+        for index in self.scope(false) {
+            let op = &batch.operations[index];
+            let source = review_editor_source(op);
+            let next_group = source_order.len();
+            source_order.entry(source).or_insert(next_group);
+            let mut push = |field: String, value: String| {
+                rows.push(FileEditorRow {
+                    operation: index,
+                    source: source.to_owned(),
+                    field,
+                    value,
+                });
+            };
+            match &op.kind {
+                OperationKind::UpdateTags { tags } => {
+                    for (field, values) in tags {
+                        if values.is_empty() {
+                            push(field.clone(), " (clear)".into());
+                        }
+                        for value in values {
+                            push(field.clone(), format!(" = {value}"));
+                        }
+                    }
+                }
+                OperationKind::RemoveTags { fields } => {
+                    for field in fields {
+                        push(format!("Remove {field}"), String::new());
+                    }
+                }
+                kind => {
+                    if let Some(path) = destination(kind) {
+                        push("Destination".into(), format!("  {path}"));
+                    } else {
+                        push(label(kind).into(), String::new());
+                    }
+                }
+            }
+        }
+        rows.sort_by_key(|row| source_order[row.source.as_str()]);
+        rows
+    }
+
+    fn add_manual(&mut self, conn: &mut Connection, kind: OperationKind) -> Result<usize> {
+        let source = self
+            .editor_index()
+            .ok_or_else(|| anyhow!("no file selected"))?;
+        let batch = self.batch.as_mut().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let id = tx.query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?;
+        let op = Operation {
+            id,
+            producer_id: operation_store::MANUAL_REVIEW_PRODUCER.into(),
+            kind,
+            review: ReviewStatus::Pending,
+            ..batch.operations[source].clone()
+        };
+        let index = batch.operations.len();
+        operation_store::set_manual_review(&tx, batch, &op, index, true)?;
+        tx.commit()?;
+        batch.operations.push(op.clone());
+        self.undo
+            .entry(batch.id.clone())
+            .or_default()
+            .record(Vec::new(), vec![(index, op)]);
+        self.refresh_rows();
+        Ok(index)
+    }
+
+    fn is_manual(&self, index: usize) -> bool {
+        self.batch.as_ref().unwrap().operations[index].producer_id
+            == operation_store::MANUAL_REVIEW_PRODUCER
+    }
+
+    fn remove_manual_row(
+        &mut self,
+        conn: &mut Connection,
+        rows: &[FileEditorRow],
+        cursor: usize,
+    ) -> Result<()> {
+        let Some(row) = rows.get(cursor) else {
+            return Ok(());
+        };
+        let index = row.operation;
+        if !self.is_manual(index) {
+            return Ok(());
+        }
+        let related = rows.iter().filter(|row| row.operation == index).count();
+        let batch = self.batch.as_mut().unwrap();
+        let op = &batch.operations[index];
+        if related > 1 {
+            let mut editor = crate::metadata_editor::MetadataEditor::new(&op.kind).unwrap();
+            let position = rows[..cursor]
+                .iter()
+                .rev()
+                .take_while(|row| row.operation == index)
+                .count();
+            editor.select_row(position);
+            if let Some(kind) = editor.key(KeyCode::Delete)? {
+                self.update_proposal(conn, index, kind, ReviewStatus::Pending)?;
+            }
+        } else {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            operation_store::set_manual_review(&tx, batch, op, index, false)?;
+            tx.commit()?;
+            let removed = batch.operations.remove(index);
+            self.undo
+                .entry(batch.id.clone())
+                .or_default()
+                .record(vec![(index, removed)], Vec::new());
+            self.refresh_rows();
+            self.clamp_file_editor_cursor();
+        }
+        Ok(())
+    }
+
+    fn clamp_file_editor_cursor(&mut self) {
+        if let Some(cursor) = self.file_editor_cursor {
+            self.file_editor_cursor =
+                Some(cursor.min(self.file_editor_rows().len().saturating_sub(1)));
+        }
+    }
+
     fn update_proposal(
         &mut self,
         conn: &mut Connection,
+        index: usize,
         kind: OperationKind,
         status: ReviewStatus,
     ) -> Result<()> {
-        let index = self
-            .selected_index()
-            .ok_or_else(|| anyhow!("no operation selected"))?;
         let batch = self
             .batch
             .as_mut()
@@ -404,7 +663,20 @@ impl Review {
             .or_default()
             .record(vec![(index, before)], vec![(index, updated)]);
         self.refresh_rows();
+        if let Some(cursor) = self.file_editor_cursor {
+            self.select_file_editor_operation(index, cursor);
+        }
         Ok(())
+    }
+
+    fn select_file_editor_operation(&mut self, index: usize, cursor: usize) {
+        let rows = self.file_editor_rows();
+        self.file_editor_cursor = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.operation == index)
+            .min_by_key(|(position, _)| position.abs_diff(cursor))
+            .map(|(position, _)| position);
     }
 
     fn refresh_rows(&mut self) {
@@ -518,6 +790,17 @@ impl Review {
     pub fn find(&mut self, query: &crate::components::SearchQuery) -> bool {
         if let Some(editor) = &mut self.metadata_editor {
             return editor.find(query);
+        }
+        if let Some(cursor) = self.file_editor_cursor {
+            let rows = self.file_editor_rows();
+            if let Some(index) = query.find(cursor, rows.len(), |index| {
+                let row = &rows[index];
+                query.matches(&[&format!("{}  {}{}", row.source, row.field, row.value)])
+            }) {
+                self.file_editor_cursor = Some(index);
+                return true;
+            }
+            return false;
         }
         let Some(batch) = &self.batch else {
             return false;
@@ -786,7 +1069,7 @@ impl Review {
     }
 
     fn restore_review(&mut self, conn: &mut Connection, direction: Direction) -> Result<()> {
-        let selection = self.selected_index();
+        let selection = self.editor_index();
         let Some(batch) = &mut self.batch else {
             return Ok(());
         };
@@ -796,6 +1079,24 @@ impl Review {
         let Some((expected, target)) = history.change(direction) else {
             return Ok(());
         };
+        if expected.is_empty() || target.is_empty() {
+            let insert = expected.is_empty();
+            let (index, op) = &if insert { target } else { expected }[0];
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            operation_store::set_manual_review(&tx, batch, op, *index, insert)?;
+            tx.commit()?;
+            if insert {
+                batch.operations.insert(*index, op.clone());
+            } else {
+                batch.operations.remove(*index);
+            }
+            history.complete(direction);
+            self.refresh_rows();
+            self.clamp_file_editor_cursor();
+            self.metadata_editor = None;
+            self.adding_manual = false;
+            return Ok(());
+        }
         let tx = conn.transaction()?;
         anyhow::ensure!(
             operation_store::load(&tx, &batch.id)?.as_ref() == Some(batch),
@@ -826,11 +1127,16 @@ impl Review {
         }
         history.complete(direction);
         self.refresh_rows();
+        if let (Some(cursor), Some(index)) = (self.file_editor_cursor, selection) {
+            self.select_file_editor_operation(index, cursor);
+        }
         if let Some(editor) = self.metadata_editor.take()
-            && self.selected_index() == selection
+            && self.editor_index() == selection
         {
             self.metadata_editor = if edited_selection {
-                self.selected().and_then(|op| editor.refreshed(&op.kind))
+                selection
+                    .and_then(|index| self.batch.as_ref()?.operations.get(index))
+                    .and_then(|op| editor.refreshed(&op.kind))
             } else {
                 Some(editor)
             };
@@ -867,10 +1173,13 @@ impl Review {
         let filtering = query.is_some();
         if self.editing() {
             let mut lines = Vec::new();
-            let title = match tree::parent(&self.rows, self.cursor).map(|index| &self.rows[index].1)
-            {
-                Some(Row::File(path)) => format!("Editing {}", path.escape_debug()),
-                _ => "Edit proposal".into(),
+            let title = if let Some((_, Row::File(path))) = self.rows.get(self.cursor) {
+                format!("Editing {}", path.escape_debug())
+            } else {
+                match tree::parent(&self.rows, self.cursor).map(|index| &self.rows[index].1) {
+                    Some(Row::File(path)) => format!("Editing {}", path.escape_debug()),
+                    _ => "Edit proposal".into(),
+                }
             };
             lines.push(Line::styled(title, theme.heading));
             if let Some(message) = &self.message {
@@ -880,8 +1189,78 @@ impl Review {
                 );
             }
             lines.truncate(usize::from(height).saturating_sub(1));
-            if let Some(editor) = &self.metadata_editor {
-                let remaining = usize::from(height).saturating_sub(lines.len());
+            let remaining = usize::from(height).saturating_sub(lines.len());
+            if let Some(mut cursor) = self.file_editor_cursor {
+                let mut rows = self.file_editor_rows();
+                if self.adding_manual {
+                    cursor = rows.len();
+                    rows.push(FileEditorRow {
+                        operation: 0,
+                        source: "Manual".into(),
+                        field: String::new(),
+                        value: String::new(),
+                    });
+                }
+                if self
+                    .metadata_editor
+                    .as_ref()
+                    .is_some_and(|editor| editor.inserting_value())
+                    && let Some(row) = rows.get(cursor)
+                {
+                    let draft = FileEditorRow {
+                        operation: row.operation,
+                        source: row.source.clone(),
+                        field: String::new(),
+                        value: String::new(),
+                    };
+                    cursor += 1;
+                    rows.insert(cursor, draft);
+                }
+                let mut inline = self
+                    .metadata_editor
+                    .as_ref()
+                    .map(|editor| editor.inline_lines(remaining, theme).into_iter());
+                let active = inline.as_mut().and_then(Iterator::next);
+                let popup_height = inline.as_ref().map_or(0, ExactSizeIterator::len);
+                let mut entries = Vec::new();
+                let mut selected = 0;
+                let mut previous_source = None;
+                for (position, change) in rows.iter().enumerate() {
+                    if previous_source != Some(change.source.as_str()) {
+                        entries.push((position, true));
+                        previous_source = Some(change.source.as_str());
+                    }
+                    if position == cursor {
+                        selected = entries.len();
+                    }
+                    entries.push((position, false));
+                }
+                for (_, &(position, heading)) in
+                    crate::list::visible(&entries, selected, remaining.saturating_sub(popup_height))
+                {
+                    let change = &rows[position];
+                    if heading {
+                        lines.push(Line::styled(
+                            format!("{}:", change.source.escape_debug()),
+                            theme.heading,
+                        ));
+                    } else if position == cursor
+                        && let Some(row) = &active
+                    {
+                        lines.push(row.clone());
+                    } else {
+                        lines.push(theme.list_row(
+                            0,
+                            position == cursor,
+                            [
+                                Span::styled(change.field.escape_debug().to_string(), theme.folder),
+                                Span::styled(change.value.escape_debug().to_string(), theme.accent),
+                            ],
+                        ));
+                    }
+                }
+                lines.extend(inline.into_iter().flatten());
+            } else if let Some(editor) = &self.metadata_editor {
                 lines.extend(editor.lines(0, remaining, theme));
             }
             return Text::from(lines);
@@ -1738,6 +2117,14 @@ fn display_tag_values(values: &[String]) -> String {
     }
 }
 
+fn review_editor_source(op: &Operation) -> &str {
+    if op.producer_id == operation_store::MANUAL_REVIEW_PRODUCER {
+        "Manual"
+    } else {
+        &op.producer_id
+    }
+}
+
 fn label(kind: &OperationKind) -> &'static str {
     match kind {
         OperationKind::UpdateTags { .. } | OperationKind::RemoveTags { .. } => "Tags",
@@ -1846,6 +2233,101 @@ mod tests {
         assert_eq!(stored(&conn).review, ReviewStatus::Pending);
         review.key(KeyCode::Char('R'), &mut conn);
         assert_eq!(stored(&conn).review, ReviewStatus::Rejected);
+
+        review.cursor = review
+            .rows
+            .iter()
+            .position(|(_, row)| matches!(row, Row::File(_)))
+            .unwrap();
+        review.key(KeyCode::Char('e'), &mut conn);
+        for key in [
+            KeyCode::Char('n'),
+            KeyCode::Char('b'),
+            KeyCode::Char('p'),
+            KeyCode::Char('m'),
+            KeyCode::Enter,
+            KeyCode::Char('1'),
+            KeyCode::Char('2'),
+            KeyCode::Char('8'),
+            KeyCode::Enter,
+        ] {
+            review.key(key, &mut conn);
+            assert!(review.message.is_none(), "{:?}", review.message);
+        }
+        let view = |review: &Review| review.view(20, &Theme::default()).to_string();
+        let grouped = view(&review);
+        assert!(grouped.contains("test:"));
+        assert!(grouped.contains("artist = First"));
+        assert!(grouped.contains("Manual:"));
+        assert!(view(&review).contains("bpm = 128"));
+        review.key(KeyCode::Char('u'), &mut conn);
+        review.key(KeyCode::Char('u'), &mut conn);
+        assert!(!view(&review).contains("Manual"));
+        review.key(KeyCode::Char('R'), &mut conn);
+        review.key(KeyCode::Char('R'), &mut conn);
+        assert!(view(&review).contains("bpm = 128"));
+
+        review.key(KeyCode::Home, &mut conn);
+        review.key(KeyCode::Tab, &mut conn);
+        for (old, new, confirm) in [
+            ("First", "Edited artist", KeyCode::Tab),
+            ("128", "130", KeyCode::Enter),
+        ] {
+            assert!(review.typing());
+            assert!(view(&review).contains(old));
+            assert!(view(&review).contains("Manual"));
+            assert!(view(&review).contains("test"));
+            review.key(KeyCode::Delete, &mut conn);
+            for ch in new.chars() {
+                review.key(KeyCode::Char(ch), &mut conn);
+            }
+            review.key(confirm, &mut conn);
+            assert!(review.message.is_none());
+            assert_eq!(review.typing(), confirm == KeyCode::Tab);
+            assert!(view(&review).contains(new));
+        }
+
+        review.key(KeyCode::Char('n'), &mut conn);
+        for ch in "genre".chars() {
+            review.key(KeyCode::Char(ch), &mut conn);
+        }
+        review.key(KeyCode::Enter, &mut conn);
+        review.key(KeyCode::Char('X'), &mut conn);
+        review.key(KeyCode::Enter, &mut conn);
+        review.key(KeyCode::Home, &mut conn);
+        review.key(KeyCode::Down, &mut conn);
+        assert!(review.can_remove_row());
+        review.key(KeyCode::Delete, &mut conn);
+        assert!(review.message.is_none());
+        assert!(!view(&review).contains("bpm"));
+        assert!(view(&review).contains("Edited artist"));
+        review.key(KeyCode::Char('u'), &mut conn);
+        let restored = view(&review);
+        assert!(restored.find("bpm = 130").unwrap() < restored.find("genre = X").unwrap());
+        review.key(KeyCode::Char('R'), &mut conn);
+        assert!(!view(&review).contains("bpm"));
+
+        review.key(KeyCode::Home, &mut conn);
+        review.key(KeyCode::Char('+'), &mut conn);
+        assert!(review.typing());
+        assert!(view(&review).contains("artist = Edited artist"));
+        review.key(KeyCode::Char('Y'), &mut conn);
+        review.key(KeyCode::Enter, &mut conn);
+        assert!(view(&review).contains("artist = Y"));
+        assert!(view(&review).contains("artist = Edited artist"));
+
+        let mut review = Review::open(&conn, "music".into());
+        review.cursor = review
+            .rows
+            .iter()
+            .position(|(_, row)| *row == Row::Operation(0))
+            .unwrap();
+        review.key(KeyCode::Char('e'), &mut conn);
+        assert!(view(&review).contains("artist"));
+        review.key(KeyCode::Char('n'), &mut conn);
+        assert!(!review.typing());
+        assert!(!review.shortcuts().contains("Add field"));
+        assert!(!view(&review).contains("bpm"));
     }
 
     #[test]
