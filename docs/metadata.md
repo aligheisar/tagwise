@@ -2,7 +2,36 @@
 
 `tagwise-metadata` provides the `MetadataStore` interface and `LoftyMetadata` implementation. It exposes TagWise-owned snapshots and errors; Lofty types do not appear in the interface or core domain. `read` reads the primary tag, falling back to the first tag when a primary tag is absent. It does not merge multiple tag formats. `read_artwork_details` additionally reports the ID3 picture type code, image dimensions when recognizable, MIME type, description and bytes. A container with no picture type reports 0 (other). The MIME type is `application/octet-stream` if absent.
 
-The supported text field names are `title`, `artist`, `album`, `album_artist`, `genre`, `date`, `track`, `track_total`, `disc`, `disc_total`, `composer`, `comment`, `lyrics`, and `copyright`. Values are ordered lists; setting a field replaces all its values and removing a field removes all of them. Empty lists, empty strings, embedded NULs, duplicate field edits and unknown names are rejected. Field names accept case and separator variants such as `albumArtist`, `albumartist`, and `ALBUM ARTIST`. The aliases `year`, `trackNumber`, `discNumber`, `totalTracks`, and `totalDiscs` resolve to their canonical fields. ID3 lyrics map to unsynchronized lyrics. These are the fields exposed by the snapshot, not an exhaustive listing of all metadata stored in a file. Other fields and format-specific data remain in the file and are checked for preservation when writing. ID3 URL locator items are normalized only for Lofty’s write representation and checked again after reading the staged file.
+## Editable fields
+
+These 35 fields are available in MP3, FLAC, M4A, and MP4 audio.
+
+| Category | Field names |
+| --- | --- |
+| Track and release | `title`, `artist`, `album`, `album_artist`, `release_type`, `genre`, `date`, `release_date`, `original_release_date`, `release_country`, `compilation` |
+| Numbering | `track`, `track_total`, `disc`, `disc_total` |
+| Music and titles | `bpm`, `initial_key`, `mood`, `grouping`, `track_subtitle`, `disc_subtitle` |
+| Credits | `composer`, `conductor`, `lyricist`, `producer`, `engineer`, `remixer`, `label` |
+| Identifiers | `isrc`, `barcode`, `catalog_number` |
+| Text | `comment`, `lyrics`, `copyright`, `language` |
+
+Additional fields verified by format:
+
+| Format | Field names |
+| --- | --- |
+| MP3 | `artist_url`, `publisher_url`, `original_filename`, `tagging_time`, `radio_station_name`, `radio_station_owner`, `rating`, `synchronized_lyrics` |
+| FLAC | `performer`, `arranger`, `publisher`, `description`, `license`, `r128_track_gain`, `r128_album_gain` |
+| M4A / MP4 audio | `podcast`, `podcast_description`, `podcast_category`, `podcast_url`, `podcast_episode_id`, `podcast_keywords`, `parental_advisory` |
+
+Values are ordered lists. Setting a field replaces all its values, and removing a field removes all of them. Empty lists, empty strings, embedded NULs, duplicate field edits, and unknown names are rejected. Field names accept case and separator variants such as `albumArtist`, `albumartist`, and `ALBUM ARTIST`. The aliases `year`, `trackNumber`, `discNumber`, `totalTracks`, and `totalDiscs` resolve to their canonical fields. Other metadata is checked for preservation when writing.
+
+MP3 and MP4 use integer BPM fields. FLAC supports decimal BPM. Use `1` for compilation and podcast flags, `0` for a false compilation flag where the format preserves it, or remove the field to clear the flag. MP3 stores `label` in the ID3 publisher frame (`TPUB`). MP3 ratings use Lofty's `email|stars|play_count` syntax, for example `listener@example.com|3|42`.
+
+The MP3 `lyrics` field uses unsynchronized lyrics. Each value of `synchronized_lyrics` is one JSON object. Use a three-letter language code, a description, a timestamp unit of `milliseconds` or `mpeg_frames`, and timestamp/text pairs in order. Each language and description pair must be unique. For example:
+
+```json
+{"language":"eng","description":"","unit":"milliseconds","lines":[[1000,"First line"],[2000,"Second line"]]}
+```
 
 ## Formats verified with real files
 

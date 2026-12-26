@@ -263,7 +263,14 @@ fn tag_undo_keeps_no_audio_backup_and_artwork_edits_are_rejected() {
                 "edit",
                 "song.mp3",
                 OperationKind::UpdateTags {
-                    tags: BTreeMap::from([("title".into(), vec!["Example".into()])]),
+                    tags: BTreeMap::from([
+                        ("title".into(), vec!["Example".into()]),
+                        ("bpm".into(), vec!["128".into()]),
+                        (
+                            "artist_url".into(),
+                            vec!["https://example.com/artist".into()],
+                        ),
+                    ]),
                 },
             ),
             proposal(
@@ -278,20 +285,17 @@ fn tag_undo_keeps_no_audio_backup_and_artwork_edits_are_rejected() {
     assert_eq!(batch.operations[0].execution, ExecutionStatus::Applied);
     assert_eq!(batch.operations[1].execution, ExecutionStatus::Failed);
     assert!(batch.operations[0].backup_reference.is_none());
-    assert_eq!(
-        LoftyMetadata.read(&root.join("song.mp3")).unwrap().tags["title"],
-        ["Example"]
-    );
+    let tags = LoftyMetadata.read(&root.join("song.mp3")).unwrap().tags;
+    assert_eq!(tags["title"], ["Example"]);
+    assert_eq!(tags["bpm"], ["128"]);
+    assert_eq!(tags["artist_url"], ["https://example.com/artist"]);
     let undo =
         tagwise_operations::rollback_batch(&mut conn, "batch", None, "undo", "later").unwrap();
     assert_eq!(undo.status, BatchStatus::Applied);
-    assert!(
-        !LoftyMetadata
-            .read(&root.join("song.mp3"))
-            .unwrap()
-            .tags
-            .contains_key("title")
-    );
+    let tags = LoftyMetadata.read(&root.join("song.mp3")).unwrap().tags;
+    for field in ["title", "bpm", "artist_url"] {
+        assert!(!tags.contains_key(field));
+    }
     assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
 }
 

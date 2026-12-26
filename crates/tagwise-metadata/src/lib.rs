@@ -8,12 +8,15 @@ use std::path::Path;
 
 use lofty::config::{ParseOptions, ParsingMode, WriteOptions};
 use lofty::file::{FileType, TaggedFile, TaggedFileExt};
+use lofty::id3::v2::Id3v2Tag;
 use lofty::picture::{MimeType, Picture, PictureInformation, PictureType};
 use lofty::probe::Probe;
 use lofty::tag::{ItemKey, ItemValue, Tag, TagExt, TagItem, TagType};
 use tagwise_core::{Artwork, MetadataSnapshot, Tags};
 use tempfile::NamedTempFile;
 use thiserror::Error;
+
+mod synced_lyrics;
 
 /// Errors surfaced by the metadata adapter without exposing Lofty types.
 #[derive(Debug, Error)]
@@ -99,6 +102,47 @@ const FIELDS: &[(&str, ItemKey)] = &[
     ("comment", ItemKey::Comment),
     ("lyrics", ItemKey::Lyrics),
     ("copyright", ItemKey::CopyrightMessage),
+    ("bpm", ItemKey::Bpm),
+    ("initial_key", ItemKey::InitialKey),
+    ("mood", ItemKey::Mood),
+    ("grouping", ItemKey::ContentGroup),
+    ("track_subtitle", ItemKey::TrackSubtitle),
+    ("disc_subtitle", ItemKey::SetSubtitle),
+    ("conductor", ItemKey::Conductor),
+    ("lyricist", ItemKey::Lyricist),
+    ("producer", ItemKey::Producer),
+    ("engineer", ItemKey::Engineer),
+    ("remixer", ItemKey::Remixer),
+    ("label", ItemKey::Label),
+    ("release_date", ItemKey::ReleaseDate),
+    ("original_release_date", ItemKey::OriginalReleaseDate),
+    ("release_country", ItemKey::ReleaseCountry),
+    ("isrc", ItemKey::Isrc),
+    ("barcode", ItemKey::Barcode),
+    ("catalog_number", ItemKey::CatalogNumber),
+    ("language", ItemKey::Language),
+    ("compilation", ItemKey::FlagCompilation),
+    ("artist_url", ItemKey::TrackArtistUrl),
+    ("publisher_url", ItemKey::PublisherUrl),
+    ("original_filename", ItemKey::OriginalFileName),
+    ("tagging_time", ItemKey::TaggingTime),
+    ("radio_station_name", ItemKey::InternetRadioStationName),
+    ("radio_station_owner", ItemKey::InternetRadioStationOwner),
+    ("rating", ItemKey::Popularimeter),
+    ("performer", ItemKey::Performer),
+    ("arranger", ItemKey::Arranger),
+    ("publisher", ItemKey::Publisher),
+    ("description", ItemKey::Description),
+    ("license", ItemKey::License),
+    ("r128_track_gain", ItemKey::R128TrackGain),
+    ("r128_album_gain", ItemKey::R128AlbumGain),
+    ("podcast", ItemKey::FlagPodcast),
+    ("podcast_description", ItemKey::PodcastDescription),
+    ("podcast_category", ItemKey::PodcastSeriesCategory),
+    ("podcast_url", ItemKey::PodcastUrl),
+    ("podcast_episode_id", ItemKey::PodcastGlobalUniqueId),
+    ("podcast_keywords", ItemKey::PodcastKeywords),
+    ("parental_advisory", ItemKey::ParentalAdvisory),
 ];
 
 fn error_chain(error: &dyn std::error::Error) -> String {
@@ -194,15 +238,23 @@ fn snapshot(tag: Option<&Tag>) -> MetadataSnapshot {
     let mut tags = Tags::new();
     let mut artwork = Vec::new();
     if let Some(tag) = tag {
-        for (name, key) in FIELDS {
-            let item_key = if *name == "lyrics" && tag.tag_type() == lofty::tag::TagType::Id3v2 {
-                ItemKey::UnsyncLyrics
-            } else {
-                *key
-            };
-            let values: Vec<_> = tag.get_strings(item_key).map(str::to_owned).collect();
+        for &(name, key) in FIELDS {
+            let item_key = format_key(key, tag.tag_type());
+            let values: Vec<_> = tag
+                .get_strings(item_key)
+                .chain(tag.get_locators(item_key))
+                .map(str::to_owned)
+                .collect();
             if !values.is_empty() {
-                tags.insert((*name).to_owned(), values);
+                tags.insert(name.to_owned(), values);
+            }
+        }
+        if tag.tag_type() == TagType::Id3v2 && tag.has_format_specific_items() {
+            let mut remainder = tag.clone();
+            remainder.clear();
+            let values = synced_lyrics::values(&remainder.into());
+            if !values.is_empty() {
+                tags.insert(synced_lyrics::FIELD.into(), values);
             }
         }
         artwork = tag
@@ -247,6 +299,32 @@ fn remainder(tag: &Tag) -> Result<Vec<u8>, MetadataError> {
     Ok(bytes)
 }
 
+/// Canonical fields available for a supported audio filename.
+pub fn editable_fields(path: &Path) -> Vec<&'static str> {
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default();
+    let format = match extension.to_ascii_lowercase().as_str() {
+        "mp3" => Some(TagType::Id3v2),
+        "flac" => Some(TagType::VorbisComments),
+        "m4a" | "mp4" => Some(TagType::Mp4Ilst),
+        _ => None,
+    };
+    let mut names: Vec<_> = FIELDS
+        .iter()
+        .filter(|&&(_, key)| {
+            format.is_none_or(|format| format_key(key, format).map_key(format).is_some())
+        })
+        .map(|&(name, _)| name)
+        .collect();
+    if format.is_none_or(|format| format == TagType::Id3v2) {
+        names.push(synced_lyrics::FIELD);
+    }
+    names.sort_unstable();
+    names
+}
+
 /// Resolve producer field names to the canonical names used in snapshots.
 pub fn canonical_field(name: &str) -> Result<&'static str, MetadataError> {
     let compact = |name: &str| {
@@ -257,6 +335,7 @@ pub fn canonical_field(name: &str) -> Result<&'static str, MetadataError> {
     };
     let normalized = compact(name.trim());
     match normalized.as_str() {
+        "synchronizedlyrics" => return Ok(synced_lyrics::FIELD),
         "year" => return Ok("date"),
         "tracknumber" => return Ok("track"),
         "discnumber" => return Ok("disc"),
@@ -271,11 +350,17 @@ pub fn canonical_field(name: &str) -> Result<&'static str, MetadataError> {
         .ok_or_else(|| MetadataError::UnsupportedField(name.to_owned()))
 }
 
-fn key_for(name: &str, tag_type: lofty::tag::TagType) -> Result<ItemKey, MetadataError> {
-    if canonical_field(name)? == "lyrics" && tag_type == lofty::tag::TagType::Id3v2 {
-        return Ok(ItemKey::UnsyncLyrics);
+fn format_key(key: ItemKey, tag_type: TagType) -> ItemKey {
+    match (key, tag_type) {
+        (ItemKey::Lyrics, TagType::Id3v2) => ItemKey::UnsyncLyrics,
+        (ItemKey::Label, TagType::Id3v2) => ItemKey::Publisher,
+        (ItemKey::Bpm, TagType::Id3v2 | TagType::Mp4Ilst) => ItemKey::IntegerBpm,
+        _ => key,
     }
-    key(name)
+}
+
+fn key_for(name: &str, tag_type: TagType) -> Result<ItemKey, MetadataError> {
+    Ok(format_key(key(name)?, tag_type))
 }
 
 fn key(name: &str) -> Result<ItemKey, MetadataError> {
@@ -415,6 +500,9 @@ impl LoftyMetadata {
                     TagEdit::Set { field, values } => (field, Some(values)),
                     TagEdit::Remove { field } => (field, None),
                 };
+                if canonical_field(name)? == synced_lyrics::FIELD {
+                    continue;
+                }
                 let key =
                     if canonical_field(name)? == "date" && secondary.tag_type() == TagType::Id3v1 {
                         ItemKey::Year
@@ -468,11 +556,19 @@ impl LoftyMetadata {
             .primary_tag()
             .cloned()
             .unwrap_or_else(|| Tag::new(tagged.primary_tag_type()));
+        let mut lyrics_edit = None;
         for operation in &edit.tags {
             let (name, values) = match operation {
                 TagEdit::Set { field, values } => (field, Some(values)),
                 TagEdit::Remove { field } => (field, None),
             };
+            if canonical_field(name)? == synced_lyrics::FIELD {
+                if tag.tag_type() != TagType::Id3v2 {
+                    return Err(MetadataError::UnsupportedField(name.clone()));
+                }
+                lyrics_edit = Some(operation);
+                continue;
+            }
             let item_key = key_for(name, tag.tag_type())?;
             if item_key.map_key(tag.tag_type()).is_none() {
                 return Err(MetadataError::UnsupportedField(name.clone()));
@@ -480,7 +576,14 @@ impl LoftyMetadata {
             tag.remove_key(item_key);
             if let Some(values) = values {
                 for value in values {
-                    if !tag.push(TagItem::new(item_key, ItemValue::Text(value.clone()))) {
+                    let value = if tag.tag_type() == TagType::Id3v2
+                        && matches!(item_key, ItemKey::TrackArtistUrl | ItemKey::PublisherUrl)
+                    {
+                        ItemValue::Locator(value.clone())
+                    } else {
+                        ItemValue::Text(value.clone())
+                    };
+                    if !tag.push(TagItem::new(item_key, value)) {
                         return Err(MetadataError::UnsupportedField(name.clone()));
                     }
                 }
@@ -507,7 +610,9 @@ impl LoftyMetadata {
                 }
             }
         }
-        let expected = snapshot(Some(&tag));
+        let mut expected = snapshot(Some(&tag));
+        let mut expected_remainder = remainder(&tag)?;
+        let mut has_expected_remainder = tag.has_format_specific_items();
         output.as_file_mut().seek(SeekFrom::Start(0))?;
         let mut opts = ParseOptions::new();
         opts.parsing_mode(ParsingMode::Strict);
@@ -547,7 +652,7 @@ impl LoftyMetadata {
             }
         }
         if write_tag.tag_type() == lofty::tag::TagType::Id3v2 {
-            use lofty::id3::v2::{Frame, FrameId, Id3v2Tag, TextInformationFrame};
+            use lofty::id3::v2::{Frame, FrameId, TextInformationFrame};
             // Lofty's generic ID3 writer parses number pairs as integers,
             // losing leading zeros. Preserve their textual representation.
             let mut id3: Id3v2Tag = write_tag.clone().into();
@@ -574,6 +679,16 @@ impl LoftyMetadata {
                             value,
                         )));
                     }
+                }
+            }
+            if let Some(edit) = lyrics_edit {
+                let values = synced_lyrics::apply(&mut id3, edit)?;
+                let updated: Tag = id3.clone().into();
+                expected_remainder = remainder(&updated)?;
+                has_expected_remainder = updated.has_format_specific_items();
+                expected.tags.remove(synced_lyrics::FIELD);
+                if !values.is_empty() {
+                    expected.tags.insert(synced_lyrics::FIELD.into(), values);
                 }
             }
             id3.save_to(output.as_file_mut(), write_options)
@@ -655,12 +770,12 @@ impl LoftyMetadata {
             ));
         }
         if let Some(after) = written_tag {
-            if remainder(&tag)? != remainder(after)? {
+            if expected_remainder != remainder(after)? {
                 return Err(MetadataError::RoundTrip(
                     "format-specific metadata changed or was lost".into(),
                 ));
             }
-        } else if tag.has_format_specific_items() {
+        } else if has_expected_remainder {
             return Err(MetadataError::RoundTrip(
                 "format-specific metadata was lost".into(),
             ));

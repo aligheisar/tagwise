@@ -93,7 +93,10 @@ Use `h`/`l` to collapse and expand branches. Use `Space` to accept or reset
 the selected branch or proposal, `r` to reject it, and `A`/`R` to accept or
 reject the selected folder or the focused item’s containing folder. Use `J`/`K` on a file to
 reorder it among its siblings. Use `e` on a proposal to edit its destination
-or edit tag fields and values individually. A successful edit
+or edit tag fields and values individually. When adding a field with `n` or
+renaming one with `f`, type to filter suggestions and highlight the best match.
+Press `Enter` to confirm it, or use `↑`/`↓` to select a different field. Use
+`Tab` to fill in the name before confirming. A successful edit
 returns the proposal to pending for another review. The inspector shows the
 proposed changes, with `PgUp`/`PgDn` to scroll. Decisions and edits are saved
 as you make them. Audio files are only changed by the apply workflow.
