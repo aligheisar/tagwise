@@ -195,6 +195,42 @@ fn exits_on_escape_and_restores_terminal() {
 }
 
 #[test]
+fn wheel_reports_each_move_library_selection_one_row() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path();
+    let mut conn = tagwise_database::open(data.join("tagwise.sqlite3")).unwrap();
+    let mut libraries = tagwise_database::LibraryService::new(&mut conn);
+    for name in ["Albums", "Music", "Records"] {
+        let root = data.join(name);
+        std::fs::create_dir(&root).unwrap();
+        libraries.register(name, name, &root, "2026-01-01").unwrap();
+    }
+
+    for (start, wheel) in [
+        ("Albums", b"\x1b[<65;5;5M\r"),
+        ("Records", b"\x1b[<64;5;5M\r"),
+    ] {
+        libraries.select(start).unwrap();
+        let output = run_terminal_steps(data, None, &[("\x1b[?25l", wheel), ("overview", b"q")]);
+        let screen = String::from_utf8_lossy(&output);
+        assert!(screen.contains("\x1b[?1006h"));
+        assert!(screen.contains("\x1b[?1006l"));
+        assert_eq!(selected_name(data), "Music");
+    }
+
+    libraries.select("Albums").unwrap();
+    run_terminal_steps(
+        data,
+        None,
+        &[
+            ("\x1b[?25l", b"\x1b[<65;5;5M\x1b[<65;5;5M\r"),
+            ("overview", b"q"),
+        ],
+    );
+    assert_eq!(selected_name(data), "Records");
+}
+
+#[test]
 fn discovers_a_custom_project_and_shows_its_manifest_error() {
     let data = tempfile::tempdir().unwrap();
     let project = data.path().join("plugins/bad-plugin");
@@ -223,7 +259,7 @@ fn adds_switches_and_remembers_libraries() {
         None,
         &[
             ("Add library", keys.as_bytes()),
-            ("Records/", b"\x0e\x10\x0e\r"),
+            ("Records/", b"\x1b[<65;5;5M\r"),
             ("complete", b"q"),
         ],
     );

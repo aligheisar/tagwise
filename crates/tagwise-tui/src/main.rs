@@ -26,7 +26,10 @@ use std::{
 
 use anyhow::Result;
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEventKind},
+    event::{
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+        MouseEvent, MouseEventKind,
+    },
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
@@ -73,7 +76,7 @@ fn run() -> Result<()> {
     enable_raw_mode()?;
     let result = (|| -> Result<()> {
         let mut stdout = io::stdout();
-        execute!(stdout, EnterAlternateScreen)?;
+        execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
         let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
         let theme = theme::Theme::default();
         let mut overview = None;
@@ -175,8 +178,22 @@ fn run() -> Result<()> {
             if !event::poll(timeout)? {
                 continue;
             }
-            let Event::Key(key) = event::read()? else {
-                continue;
+            let key = match event::read()? {
+                Event::Key(key) => key,
+                // Without mouse capture, terminals can emit several arrow keys per wheel tick.
+                Event::Mouse(MouseEvent {
+                    kind: kind @ (MouseEventKind::ScrollUp | MouseEventKind::ScrollDown),
+                    modifiers,
+                    ..
+                }) => {
+                    let code = if kind == MouseEventKind::ScrollUp {
+                        KeyCode::Up
+                    } else {
+                        KeyCode::Down
+                    };
+                    KeyEvent::new(code, modifiers)
+                }
+                _ => continue,
             };
             if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
                 continue;
@@ -575,7 +592,12 @@ fn run() -> Result<()> {
         Ok(())
     })();
     let raw = disable_raw_mode();
-    let screen = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
+    let screen = execute!(
+        io::stdout(),
+        DisableMouseCapture,
+        LeaveAlternateScreen,
+        crossterm::cursor::Show
+    );
     result?;
     raw?;
     screen?;
