@@ -55,7 +55,7 @@ pub struct Review {
     collapsed_files: HashSet<String>,
     cursor: usize,
     viewport: crate::list::Viewport,
-    details_scroll: usize,
+    details_scroll: std::cell::Cell<u16>,
     metadata_editor: Option<crate::metadata_editor::MetadataEditor>,
     undo: HashMap<String, Undo<ReviewChanges>>,
     message: Option<String>,
@@ -80,7 +80,7 @@ impl Review {
             collapsed_files: HashSet::new(),
             cursor: 0,
             viewport: crate::list::Viewport::default(),
-            details_scroll: 0,
+            details_scroll: std::cell::Cell::new(0),
             metadata_editor: None,
             undo: HashMap::new(),
             message: None,
@@ -203,7 +203,7 @@ impl Review {
         });
         self.rebuild_rows();
         self.cursor = 0;
-        self.details_scroll = 0;
+        self.details_scroll.set(0);
         self.message = result.err().map(|error| error.to_string());
     }
 
@@ -276,7 +276,7 @@ impl Review {
         let key = tree::navigation_key(key);
         if let Some(position) = crate::list::edge(key, self.rows.len()) {
             self.cursor = position;
-            self.details_scroll = 0;
+            self.details_scroll.set(0);
             return;
         }
         if matches!(key, KeyCode::Char('[' | ']')) {
@@ -302,18 +302,20 @@ impl Review {
             KeyCode::Left | KeyCode::Right | KeyCode::Enter => self.tree_key(key),
             KeyCode::Up | KeyCode::Char('k') => {
                 self.cursor = self.cursor.saturating_sub(1);
-                self.details_scroll = 0;
+                self.details_scroll.set(0);
                 self.message = None;
             }
             KeyCode::Down | KeyCode::Char('j') => {
                 self.cursor = (self.cursor + 1).min(self.rows.len().saturating_sub(1));
-                self.details_scroll = 0;
+                self.details_scroll.set(0);
                 self.message = None;
             }
-            KeyCode::PageUp => self.details_scroll = self.details_scroll.saturating_sub(1),
+            KeyCode::PageUp => self
+                .details_scroll
+                .set(self.details_scroll.get().saturating_sub(1)),
             KeyCode::PageDown => {
-                self.details_scroll =
-                    (self.details_scroll + 1).min(self.detail_lines().len().saturating_sub(1))
+                self.details_scroll
+                    .set(self.details_scroll.get().saturating_add(1));
             }
             KeyCode::Char('v') => {
                 self.show_all_changes = !self.show_all_changes;
@@ -374,11 +376,11 @@ impl Review {
                 {
                     self.cursor = next;
                 }
-                self.details_scroll = 0;
+                self.details_scroll.set(0);
             }
             Some((_, Row::Operation(_))) => {
                 self.cursor = (self.cursor + 1).min(self.rows.len().saturating_sub(1));
-                self.details_scroll = 0;
+                self.details_scroll.set(0);
             }
             _ => {}
         }
@@ -423,7 +425,7 @@ impl Review {
             .chain(target.iter())
             .find_map(|focused| self.rows.iter().position(|(_, row)| row == focused))
             .unwrap_or_else(|| self.cursor.min(self.rows.len().saturating_sub(1)));
-        self.details_scroll = 0;
+        self.details_scroll.set(0);
     }
 
     fn rebuild_rows(&mut self) {
@@ -559,7 +561,7 @@ impl Review {
             .iter()
             .position(|row| row == &rows[index])
             .unwrap_or(self.cursor);
-        self.details_scroll = 0;
+        self.details_scroll.set(0);
         true
     }
 
@@ -674,12 +676,12 @@ impl Review {
             && tree::update_branch(key, path, collapsed)
         {
             self.rebuild_rows();
-            self.details_scroll = 0;
+            self.details_scroll.set(0);
         } else if key == KeyCode::Left
             && let Some(parent) = tree::parent(&self.rows, self.cursor)
         {
             self.cursor = parent;
-            self.details_scroll = 0;
+            self.details_scroll.set(0);
         }
     }
 
@@ -1198,13 +1200,16 @@ impl Review {
         Some(tags)
     }
 
-    pub fn inspector(&self) -> Text<'static> {
-        Text::from(
-            self.detail_lines()
-                .into_iter()
-                .skip(self.details_scroll)
-                .collect::<Vec<_>>()
-                .join("\n"),
+    pub fn inspector(
+        &self,
+        area: ratatui::layout::Rect,
+        theme: &Theme,
+    ) -> ratatui::widgets::Paragraph<'static> {
+        crate::components::scrollable_inspector(
+            Text::from(self.detail_lines().join("\n")),
+            theme,
+            area,
+            &self.details_scroll,
         )
     }
 
@@ -1526,6 +1531,21 @@ fn validate_review(conn: &Connection, candidate: &Operation, earlier: &[Operatio
 }
 
 fn tag_diff(before: Option<&Tags>, field: &str, values: &[String]) -> String {
+    if field.eq_ignore_ascii_case("lyrics") {
+        let old = match before {
+            Some(tags) => tags.get(field).map_or_else(
+                || "(unset)".into(),
+                |values| crate::components::inspector_lyrics(values),
+            ),
+            None => "(unavailable)".into(),
+        };
+        let after = if values.is_empty() {
+            "(remove)".into()
+        } else {
+            crate::components::inspector_lyrics(values)
+        };
+        return format!("Previous lyrics\n{old}\n\nProposed lyrics\n{after}\n");
+    }
     let old = match before {
         Some(tags) => tags
             .get(field)

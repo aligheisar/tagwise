@@ -444,6 +444,45 @@ pub fn inspector<'a>(mut details: Text<'a>, theme: &Theme) -> ratatui::widgets::
         .wrap(ratatui::widgets::Wrap { trim: true })
 }
 
+pub fn inspector_lyrics(values: &[String]) -> String {
+    let lyrics = values
+        .join("\n\n")
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let mut display = String::new();
+    for character in lyrics.chars() {
+        match character {
+            '\n' => display.push('\n'),
+            '\t' => display.push_str("    "),
+            character if character.is_control() => display.extend(character.escape_debug()),
+            character => display.push(character),
+        }
+    }
+    display
+}
+
+pub fn scrollable_inspector(
+    details: Text<'static>,
+    theme: &Theme,
+    area: ratatui::layout::Rect,
+    scroll: &std::cell::Cell<u16>,
+) -> ratatui::widgets::Paragraph<'static> {
+    let paragraph = inspector(details, theme);
+    if scroll.get() == 0 {
+        return paragraph;
+    }
+    let width = theme.panel(" Inspector ").inner(area).width;
+    // line_count includes the panel's vertical borders and takes the inner width.
+    let max_scroll = paragraph
+        .line_count(width)
+        .saturating_sub(usize::from(area.height));
+    let offset = usize::from(scroll.get())
+        .min(max_scroll)
+        .min(usize::from(u16::MAX - area.height)) as u16;
+    scroll.set(offset);
+    paragraph.scroll((offset, 0))
+}
+
 pub struct Shortcuts(String);
 
 impl Shortcuts {
@@ -500,6 +539,28 @@ pub fn progress_meter(ratio: f64, theme: &Theme) -> ratatui::widgets::Gauge<'sta
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inspector_scroll_reaches_the_end_of_a_wrapped_property() {
+        use ratatui::{buffer::Buffer, layout::Rect, widgets::Widget};
+        use std::cell::Cell;
+
+        let area = Rect::new(0, 0, 12, 4);
+        let theme = Theme::default();
+        let scroll = Cell::new(u16::MAX);
+        let mut buffer = Buffer::empty(area);
+        scrollable_inspector(
+            Text::from("Lyrics: first second third finale"),
+            &theme,
+            area,
+            &scroll,
+        )
+        .render(area, &mut buffer);
+
+        assert_eq!(scroll.get(), 3);
+        let last_line: String = (1..11).map(|x| buffer[(x, 2)].symbol()).collect();
+        assert_eq!(last_line.trim(), "finale");
+    }
 
     #[test]
     fn search_wraps_and_keeps_the_prompt_open_when_no_row_matches() {

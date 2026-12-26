@@ -25,6 +25,7 @@ pub struct Overview {
     rows: Vec<(usize, Row)>,
     collapsed: HashSet<String>,
     cursor: usize,
+    details_scroll: std::cell::Cell<u16>,
     viewport: crate::list::Viewport,
     error: Option<String>,
 }
@@ -48,6 +49,7 @@ impl Overview {
             rows: Vec::new(),
             collapsed: HashSet::new(),
             cursor: 0,
+            details_scroll: std::cell::Cell::new(0),
             viewport: crate::list::Viewport::default(),
             error,
         };
@@ -86,15 +88,30 @@ impl Overview {
             }
         }
         self.rebuild();
-        self.cursor = self
+        let cursor = self
             .rows
             .iter()
             .position(|row| row == &rows[index])
             .unwrap_or(self.cursor);
+        self.cursor = cursor;
+        self.details_scroll.set(0);
         true
     }
 
     pub fn key(&mut self, key: KeyCode) {
+        match key {
+            KeyCode::PageUp => {
+                self.details_scroll
+                    .set(self.details_scroll.get().saturating_sub(1));
+                return;
+            }
+            KeyCode::PageDown => {
+                self.details_scroll
+                    .set(self.details_scroll.get().saturating_add(1));
+                return;
+            }
+            _ => {}
+        }
         let key = tree::navigation_key(key);
         if matches!(key, KeyCode::Left | KeyCode::Right | KeyCode::Enter)
             && let Some((_, row)) = self.rows.get(self.cursor)
@@ -106,12 +123,19 @@ impl Overview {
             } else if key == KeyCode::Left
                 && let Some(parent) = tree::parent(&self.rows, self.cursor)
             {
-                self.cursor = parent;
+                self.select(parent);
             }
             return;
         }
         if let Some(cursor) = crate::list::navigate(self.cursor, key, self.rows.len()) {
+            self.select(cursor);
+        }
+    }
+
+    fn select(&mut self, cursor: usize) {
+        if self.cursor != cursor {
             self.cursor = cursor;
+            self.details_scroll.set(0);
         }
     }
 
@@ -215,12 +239,25 @@ impl Overview {
         Text::from(lines)
     }
 
-    pub fn inspector(&self) -> Text<'static> {
+    pub fn inspector(
+        &self,
+        area: ratatui::layout::Rect,
+        theme: &Theme,
+    ) -> ratatui::widgets::Paragraph<'static> {
+        crate::components::scrollable_inspector(
+            Text::from(self.detail_lines().join("\n")),
+            theme,
+            area,
+            &self.details_scroll,
+        )
+    }
+
+    fn detail_lines(&self) -> Vec<String> {
         let (file, artwork_count) = match self.rows.get(self.cursor) {
             Some((_, Row::File(index))) => &self.files[*index],
-            Some((_, Row::Folder(path))) => return Text::from(format!("{}/", path.escape_debug())),
+            Some((_, Row::Folder(path))) => return vec![format!("{}/", path.escape_debug())],
             None => {
-                return Text::from("File details appear here when the library has indexed files.");
+                return vec!["File details appear here when the library has indexed files.".into()];
             }
         };
         let mut lines = vec![
@@ -228,13 +265,20 @@ impl Overview {
             format!("{} bytes  ·  {} artwork", file.state.size, artwork_count),
         ];
         for (key, values) in &file.metadata.tags {
+            if key.eq_ignore_ascii_case("lyrics") {
+                lines.push(format!(
+                    "Lyrics\n{}",
+                    crate::components::inspector_lyrics(values)
+                ));
+                continue;
+            }
             lines.push(format!(
                 "{}: {}",
                 key.escape_debug(),
                 values.join(", ").escape_debug()
             ));
         }
-        Text::from(lines.join("\n"))
+        lines
     }
 }
 
@@ -271,6 +315,49 @@ mod tests {
             overview.view(8, &Theme::default()).lines[0].to_string(),
             "Could not load library index"
         );
+    }
+
+    #[test]
+    fn page_keys_scroll_inspector_and_selection_resets_it() {
+        let mut conn = tagwise_database::open_in_memory().unwrap();
+        let library = tagwise_database::LibraryService::new(&mut conn)
+            .register("music", "Music", Path::new("."), "2026-01-01")
+            .unwrap();
+        let mut overview = Overview::load(&conn, &library);
+        let file = IndexedFile {
+            id: "track".into(),
+            library_id: library.id,
+            path: "track.mp3".into(),
+            missing: false,
+            state: tagwise_core::ExpectedFileState {
+                size: 12,
+                modified_unix_nanos: 0,
+                content_hash: None,
+            },
+            metadata: tagwise_core::MetadataSnapshot {
+                tags: [("artist".into(), vec!["Example".into()])].into(),
+                artwork: Vec::new(),
+            },
+        };
+        overview.tree.push(&file.path, 0);
+        overview.tree.push("track2.mp3", 1);
+        let mut second_file = file.clone();
+        second_file.path = "track2.mp3".into();
+        overview.files.push((file, 0));
+        overview.files.push((second_file, 0));
+        overview.rebuild();
+
+        overview.key(KeyCode::PageDown);
+        assert_eq!(overview.cursor, 0);
+        assert_eq!(overview.details_scroll.get(), 1);
+        overview.key(KeyCode::PageUp);
+        assert_eq!(overview.details_scroll.get(), 0);
+        overview.key(KeyCode::PageDown);
+        overview.key(KeyCode::Down);
+        assert_eq!(overview.cursor, 1);
+        assert_eq!(overview.details_scroll.get(), 0);
+        overview.key(KeyCode::PageUp);
+        assert_eq!(overview.details_scroll.get(), 0);
     }
 
     use std::path::Path;
