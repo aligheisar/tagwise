@@ -152,3 +152,32 @@ pub fn folder_label(
         theme.folder,
     )
 }
+
+/// Visit the ancestors of a row in the fully expanded tree, nearest first.
+pub fn ancestors<T>(rows: &[(usize, T)], index: usize) -> impl Iterator<Item = &T> {
+    let mut depth = rows[index].0;
+    rows[..index].iter().rev().filter_map(move |(level, row)| {
+        if *level < depth {
+            depth = *level;
+            Some(row)
+        } else {
+            None
+        }
+    })
+}
+
+/// Keep matching rows and their ancestors in display order.
+pub fn filter<T>(rows: Vec<(usize, T)>, matches: impl Fn(&T) -> bool) -> Vec<(usize, T)> {
+    let mut keep = vec![false; rows.len()];
+    let mut pending_depth = None;
+    for (index, (depth, row)) in rows.iter().enumerate().rev() {
+        if matches(row) || pending_depth.is_some_and(|child| *depth < child) {
+            keep[index] = true;
+            pending_depth = Some(*depth);
+        }
+    }
+    rows.into_iter()
+        .zip(keep)
+        .filter_map(|(row, keep)| keep.then_some(row))
+        .collect()
+}

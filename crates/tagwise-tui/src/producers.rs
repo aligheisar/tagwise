@@ -406,6 +406,39 @@ impl Producers {
         }
     }
 
+    pub fn searchable(&self) -> bool {
+        !self.loading() && !self.typing() && self.removing.is_none()
+    }
+
+    pub fn find(&mut self, query: &crate::components::SearchQuery) -> bool {
+        if let Some(config) = self.creation.as_mut().or(self.config.as_mut()) {
+            return config.find(query);
+        }
+        let matches = |id: &str| {
+            query.matches(&[id])
+                || self.registry.producers.get(id).is_some_and(|producer| {
+                    let metadata = producer.metadata();
+                    query.matches(&[&metadata.title, &metadata.name])
+                })
+        };
+        let found = if let Some(cursor) = &mut self.picker {
+            query
+                .find(*cursor, self.ids.len(), |index| matches(&self.ids[index]))
+                .map(|index| (cursor, index))
+        } else {
+            query
+                .find(self.cursor, self.steps.len(), |index| {
+                    matches(&self.steps[index].producer_id)
+                })
+                .map(|index| (&mut self.cursor, index))
+        };
+        if let Some((cursor, index)) = found {
+            *cursor = index;
+            return true;
+        }
+        false
+    }
+
     pub fn key(&mut self, key: KeyCode) {
         if let Some(direction) = Direction::from_key(key) {
             if let Some((_, steps)) = self.undo.change(direction) {

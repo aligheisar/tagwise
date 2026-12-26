@@ -146,6 +146,123 @@ impl TextInput {
     }
 }
 
+/// A find prompt that can be shared by screens with selectable rows.
+pub struct Search {
+    input: TextInput,
+    no_match: bool,
+}
+
+impl Search {
+    pub fn new() -> Self {
+        Self {
+            input: TextInput::new(String::new(), InputKind::Text),
+            no_match: false,
+        }
+    }
+
+    /// Return true when the prompt should close.
+    pub fn key(&mut self, key: KeyCode, find: impl FnOnce(&SearchQuery) -> bool) -> bool {
+        let previous = self.input.value().to_owned();
+        match self.input.key(key) {
+            Edit::Cancel => true,
+            Edit::Confirm(value) => {
+                let value = value.trim();
+                if value.is_empty()
+                    || find(&SearchQuery {
+                        text: value.to_lowercase(),
+                        backward: false,
+                    })
+                {
+                    return true;
+                }
+                self.no_match = true;
+                false
+            }
+            Edit::Pending => {
+                if self.input.value() != previous {
+                    self.no_match = false;
+                }
+                false
+            }
+        }
+    }
+
+    pub fn query(&self) -> Option<SearchQuery> {
+        let value = self.input.value().trim();
+        (!value.is_empty()).then(|| SearchQuery {
+            text: value.to_lowercase(),
+            backward: false,
+        })
+    }
+
+    pub fn line(&self, theme: &Theme) -> Line<'static> {
+        let mut spans = vec![Span::styled(" Find / ", theme.accent)];
+        spans.extend(self.input.spans(theme));
+        if self.no_match {
+            spans.push(Span::styled("  No matches", theme.warning));
+        }
+        Line::from(spans)
+    }
+}
+
+pub struct SearchQuery {
+    text: String,
+    backward: bool,
+}
+
+impl SearchQuery {
+    pub fn matches(&self, fields: &[&str]) -> bool {
+        fields
+            .iter()
+            .any(|field| field.to_lowercase().contains(&self.text))
+    }
+
+    pub fn set_backward(&mut self, backward: bool) {
+        self.backward = backward;
+    }
+
+    pub fn highlight(&self, text: &mut Text<'static>, theme: &Theme) {
+        for line in &mut text.lines {
+            let label = line.to_string();
+            if !label.starts_with('>') && self.matches(&[&label]) {
+                line.style = line.style.patch(theme.search_match);
+            }
+        }
+    }
+
+    pub fn filter_text(
+        &self,
+        mut text: Text<'static>,
+        height: u16,
+        theme: &Theme,
+    ) -> Text<'static> {
+        text.lines.retain(|line| self.matches(&[&line.to_string()]));
+        if text.lines.is_empty() {
+            text.lines.push(Line::styled("No matches", theme.warning));
+        }
+        text.lines.truncate(usize::from(height));
+        text
+    }
+
+    pub fn find(
+        &self,
+        cursor: usize,
+        len: usize,
+        matches: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
+        let start = cursor.saturating_add(1).min(len);
+        if self.backward {
+            let split = cursor.min(len);
+            (0..split)
+                .rev()
+                .chain((split..len).rev())
+                .find(|&index| matches(index))
+        } else {
+            (start..len).chain(0..start).find(|&index| matches(index))
+        }
+    }
+}
+
 pub fn cycle_choice<'a, T: PartialEq>(
     choices: &'a [T],
     current: Option<&T>,
@@ -194,6 +311,16 @@ impl<T: Clone + PartialEq> MultiSelect<T> {
             }
         }
         Edit::Pending
+    }
+
+    pub fn find(&mut self, query: &SearchQuery, choices: &[T], label: impl Fn(&T) -> &str) -> bool {
+        let found = query.find(self.cursor, choices.len(), |index| {
+            query.matches(&[label(&choices[index])])
+        });
+        if let Some(index) = found {
+            self.cursor = index;
+        }
+        found.is_some()
     }
 
     pub fn view(
@@ -266,8 +393,9 @@ pub fn inspector<'a>(mut details: Text<'a>, theme: &Theme) -> ratatui::widgets::
 pub struct Shortcuts(String);
 
 impl Shortcuts {
-    pub fn new(keys: &str) -> Self {
-        Self(format!("{keys}  ·  ? Help"))
+    pub fn new(keys: &str, show_help: bool) -> Self {
+        let help = if show_help { "  ·  ? Help" } else { "" };
+        Self(format!("{keys}{help}"))
     }
 
     pub fn height(&self, width: u16) -> u16 {
@@ -318,6 +446,37 @@ pub fn progress_meter(ratio: f64, theme: &Theme) -> ratatui::widgets::Gauge<'sta
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_wraps_and_keeps_the_prompt_open_when_no_row_matches() {
+        let mut search = Search::new();
+        assert!(!search.key(KeyCode::Char('É'), |_| unreachable!()));
+        assert!(!search.key(KeyCode::Enter, |_| false));
+        assert!(search.no_match);
+        assert!(search.key(KeyCode::Enter, |query| {
+            let rows = ["Étude", "Overture"];
+            assert_eq!(
+                query.find(1, rows.len(), |index| query.matches(&[rows[index]])),
+                Some(0)
+            );
+            true
+        }));
+        assert!(search.key(KeyCode::Esc, |_| unreachable!()));
+    }
+
+    #[test]
+    fn repeat_search_wraps_in_both_directions() {
+        let mut query = SearchQuery {
+            text: "track".into(),
+            backward: false,
+        };
+        let matches = |index| index == 0 || index == 2 || index == 4;
+        assert_eq!(query.find(2, 5, matches), Some(4));
+        assert_eq!(query.find(4, 5, matches), Some(0));
+        query.set_backward(true);
+        assert_eq!(query.find(2, 5, matches), Some(0));
+        assert_eq!(query.find(0, 5, matches), Some(4));
+    }
 
     #[test]
     fn cursor_rendering_keeps_text_and_width_fixed() {

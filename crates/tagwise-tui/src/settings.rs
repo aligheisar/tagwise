@@ -83,6 +83,16 @@ impl Settings {
         }
     }
 
+    pub fn find(&mut self, query: &crate::components::SearchQuery) -> bool {
+        let found = query.find(self.cursor, 2, |index| {
+            query.matches(&[["Scan mode", "Inspector"][index]])
+        });
+        if let Some(index) = found {
+            self.cursor = index;
+        }
+        found.is_some()
+    }
+
     pub fn key(&mut self, key: KeyCode, conn: &Connection, preferences: &mut Preferences) {
         if let Some(position) = crate::list::edge(key, 2) {
             self.cursor = position;

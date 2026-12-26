@@ -81,6 +81,9 @@ fn run() -> Result<()> {
             .startup_library()
             .map(|id| scan::Scan::start(plugins.database.clone(), id, preferences.scan_mode()));
         let mut help = false;
+        let mut search: Option<components::Search> = None;
+        let mut last_find = None;
+        let mut last_scope = None;
         let mut shortcuts = shortcuts::Shortcuts::default();
         let mut producers: Option<producers::Producers> = None;
         let mut cached_producers = None;
@@ -113,24 +116,29 @@ fn run() -> Result<()> {
             if let Some(scan) = &mut scan {
                 scan.update();
             }
-            terminal.draw(|frame| {
-                workspace::draw(
-                    frame,
-                    workspace::Workspace {
-                        theme: &theme,
-                        welcome: &welcome,
-                        overview: overview.as_ref(),
-                        scan: scan.as_ref(),
-                        producers: producers.as_ref(),
-                        review: review.as_ref(),
-                        apply: apply.as_ref(),
-                        history: history.as_ref(),
-                        settings: settings.as_ref(),
-                        show_inspector: preferences.show_inspector,
-                        help,
-                    },
-                )
-            })?;
+            let mut workspace = workspace::Workspace {
+                theme: &theme,
+                welcome: &welcome,
+                overview: overview.as_ref(),
+                scan: scan.as_ref(),
+                producers: producers.as_ref(),
+                review: review.as_ref(),
+                apply: apply.as_ref(),
+                history: history.as_ref(),
+                settings: settings.as_ref(),
+                show_inspector: preferences.show_inspector,
+                help,
+                search: search.as_ref(),
+                last_find: None,
+            };
+            let scope = workspace.search_scope();
+            if last_scope != Some(scope) {
+                last_find = None;
+                last_scope = Some(scope);
+            }
+            let searchable = workspace.searchable();
+            workspace.last_find = last_find.as_ref().filter(|_| searchable);
+            terminal.draw(|frame| workspace::draw(frame, workspace))?;
             let working = history.as_ref().is_some_and(history::History::running)
                 || apply.as_ref().is_some_and(apply::Apply::running)
                 || review.as_ref().is_some_and(review::Review::running)
@@ -160,6 +168,63 @@ fn run() -> Result<()> {
                 if matches!(key.code, KeyCode::Esc | KeyCode::Char('?')) {
                     help = false;
                 }
+                continue;
+            }
+            let mut find = |query: &components::SearchQuery| {
+                if let Some(screen) = &mut settings {
+                    screen.find(query)
+                } else if let Some(screen) = &mut history {
+                    screen.find(query)
+                } else if let Some(screen) = &mut apply {
+                    screen.find(query)
+                } else if let Some(screen) = &mut review {
+                    screen.find(query)
+                } else if let Some(screen) = &mut producers {
+                    screen.find(query)
+                } else if let Some(screen) = &mut overview {
+                    screen.find(query)
+                } else {
+                    welcome.find(query)
+                }
+            };
+            if let Some(prompt) = &mut search {
+                if let Some(code) = shortcuts.key(key, true, false, false)
+                    && prompt.key(code, &mut find)
+                {
+                    if code == KeyCode::Enter {
+                        last_find = prompt.query();
+                    }
+                    search = None;
+                }
+                continue;
+            }
+            if searchable && let Some(query) = &mut last_find {
+                match key.code {
+                    KeyCode::Char('n' | 'N')
+                        if !key.modifiers.intersects(
+                            crossterm::event::KeyModifiers::CONTROL
+                                | crossterm::event::KeyModifiers::ALT,
+                        ) =>
+                    {
+                        shortcuts.clear();
+                        query.set_backward(key.code == KeyCode::Char('N'));
+                        find(query);
+                        continue;
+                    }
+                    KeyCode::Esc => {
+                        last_find = None;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            if searchable
+                && key.code == KeyCode::Char('/')
+                && key.modifiers.is_empty()
+                && key.kind == KeyEventKind::Press
+            {
+                shortcuts.clear();
+                search = Some(components::Search::new());
                 continue;
             }
             if key.code == KeyCode::Char('?')

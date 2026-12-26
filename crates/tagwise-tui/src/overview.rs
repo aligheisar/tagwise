@@ -11,6 +11,7 @@ use crate::{
     tree::{self, Entry, Tree},
 };
 
+#[derive(PartialEq, Eq)]
 enum Row {
     Folder(String),
     File(usize),
@@ -53,14 +54,42 @@ impl Overview {
     }
 
     fn rebuild(&mut self) {
-        self.rows.clear();
-        self.tree.visit(&self.collapsed, |depth, entry| {
+        self.rows = self.build_rows(&self.collapsed);
+    }
+
+    fn build_rows(&self, collapsed: &HashSet<String>) -> Vec<(usize, Row)> {
+        let mut rows = Vec::new();
+        self.tree.visit(collapsed, |depth, entry| {
             let row = match entry {
                 Entry::Folder(path) => Row::Folder(path.into()),
                 Entry::File(index) => Row::File(*index),
             };
-            self.rows.push((depth, row));
+            rows.push((depth, row));
         });
+        rows
+    }
+
+    pub fn find(&mut self, query: &crate::components::SearchQuery) -> bool {
+        let rows = self.build_rows(&HashSet::new());
+        let current = self.rows.get(self.cursor);
+        let cursor = current.and_then(|row| rows.iter().position(|candidate| candidate == row));
+        let Some(index) = query.find(cursor.unwrap_or(usize::MAX), rows.len(), |index| {
+            self.matches(query, &rows[index].1)
+        }) else {
+            return false;
+        };
+        for ancestor in tree::ancestors(&rows, index) {
+            if let Row::Folder(path) = ancestor {
+                self.collapsed.remove(path);
+            }
+        }
+        self.rebuild();
+        self.cursor = self
+            .rows
+            .iter()
+            .position(|row| row == &rows[index])
+            .unwrap_or(self.cursor);
+        true
     }
 
     pub fn key(&mut self, key: KeyCode) {
@@ -84,7 +113,39 @@ impl Overview {
         }
     }
 
+    fn matches(&self, query: &crate::components::SearchQuery, row: &Row) -> bool {
+        let path = match row {
+            Row::Folder(path) => path,
+            Row::File(index) => &self.files[*index].0.path,
+        };
+        query.matches(&[path])
+    }
+
     pub fn view(&self, height: u16, theme: &Theme) -> Text<'static> {
+        self.render(height, theme, &self.rows, self.cursor, None)
+    }
+
+    pub fn filter(
+        &self,
+        height: u16,
+        theme: &Theme,
+        query: &crate::components::SearchQuery,
+    ) -> Text<'static> {
+        let rows = tree::filter(self.build_rows(&HashSet::new()), |row| {
+            self.matches(query, row)
+        });
+        self.render(height, theme, &rows, 0, Some(query))
+    }
+
+    fn render(
+        &self,
+        height: u16,
+        theme: &Theme,
+        rows: &[(usize, Row)],
+        cursor: usize,
+        query: Option<&crate::components::SearchQuery>,
+    ) -> Text<'static> {
+        let filtering = query.is_some();
         if let Some(error) = &self.error {
             return Text::from(vec![
                 Line::styled("Could not load library index", theme.danger),
@@ -112,15 +173,17 @@ impl Overview {
                 ),
             ]),
         ];
-        if self.files.is_empty() {
+        if filtering && rows.is_empty() {
+            lines.push(Line::styled("No matches", theme.warning));
+        } else if self.files.is_empty() {
             lines.push(crate::components::Status::Muted.line("No indexed files yet", theme));
         }
         let count = usize::from(height).saturating_sub(lines.len());
-        for (index, (depth, row)) in crate::list::visible(&self.rows, self.cursor, count) {
+        for (index, (depth, row)) in crate::list::visible(rows, cursor, count) {
             let content = match row {
                 Row::Folder(path) => vec![tree::folder_label(
                     tree::name(path),
-                    self.collapsed.contains(path),
+                    !filtering && self.collapsed.contains(path),
                     "/",
                     theme,
                 )],
@@ -136,7 +199,11 @@ impl Overview {
                     spans
                 }
             };
-            lines.push(theme.list_row(*depth, index == self.cursor, content));
+            let mut line = theme.list_row(*depth, !filtering && index == cursor, content);
+            if query.is_some_and(|query| self.matches(query, row)) {
+                line.style = line.style.patch(theme.search_match);
+            }
+            lines.push(line);
         }
         Text::from(lines)
     }

@@ -7,7 +7,7 @@ use ratatui::{
 
 use crate::{
     apply::Apply,
-    components::{self, Shortcuts, Status},
+    components::{self, Search, SearchQuery, Shortcuts, Status},
     history::History,
     overview::Overview,
     producers::Producers,
@@ -30,9 +30,52 @@ pub struct Workspace<'a> {
     pub settings: Option<&'a Settings>,
     pub show_inspector: bool,
     pub help: bool,
+    pub search: Option<&'a Search>,
+    pub last_find: Option<&'a SearchQuery>,
+}
+
+impl Workspace<'_> {
+    pub fn search_scope(&self) -> (&'static str, bool) {
+        if self.settings.is_some() {
+            ("Settings", false)
+        } else if self.history.is_some() {
+            ("History", false)
+        } else if self.apply.is_some() {
+            ("Apply", false)
+        } else if let Some(review) = self.review {
+            ("Review", review.editing())
+        } else if self.scan.is_some() {
+            ("Scan", false)
+        } else if let Some(producers) = self.producers {
+            ("Producers", producers.editing())
+        } else if self.overview.is_some() {
+            ("Overview", false)
+        } else {
+            ("Libraries", self.welcome.editing())
+        }
+    }
+
+    pub fn searchable(&self) -> bool {
+        if self.settings.is_some() {
+            true
+        } else if let Some(screen) = self.history {
+            !screen.running() && !screen.confirming()
+        } else if let Some(screen) = self.apply {
+            !screen.running() && !screen.confirming()
+        } else if let Some(screen) = self.review {
+            !screen.running() && !screen.typing()
+        } else if self.scan.is_some() {
+            false
+        } else if let Some(screen) = self.producers {
+            screen.searchable()
+        } else {
+            self.overview.is_some() || !self.welcome.editing()
+        }
+    }
 }
 
 pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
+    let searchable = workspace.searchable();
     let Workspace {
         theme,
         welcome,
@@ -45,6 +88,8 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         settings,
         show_inspector,
         help,
+        search,
+        last_find,
     } = workspace;
     let area = frame.area();
     let section = if settings.is_some() {
@@ -115,7 +160,20 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
     } else {
         welcome.shortcuts()
     };
-    let shortcuts = Shortcuts::new(shortcuts);
+    let search_shortcuts;
+    let shortcuts = if search.is_some() {
+        "Enter Jump to match  ·  Esc Clear filter"
+    } else if searchable {
+        search_shortcuts = if last_find.is_some() {
+            format!("{shortcuts}  ·  / Find  ·  n/N Next/previous match")
+        } else {
+            format!("{shortcuts}  ·  / Find")
+        };
+        &search_shortcuts
+    } else {
+        shortcuts
+    };
+    let shortcuts = Shortcuts::new(shortcuts, search.is_none());
     let footer_height = shortcuts.height(area.width);
     let [header, body, footer] = Layout::vertical([
         Constraint::Length(1),
@@ -253,28 +311,57 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
     } else {
         Layout::vertical([Constraint::Min(0), Constraint::Length(0)]).areas(workspace)
     };
-    let [content_area, meter] = Layout::vertical([
+    let [prompt, content_area, meter] = Layout::vertical([
+        Constraint::Length(u16::from(search.is_some())),
         Constraint::Min(0),
         Constraint::Length(u16::from(progress.is_some() && workspace.height >= 8)),
     ])
     .areas(block.inner(workspace));
-    let text = if let Some(settings) = settings {
-        settings.view()
-    } else if let Some(history) = history {
-        history.view(content_area.height, theme)
-    } else if let Some(apply) = apply {
-        apply.view(theme)
-    } else if let Some(review) = review {
-        review.view(content_area.height, theme)
-    } else if let Some(scan) = scan {
-        scan.view(theme)
-    } else if let Some(producers) = producers {
-        producers.view(content_area.height, theme)
-    } else if let Some(overview) = overview {
-        overview.view(content_area.height, theme)
-    } else {
-        welcome.view(content_area.height, theme)
+    let view = |height| {
+        if let Some(settings) = settings {
+            settings.view()
+        } else if let Some(history) = history {
+            history.view(height, theme)
+        } else if let Some(apply) = apply {
+            apply.view(theme)
+        } else if let Some(review) = review {
+            review.view(height, theme)
+        } else if let Some(scan) = scan {
+            scan.view(theme)
+        } else if let Some(producers) = producers {
+            producers.view(height, theme)
+        } else if let Some(overview) = overview {
+            overview.view(height, theme)
+        } else {
+            welcome.view(height, theme)
+        }
     };
+    let height = content_area.height;
+    let live_query = search.and_then(Search::query);
+    let mut text = if let Some(query) = &live_query {
+        if settings.is_none() && history.is_none() && apply.is_none() {
+            if let Some(review) = review {
+                review.filter(height, theme, query)
+            } else if scan.is_none()
+                && producers.is_none()
+                && let Some(overview) = overview
+            {
+                overview.filter(height, theme, query)
+            } else {
+                query.filter_text(view(u16::MAX), height, theme)
+            }
+        } else {
+            query.filter_text(view(u16::MAX), height, theme)
+        }
+    } else {
+        view(height)
+    };
+    if let Some(query) = live_query
+        .as_ref()
+        .or(last_find.filter(|_| search.is_none()))
+    {
+        query.highlight(&mut text, theme);
+    }
     let content = Paragraph::new(text).style(theme.text);
     let content = if settings.is_some()
         || apply.is_some()
@@ -288,6 +375,9 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
     };
     frame.render_widget(block.style(theme.text), workspace);
     frame.render_widget(content, content_area);
+    if let Some(search) = search {
+        frame.render_widget(Paragraph::new(search.line(theme)), prompt);
+    }
     if let Some(ratio) = progress.filter(|_| meter.height > 0) {
         frame.render_widget(components::progress_meter(ratio, theme), meter);
     }

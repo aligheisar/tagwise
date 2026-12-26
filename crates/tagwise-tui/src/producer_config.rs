@@ -76,6 +76,22 @@ impl Config {
         }
     }
 
+    pub fn find(&mut self, query: &crate::components::SearchQuery) -> bool {
+        if let Some(editor) = &mut self.choices {
+            let ArgumentKind::MultiSelect { choices } = &self.fields[self.cursor].kind else {
+                unreachable!()
+            };
+            return editor.find(query, choices, String::as_str);
+        }
+        let found = query.find(self.cursor, self.fields.len(), |index| {
+            query.matches(&[&self.fields[index].name])
+        });
+        if let Some(index) = found {
+            self.cursor = index;
+        }
+        found.is_some()
+    }
+
     pub fn key(&mut self, key: KeyCode) {
         if !self.editing()
             && let Some(direction) = Direction::from_key(key)

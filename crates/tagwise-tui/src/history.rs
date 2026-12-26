@@ -140,6 +140,39 @@ impl History {
         self.confirmation.is_some()
     }
 
+    pub fn find(&mut self, query: &crate::components::SearchQuery) -> bool {
+        let found = if let Some(detail) = &self.detail {
+            query
+                .find(self.cursor, detail.batch.operations.len(), |index| {
+                    let op = &detail.batch.operations[index];
+                    let destination = match &op.kind {
+                        OperationKind::MoveFile { destination, .. } => destination.as_str(),
+                        _ => "",
+                    };
+                    query.matches(&[
+                        &op.target,
+                        destination,
+                        &op.producer_id,
+                        &format!("{:?}", op.execution),
+                    ])
+                })
+                .map(|index| (&mut self.cursor, index))
+        } else {
+            query
+                .find(self.batch_cursor, self.batches.len(), |index| {
+                    let (id, status, created) = &self.batches[index];
+                    query.matches(&[id, &status.replace('_', " "), created])
+                })
+                .map(|index| (&mut self.batch_cursor, index))
+        };
+        if let Some((cursor, index)) = found {
+            *cursor = index;
+            self.scroll = 0;
+            return true;
+        }
+        false
+    }
+
     pub fn shortcuts(&self) -> &'static str {
         if self.running() {
             "Rolling back…"
