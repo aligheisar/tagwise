@@ -409,7 +409,7 @@ fn producer_project(data: &std::path::Path, id: &str, title: &str, arguments: se
         "protocol_version": 1,
         "payload": {"type": "metadata", "metadata": {
             "id": id, "name": id, "title": title, "description": "Test producer",
-            "version": "1", "tags": [], "arguments": arguments
+            "version": "1", "tags": ["test-category"], "arguments": arguments
         }}
     });
     std::fs::write(
@@ -442,7 +442,8 @@ fn keeps_confirmed_arguments_when_reopening_a_step() {
         &[
             ("\x1b[?25l", b"\x1b[Zp"),
             ("Press a to add a producer", b"a"),
-            ("Typed Producer", b"\r j\r9\r"),
+            ("test-category", b"\x1b[6~\x1b[6~\x1b[6~\x1b[6~"),
+            ("[default]", b"\r j\r9\r"),
             ("constraints", b"\x7f3\rj j\rMix\r"),
             ("prefix: Mix", b"\r"),
             ("Mix▏", b"extraq"),
