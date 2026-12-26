@@ -232,7 +232,7 @@ impl Review {
         } else if let Some(editor) = &self.metadata_editor {
             editor.shortcuts()
         } else {
-            "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  Space Accept/reset  ·  a/r Accept/reject  ·  A/D Accept/reject all  ·  u/R Undo/redo  ·  e Edit  ·  p Apply  ·  [/] Switch batch  ·  v All proposals/effects  ·  PgUp/PgDn Details  ·  Esc/b Back  ·  q Quit"
+            "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  -/+ Collapse/expand  ·  Space Accept/reset  ·  a/r Accept/reject  ·  A/D Accept/reject all  ·  u/R Undo/redo  ·  e Edit  ·  Enter Apply  ·  [/] Switch batch  ·  v All proposals/effects  ·  PgUp/PgDn Details  ·  Esc/b Back  ·  q Quit"
         }
     }
 
@@ -300,6 +300,7 @@ impl Review {
         }
         match key {
             KeyCode::Left | KeyCode::Right => self.tree_key(key),
+            KeyCode::Char('-' | '+') => self.tree_level(key),
             KeyCode::Up | KeyCode::Char('k') => {
                 self.cursor = self.cursor.saturating_sub(1);
                 self.details_scroll.set(0);
@@ -459,15 +460,6 @@ impl Review {
             (messages && self.organizer_batch(batch)).then_some((0, Row::Diagnostics)),
             skipped.then_some((0, Row::Skipped)),
         ];
-        if batch.operations.is_empty() && blocked.is_empty() {
-            result.extend(trailing_rows.into_iter().flatten());
-            return result;
-        }
-        result.push((0, Row::Folder(String::new())));
-        if !expanded && self.collapsed_folders.contains("") {
-            result.extend(trailing_rows.into_iter().flatten());
-            return result;
-        }
         let mut tree = Tree::default();
         let mut groups = Vec::<(&str, Vec<usize>)>::new();
         let mut file_indices = HashMap::new();
@@ -489,7 +481,6 @@ impl Review {
         for (index, path) in blocked {
             tree.push(path, TreeItem::Blocked(index));
         }
-        let mut rows = Vec::new();
         let empty = HashSet::new();
         let collapsed = if expanded {
             &empty
@@ -497,8 +488,8 @@ impl Review {
             &self.collapsed_folders
         };
         tree.visit(collapsed, |depth, entry| match entry {
-            Entry::Folder(path) => rows.push((depth + 1, Row::Folder(path.into()))),
-            Entry::File(TreeItem::Blocked(index)) => rows.push((depth + 1, Row::Blocked(*index))),
+            Entry::Folder(path) => result.push((depth, Row::Folder(path.into()))),
+            Entry::File(TreeItem::Blocked(index)) => result.push((depth, Row::Blocked(*index))),
             Entry::File(TreeItem::Group(index)) => {
                 let (path, operations) = &groups[*index];
                 if let [index] = operations.as_slice()
@@ -507,22 +498,21 @@ impl Review {
                         OperationKind::MoveFile { .. }
                     )
                 {
-                    rows.push((depth + 1, Row::Operation(*index)));
+                    result.push((depth, Row::Operation(*index)));
                     return;
                 }
-                rows.push((depth + 1, Row::File((*path).into())));
+                result.push((depth, Row::File((*path).into())));
                 if expanded || !self.collapsed_files.contains(*path) {
                     let effects = self.effect_indices(batch, operations);
-                    rows.extend(
+                    result.extend(
                         operations
                             .iter()
                             .filter(|index| self.show_all_changes || effects.contains(index))
-                            .map(|&index| (depth + 2, Row::Operation(index))),
+                            .map(|&index| (depth + 1, Row::Operation(index))),
                     );
                 }
             }
         });
-        result.extend(rows);
         result.extend(trailing_rows.into_iter().flatten());
         result
     }
@@ -572,14 +562,6 @@ impl Review {
         row: &Row,
     ) -> bool {
         match row {
-            Row::Folder(path) if path.is_empty() => {
-                let label = if self.organizer_batch(batch) {
-                    "Organize by Artist"
-                } else {
-                    "Library root"
-                };
-                query.matches(&[label])
-            }
             Row::Folder(path) | Row::File(path) => query.matches(&[path]),
             Row::Operation(index) => {
                 let op = &batch.operations[*index];
@@ -683,6 +665,28 @@ impl Review {
             self.cursor = parent;
             self.details_scroll.set(0);
         }
+    }
+
+    fn tree_level(&mut self, key: KeyCode) {
+        let collapse = key == KeyCode::Char('-');
+        let Some(depth) = tree::branch_level(&self.rows, collapse, |row| match row {
+            Row::Folder(path) => Some(self.collapsed_folders.contains(path)),
+            Row::File(path) => Some(self.collapsed_files.contains(path)),
+            _ => None,
+        }) else {
+            return;
+        };
+        if collapse {
+            self.cursor = tree::level_cursor(&self.rows, self.cursor, depth);
+        }
+        for (_, row) in self.rows.iter().filter(|(level, _)| *level == depth) {
+            match row {
+                Row::Folder(path) => tree::update_branch(key, path, &mut self.collapsed_folders),
+                Row::File(path) => tree::update_branch(key, path, &mut self.collapsed_files),
+                _ => false,
+            };
+        }
+        self.refresh_rows();
     }
 
     fn selected_index(&self) -> Option<usize> {
@@ -931,21 +935,12 @@ impl Review {
         };
         for (index, (depth, row)) in visible {
             let content = match row {
-                Row::Folder(path) => {
-                    let label = if path.is_empty() && organizer {
-                        "Organize by Artist"
-                    } else if path.is_empty() {
-                        "Library root"
-                    } else {
-                        tree::name(path)
-                    };
-                    vec![tree::folder_label(
-                        label,
-                        !filtering && self.collapsed_folders.contains(path),
-                        &self.folder_summary(path, batch),
-                        theme,
-                    )]
-                }
+                Row::Folder(path) => vec![tree::folder_label(
+                    tree::name(path),
+                    !filtering && self.collapsed_folders.contains(path),
+                    &self.folder_summary(path, batch),
+                    theme,
+                )],
                 Row::File(path) => vec![
                     Span::styled(
                         format!(
@@ -1738,7 +1733,7 @@ mod tests {
 
         review
             .collapsed_folders
-            .extend([String::new(), "album".into(), "albums".into()]);
+            .extend(["album".into(), "albums".into()]);
         review.cursor = 0;
         review.rebuild_rows();
         let target = review.batch.as_ref().unwrap().operations[1].target.clone();
@@ -1827,7 +1822,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![0, 1],
         );
-        review.cursor = 1;
+        assert!(matches!(&review.rows[0], (0, Row::File(path)) if path == "Track.mp3"));
         let details = review.detail_lines().join("\n");
         assert!(details.contains("Filename → Track (Remix).mp3"));
         assert!(details.contains("Title input: Track (Remix) · from add-remix"));
@@ -1903,6 +1898,18 @@ mod tests {
         )
         .unwrap();
         let mut review = Review::open(&conn, "music".into());
+        assert!(matches!(&review.rows[0], (0, Row::Folder(path)) if path == "Artist"));
+        review.key(KeyCode::Char('-'), &mut conn);
+        assert!(review.collapsed_folders.contains("Artist/Album"));
+        assert!(!review.collapsed_folders.contains("Artist"));
+        assert!(!review.rows.iter().any(|(_, row)| *row == Row::Blocked(0)));
+        review.key(KeyCode::Char('-'), &mut conn);
+        assert!(review.collapsed_folders.contains("Artist"));
+        review.key(KeyCode::Char('+'), &mut conn);
+        assert!(!review.collapsed_folders.contains("Artist"));
+        assert!(review.collapsed_folders.contains("Artist/Album"));
+        review.key(KeyCode::Char('+'), &mut conn);
+        assert!(!review.collapsed_folders.contains("Artist/Album"));
         let visible = review.view(30, &Theme::default());
         let visible = visible
             .lines

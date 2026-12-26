@@ -126,11 +126,11 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
             "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  PgUp/PgDn Scroll details  ·  J/K Reorder  ·  a Add producer  ·  Enter Configure  ·  x Run steps  ·  X Run selected  ·  n Create custom  ·  dd/Delete Remove step  ·  u/R Undo/redo  ·  r Refresh  ·  Esc/b Back"
         }
     } else if overview.is_some() && scan.is_some_and(Scan::running) {
-        "↑↓ j/k Browse  ·  Home/gg and End/G First/last  ·  PgUp/PgDn Scroll details  ·  Esc Cancel scan"
+        "↑↓ j/k Browse  ·  Home/gg and End/G First/last  ·  -/+ Collapse/expand  ·  PgUp/PgDn Scroll details  ·  Esc Cancel scan"
     } else if overview.is_some() && scan.is_some() {
-        "↑↓ j/k Browse  ·  Home/gg and End/G First/last  ·  PgUp/PgDn Scroll details  ·  s Scan  ·  Esc Dismiss scan  ·  b Libraries"
+        "↑↓ j/k Browse  ·  Home/gg and End/G First/last  ·  -/+ Collapse/expand  ·  PgUp/PgDn Scroll details  ·  s Scan  ·  Esc Dismiss scan  ·  b Libraries"
     } else if overview.is_some() {
-        "↑↓ j/k Browse  ·  Home/gg and End/G First/last  ·  PgUp/PgDn Scroll details  ·  s Scan  ·  Esc/b Libraries"
+        "↑↓ j/k Browse  ·  Home/gg and End/G First/last  ·  -/+ Collapse/expand  ·  PgUp/PgDn Scroll details  ·  s Scan  ·  Esc/b Libraries"
     } else if scan.is_some_and(Scan::running) && !welcome.editing() {
         "↑↓ j/k Move  ·  Esc Cancel scan"
     } else {

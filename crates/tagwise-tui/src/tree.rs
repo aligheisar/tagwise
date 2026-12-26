@@ -122,8 +122,8 @@ pub fn update_branch(
 ) -> bool {
     use crossterm::event::KeyCode;
     match key {
-        KeyCode::Left => collapsed.insert(path.to_owned()),
-        KeyCode::Right => collapsed.remove(path),
+        KeyCode::Left | KeyCode::Char('-') => collapsed.insert(path.to_owned()),
+        KeyCode::Right | KeyCode::Char('+') => collapsed.remove(path),
         _ => false,
     }
 }
@@ -133,6 +133,27 @@ pub fn parent<T>(rows: &[(usize, T)], cursor: usize) -> Option<usize> {
     rows[..cursor]
         .iter()
         .rposition(|(parent, _)| parent < depth)
+}
+
+pub fn branch_level<T>(
+    rows: &[(usize, T)],
+    collapse: bool,
+    is_collapsed: impl Fn(&T) -> Option<bool>,
+) -> Option<usize> {
+    let depths = rows
+        .iter()
+        .filter_map(|(depth, row)| (is_collapsed(row) == Some(!collapse)).then_some(*depth));
+    if collapse { depths.max() } else { depths.min() }
+}
+
+pub fn level_cursor<T>(rows: &[(usize, T)], cursor: usize, depth: usize) -> usize {
+    if rows[cursor].0 <= depth {
+        return cursor;
+    }
+    rows[..cursor]
+        .iter()
+        .rposition(|(level, _)| *level == depth)
+        .unwrap_or(cursor)
 }
 
 pub fn folder_label(

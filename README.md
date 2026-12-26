@@ -100,7 +100,8 @@ returns the proposal to pending for another review. The inspector shows the
 proposed changes, with `PgUp`/`PgDn` to scroll. Decisions and edits are saved
 as you make them. Audio files are only changed by the apply workflow.
 
-Press `p` in review, then `Enter` to confirm applying the accepted operations.
+Press `Enter` in review to open the apply confirmation, then press `Enter` again to apply the accepted operations.
+In Overview and Review, `-` collapses the deepest open level across the tree and `+` opens the shallowest collapsed level.
 The Apply panel shows recorded progress, conflicts, and failures. Conflicting
 files are skipped. When the run finishes, press `Enter` or `Esc` to return to
 the refreshed library overview.

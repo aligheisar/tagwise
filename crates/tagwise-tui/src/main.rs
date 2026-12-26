@@ -411,7 +411,7 @@ fn run() -> Result<()> {
                             &mut plugins.conn,
                         ),
                         KeyCode::Esc | KeyCode::Char('b') => review = None,
-                        KeyCode::Char('p') => {
+                        KeyCode::Enter if key.kind == KeyEventKind::Press => {
                             apply = screen
                                 .batch_to_apply()
                                 .map(|batch| apply::Apply::new(batch, screen.apply_summary()));
@@ -498,8 +498,10 @@ fn run() -> Result<()> {
                     _ => {
                         let movement = tree::navigation_key(key.code);
                         if !scan_running
-                            && (matches!(movement, KeyCode::Left | KeyCode::Right)
-                                || list::navigate(0, movement, 0).is_some())
+                            && (matches!(
+                                movement,
+                                KeyCode::Left | KeyCode::Right | KeyCode::Char('-' | '+')
+                            ) || list::navigate(0, movement, 0).is_some())
                         {
                             scan = None;
                         }
