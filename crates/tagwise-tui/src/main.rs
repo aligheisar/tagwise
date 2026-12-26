@@ -147,6 +147,7 @@ fn run() -> Result<()> {
                 history: history.as_ref(),
                 settings: settings.as_ref(),
                 show_inspector: preferences.show_inspector,
+                review_diff_layout: preferences.review_diff_layout,
                 help: help.as_mut(),
                 search: search.as_ref(),
                 last_find: None,

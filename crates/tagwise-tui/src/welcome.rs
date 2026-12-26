@@ -229,7 +229,7 @@ impl Welcome {
             .filter(|library| !self.unavailable.contains_key(&library.id))
     }
 
-    pub fn inspector(&self) -> Text<'static> {
+    pub fn inspector(&self, theme: &crate::theme::Theme) -> Text<'static> {
         let Some(library) = self.libraries.get(self.cursor) else {
             return Text::from("Add a folder to register a library.");
         };
@@ -240,11 +240,11 @@ impl Welcome {
         } else {
             "Enter to make active"
         };
-        Text::from(format!(
-            "{}\n{status}\nFolder: {}",
-            library.name.escape_debug(),
-            library.root.escape_debug()
-        ))
+        Text::from(vec![
+            Line::raw(library.name.escape_debug().to_string()),
+            Line::styled(status.to_owned(), theme.muted),
+            Line::from_iter(theme.key_value("Folder", library.root.escape_debug().to_string())),
+        ])
     }
 
     pub fn confirming(&self) -> bool {

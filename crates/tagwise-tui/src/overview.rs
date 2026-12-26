@@ -272,40 +272,40 @@ impl Overview {
         theme: &Theme,
     ) -> ratatui::widgets::Paragraph<'static> {
         crate::components::scrollable_inspector(
-            Text::from(self.detail_lines().join("\n")),
+            self.details(theme),
             theme,
             area,
             &self.details_scroll,
         )
     }
 
-    fn detail_lines(&self) -> Vec<String> {
+    fn details(&self, theme: &Theme) -> Text<'static> {
         let (file, artwork_count) = match self.rows.get(self.cursor) {
             Some((_, Row::File(index))) => &self.files[*index],
-            Some((_, Row::Folder(path))) => return vec![format!("{}/", path.escape_debug())],
+            Some((_, Row::Folder(path))) => return Text::raw(format!("{}/", path.escape_debug())),
             None => {
-                return vec!["File details appear here when the library has indexed files.".into()];
+                return Text::raw("File details appear here when the library has indexed files.");
             }
         };
         let mut lines = vec![
-            file.path.escape_debug().to_string(),
-            format!("{} bytes  ·  {} artwork", file.state.size, artwork_count),
+            Line::raw(file.path.escape_debug().to_string()),
+            Line::styled(
+                format!("{} bytes  ·  {} artwork", file.state.size, artwork_count),
+                theme.muted,
+            ),
         ];
         for (key, values) in &file.metadata.tags {
             if key.eq_ignore_ascii_case("lyrics") {
-                lines.push(format!(
-                    "Lyrics\n{}",
-                    crate::components::inspector_lyrics(values)
-                ));
+                lines.push(Line::from(theme.key_label("Lyrics")));
+                lines.extend(Text::raw(crate::components::inspector_lyrics(values)).lines);
                 continue;
             }
-            lines.push(format!(
-                "{}: {}",
+            lines.push(Line::from_iter(theme.key_value(
                 key.escape_debug(),
-                values.join(", ").escape_debug()
-            ));
+                values.join(", ").escape_debug().to_string(),
+            )));
         }
-        lines
+        Text::from(lines)
     }
 }
 

@@ -1,3 +1,4 @@
+use crate::settings::ReviewDiffLayout;
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -1199,18 +1200,25 @@ impl Review {
         &self,
         area: ratatui::layout::Rect,
         theme: &Theme,
+        layout: ReviewDiffLayout,
     ) -> ratatui::widgets::Paragraph<'static> {
         crate::components::scrollable_inspector(
-            Text::from(self.detail_lines().join("\n")),
+            Text::from(self.detail_lines(theme, layout)),
             theme,
             area,
             &self.details_scroll,
         )
     }
 
-    fn file_details(&self, path: &str, batch: &OperationBatch) -> Vec<String> {
+    fn file_details(
+        &self,
+        path: &str,
+        batch: &OperationBatch,
+        theme: &Theme,
+        layout: ReviewDiffLayout,
+    ) -> Vec<Line<'static>> {
         let indices = self.scope(false);
-        let mut lines = vec![path.escape_debug().to_string()];
+        let mut lines = vec![Line::raw(path.escape_debug().to_string())];
         let baseline = indices
             .first()
             .and_then(|&index| self.baseline(&batch.operations[index]));
@@ -1232,41 +1240,52 @@ impl Review {
                 }
             }
         }
-        lines.push("Accepted effects".into());
+        lines.extend([
+            Line::default(),
+            Line::styled("Accepted effects", theme.heading),
+        ]);
         if final_path != path {
-            lines.push(format!("Filename → {}", final_path.escape_debug()));
+            lines.extend(location_diff(path, final_path, theme, layout).lines);
         }
         for (field, values) in &final_tags {
             if baseline.is_none_or(|tags| tags.get(field).map_or(&[][..], Vec::as_slice) != values)
             {
-                lines.push(tag_diff(baseline, field, values));
+                lines.extend(tag_diff(baseline, field, values, theme, layout).lines);
             }
         }
         if artwork.is_some() {
-            lines.push("Artwork change queued".into());
+            lines.push(Line::styled("Artwork change queued", theme.success));
         }
-        if lines.len() == 2 {
-            lines.push("No net change".into());
+        if lines.len() == 3 {
+            lines.push(Line::styled("No net change", theme.muted));
         }
-        lines.push("Proposed producer steps".into());
+        lines.extend([
+            Line::default(),
+            Line::styled("Proposed producer steps", theme.heading),
+        ]);
         let mut projected = baseline.cloned().unwrap_or_default();
         for index in indices {
             let op = &batch.operations[index];
-            lines.push(format!(
-                "{} · {}",
-                op.producer_id.escape_debug(),
-                apply_label(op)
-            ));
+            lines.push(Line::from(vec![
+                Span::styled(
+                    op.producer_id.escape_debug().to_string(),
+                    theme.file.add_modifier(ratatui::style::Modifier::BOLD),
+                ),
+                Span::styled(" · ", theme.muted),
+                apply_status(op, theme),
+            ]));
             if let Some(&input) = self.title_inputs.get(&index) {
-                lines.push(title_read(&batch.operations[input]));
+                lines.push(title_read(&batch.operations[input], theme));
             }
             if let Some(path) = destination(&op.kind) {
-                lines.push(format!("To: {}", path.escape_debug()));
+                lines.extend(location_diff(&op.target, path, theme, layout).lines);
             }
             let mut changes = Tags::new();
             apply_tag_changes(&mut changes, &op.kind);
             for (field, values) in changes {
-                lines.push(tag_diff(baseline.map(|_| &projected), &field, &values));
+                lines.extend(
+                    tag_diff(baseline.map(|_| &projected), &field, &values, theme, layout).lines,
+                );
             }
             apply_tag_changes(&mut projected, &op.kind);
         }
@@ -1278,12 +1297,16 @@ impl Review {
             if self.missing_paths.contains(destination))
     }
 
-    fn organizer_details(&self, batch: &OperationBatch, index: usize, path: &str) -> Vec<String> {
+    fn organizer_details(
+        &self,
+        batch: &OperationBatch,
+        index: usize,
+        path: &str,
+        theme: &Theme,
+        layout: ReviewDiffLayout,
+    ) -> Vec<Line<'static>> {
         let op = &batch.operations[index];
-        let mut lines = vec![
-            format!("From: {}", op.target.escape_debug()),
-            format!("To: {}", path.escape_debug()),
-        ];
+        let mut lines = location_diff(&op.target, path, theme, layout).lines;
         let tags = self.projected_tags(batch, index);
         if let Some((field, artist, album, single)) =
             tags.as_ref().and_then(tagwise_builtins::organization_tags)
@@ -1305,8 +1328,10 @@ impl Review {
                 None if single => "Tagged single".into(),
                 None => "No album tag".into(),
             };
-            lines.push(format!("Why: {reason}"));
-            lines.push(format!("{field} = {}", artist.escape_debug()));
+            lines.push(Line::from_iter(theme.key_value("Why", reason)));
+            lines.push(Line::from_iter(
+                theme.key_value(field, artist.escape_debug().to_string()),
+            ));
         }
         if matches!(
             op.kind,
@@ -1315,22 +1340,30 @@ impl Review {
                 ..
             }
         ) {
-            lines.push("Remove source folders if empty after the move".into());
+            lines.push(Line::styled(
+                "Remove source folders if empty after the move",
+                theme.muted,
+            ));
         }
         if self.reuses_missing_path(&op.kind) {
-            lines.push("Reusing a missing path. The earlier entry stays in history.".into());
+            lines.push(Line::styled(
+                "Reusing a missing path. The earlier entry stays in history.",
+                theme.warning,
+            ));
         }
         lines
     }
 
-    fn detail_lines(&self) -> Vec<String> {
+    fn detail_lines(&self, theme: &Theme, layout: ReviewDiffLayout) -> Vec<Line<'static>> {
         match self.rows.get(self.cursor).map(|(_, row)| row) {
             Some(Row::Diagnostics) => {
                 return self
                     .diagnostics
                     .iter()
                     .filter_map(|notice| match notice {
-                        BatchNotice::Message(message) => Some(message.escape_debug().to_string()),
+                        BatchNotice::Message(message) => {
+                            Some(Line::raw(message.escape_debug().to_string()))
+                        }
                         BatchNotice::Placement(_) => None,
                     })
                     .collect();
@@ -1340,11 +1373,11 @@ impl Review {
                     .placements()
                     .filter(|notice| notice.destination.is_none())
                     .map(|notice| {
-                        format!(
-                            "{} · {}",
-                            notice.source.escape_debug(),
-                            notice.reason.escape_debug()
-                        )
+                        Line::from(vec![
+                            Span::raw(notice.source.escape_debug().to_string()),
+                            Span::styled(" · ", theme.muted),
+                            Span::styled(notice.reason.escape_debug().to_string(), theme.warning),
+                        ])
                     })
                     .collect();
             }
@@ -1353,23 +1386,30 @@ impl Review {
                     unreachable!()
                 };
                 return vec![
-                    format!("From: {}", notice.source.escape_debug()),
-                    format!(
-                        "To: {}",
-                        notice
-                            .destination
-                            .as_deref()
-                            .unwrap_or_default()
-                            .escape_debug()
+                    Line::from_iter(
+                        theme.key_value("From", notice.source.escape_debug().to_string()),
                     ),
-                    format!("Blocked: {}", notice.reason.escape_debug()),
+                    Line::from_iter(
+                        theme.key_value(
+                            "To",
+                            notice
+                                .destination
+                                .as_deref()
+                                .unwrap_or_default()
+                                .escape_debug()
+                                .to_string(),
+                        ),
+                    ),
+                    Line::from_iter(
+                        theme.key_value("Blocked", notice.reason.escape_debug().to_string()),
+                    ),
                 ];
             }
             _ => {}
         }
         if let (Some((_, Row::File(path))), Some(batch)) = (self.rows.get(self.cursor), &self.batch)
         {
-            return self.file_details(path, batch);
+            return self.file_details(path, batch, theme, layout);
         }
         let Some(op) = self.selected() else {
             let scope = self.scope(false);
@@ -1377,8 +1417,8 @@ impl Review {
                 Vec::new()
             } else {
                 vec![
-                    format!("{} operations", scope.len()),
-                    "Space Accept/reset · r Reject".into(),
+                    Line::raw(format!("{} operations", scope.len())),
+                    Line::styled("Space Accept/reset · r Reject", theme.muted),
                 ]
             };
         };
@@ -1386,23 +1426,27 @@ impl Review {
             && let (Some(batch), Some(index), Some(path)) =
                 (&self.batch, self.selected_index(), destination(&op.kind))
         {
-            return self.organizer_details(batch, index, path);
+            return self.organizer_details(batch, index, path, theme, layout);
         }
         let mut lines = vec![
-            op.target.escape_debug().to_string(),
-            format!("Producer: {}", op.producer_id.escape_debug()),
+            Line::raw(op.target.escape_debug().to_string()),
+            Line::from_iter(theme.key_value("Producer", op.producer_id.escape_debug().to_string())),
         ];
         if let (Some(batch), Some(index)) = (&self.batch, self.selected_index()) {
             if let Some(title_index) = self.title_inputs.get(&index) {
                 let title = &batch.operations[*title_index];
-                lines.push(title_read(title));
-                lines.push(format!(
-                    "Proposed title ({}, {}) → Rename ({})",
-                    title.producer_id.escape_debug(),
-                    apply_label(title),
-                    apply_label(op),
-                ));
-                lines.push("An accepted rename uses the reviewed destination even if the title edit is skipped.".into());
+                lines.push(title_read(title, theme));
+                lines.push(Line::from(vec![
+                    Span::raw(format!(
+                        "Proposed title ({}, ",
+                        title.producer_id.escape_debug()
+                    )),
+                    apply_status(title, theme),
+                    Span::styled(") → Rename (", theme.muted),
+                    apply_status(op, theme),
+                    Span::raw(")"),
+                ]));
+                lines.push(Line::styled("An accepted rename uses the reviewed destination even if the title edit is skipped.", theme.muted));
             }
             let mut renames: Vec<_> = self
                 .title_inputs
@@ -1411,11 +1455,13 @@ impl Review {
                 .collect();
             renames.sort_unstable();
             for rename in renames {
-                lines.push(format!(
-                    "Title ({}) → Rename ({})",
-                    apply_label(op),
-                    apply_label(&batch.operations[rename])
-                ));
+                lines.push(Line::from(vec![
+                    Span::raw("Title ("),
+                    apply_status(op, theme),
+                    Span::styled(") → Rename (", theme.muted),
+                    apply_status(&batch.operations[rename], theme),
+                    Span::raw(")"),
+                ]));
             }
         }
         let projected = self
@@ -1425,25 +1471,38 @@ impl Review {
             .and_then(|(batch, index)| self.projected_tags(batch, index));
         let before = projected.as_ref();
         if let Some(path) = destination(&op.kind) {
-            lines.push(format!("To: {}", path.escape_debug()));
+            lines.extend(location_diff(&op.target, path, theme, layout).lines);
         }
         if self.reuses_missing_path(&op.kind) {
-            lines.push("Reusing a missing path. The earlier entry stays in history.".into());
+            lines.push(Line::styled(
+                "Reusing a missing path. The earlier entry stays in history.",
+                theme.warning,
+            ));
         }
         match &op.kind {
-            OperationKind::UpdateTags { tags } => lines.extend(
-                tags.iter()
-                    .map(|(field, values)| tag_diff(before, field, values)),
-            ),
-            OperationKind::RemoveTags { fields } => {
-                lines.extend(fields.iter().map(|field| tag_diff(before, field, &[])))
+            OperationKind::UpdateTags { tags } => {
+                lines.extend(tags.iter().flat_map(|(field, values)| {
+                    tag_diff(before, field, values, theme, layout).lines
+                }))
             }
-            OperationKind::UpdateArtwork { artwork } => lines.push(format!(
-                "New artwork: {} ({} bytes)",
-                artwork.mime_type.escape_debug(),
-                artwork.data.len()
-            )),
-            OperationKind::RemoveArtwork {} => lines.push("Remove existing artwork".into()),
+            OperationKind::RemoveTags { fields } => lines.extend(
+                fields
+                    .iter()
+                    .flat_map(|field| tag_diff(before, field, &[], theme, layout).lines),
+            ),
+            OperationKind::UpdateArtwork { artwork } => {
+                lines.push(Line::from_iter(theme.key_value(
+                    "New artwork",
+                    format!(
+                        "{} ({} bytes)",
+                        artwork.mime_type.escape_debug(),
+                        artwork.data.len()
+                    ),
+                )))
+            }
+            OperationKind::RemoveArtwork {} => {
+                lines.push(Line::styled("Remove existing artwork", theme.warning))
+            }
             _ => {}
         }
         lines
@@ -1460,19 +1519,31 @@ fn apply_tag_changes(tags: &mut Tags, kind: &OperationKind) {
     }
 }
 
-fn title_read(input: &Operation) -> String {
+fn title_read(input: &Operation, theme: &Theme) -> Line<'static> {
     let OperationKind::UpdateTags { tags } = &input.kind else {
-        return String::new();
+        return Line::default();
     };
     let title = tags
         .get("title")
         .and_then(|values| values.first())
         .map_or("", String::as_str);
-    format!(
-        "Title input: {} · from {}",
-        title.escape_debug(),
-        input.producer_id.escape_debug()
-    )
+    Line::from_iter(theme.key_value(
+        "Title input",
+        format!(
+            "{} · from {}",
+            title.escape_debug(),
+            input.producer_id.escape_debug()
+        ),
+    ))
+}
+
+fn apply_status(operation: &Operation, theme: &Theme) -> Span<'static> {
+    let style = match operation.review {
+        ReviewStatus::Accepted => theme.success,
+        ReviewStatus::Rejected => theme.danger,
+        ReviewStatus::Pending => theme.warning,
+    };
+    Span::styled(apply_label(operation), style)
 }
 
 fn apply_label(operation: &Operation) -> &'static str {
@@ -1525,7 +1596,18 @@ fn validate_review(conn: &Connection, candidate: &Operation, earlier: &[Operatio
     })
 }
 
-fn tag_diff(before: Option<&Tags>, field: &str, values: &[String]) -> String {
+fn tag_diff(
+    before: Option<&Tags>,
+    field: &str,
+    values: &[String],
+    theme: &Theme,
+    layout: ReviewDiffLayout,
+) -> Text<'static> {
+    let after_style = if values.is_empty() {
+        theme.danger
+    } else {
+        theme.success
+    };
     if field.eq_ignore_ascii_case("lyrics") {
         let old = match before {
             Some(tags) => tags.get(field).map_or_else(
@@ -1539,7 +1621,22 @@ fn tag_diff(before: Option<&Tags>, field: &str, values: &[String]) -> String {
         } else {
             crate::components::inspector_lyrics(values)
         };
-        return format!("Previous lyrics\n{old}\n\nProposed lyrics\n{after}\n");
+        let mut lines = vec![Line::from(theme.key_label("Previous lyrics"))];
+        lines.extend(
+            Text::raw(old)
+                .lines
+                .into_iter()
+                .map(|line| line.style(theme.danger)),
+        );
+        lines.push(Line::default());
+        lines.push(Line::from(theme.key_label("Proposed lyrics")));
+        lines.extend(
+            Text::raw(after)
+                .lines
+                .into_iter()
+                .map(|line| line.style(after_style)),
+        );
+        return Text::from(lines);
     }
     let old = match before {
         Some(tags) => tags
@@ -1552,7 +1649,74 @@ fn tag_diff(before: Option<&Tags>, field: &str, values: &[String]) -> String {
     } else {
         display_tag_values(values)
     };
-    format!("{}: {old} → {after}", field.escape_debug())
+    value_diff(field, old, after, values.is_empty(), theme, layout)
+}
+
+fn location_diff(
+    source: &str,
+    destination: &str,
+    theme: &Theme,
+    layout: ReviewDiffLayout,
+) -> Text<'static> {
+    value_diff(
+        "Location",
+        source.escape_debug().to_string(),
+        destination.escape_debug().to_string(),
+        false,
+        theme,
+        layout,
+    )
+}
+
+fn value_diff(
+    field: &str,
+    old: String,
+    after: String,
+    removed: bool,
+    theme: &Theme,
+    layout: ReviewDiffLayout,
+) -> Text<'static> {
+    let after_style = if removed { theme.danger } else { theme.success };
+    if layout == ReviewDiffLayout::Stacked {
+        return Text::from(vec![
+            Line::from(theme.key_label(field.escape_debug().to_string())),
+            Line::from(vec![
+                Span::styled("  − ", theme.danger),
+                Span::styled(old, theme.danger),
+            ]),
+            Line::from(vec![
+                Span::styled(if removed { "    " } else { "  + " }, after_style),
+                Span::styled(after, after_style),
+            ]),
+        ]);
+    }
+    let prefix = old
+        .chars()
+        .zip(after.chars())
+        .take_while(|(left, right)| left == right)
+        .map(|(character, _)| character.len_utf8())
+        .sum::<usize>();
+    let suffix = old[prefix..]
+        .chars()
+        .rev()
+        .zip(after[prefix..].chars().rev())
+        .take_while(|(left, right)| left == right)
+        .map(|(character, _)| character.len_utf8())
+        .sum::<usize>();
+    let old_end = old.len() - suffix;
+    let after_end = after.len() - suffix;
+    Text::from(Line::from(vec![
+        theme.key_label(format!("{}  ", field.escape_debug())),
+        Span::raw(old[..prefix].to_owned()),
+        Span::styled(
+            old[prefix..old_end].to_owned(),
+            theme
+                .danger
+                .add_modifier(ratatui::style::Modifier::CROSSED_OUT),
+        ),
+        Span::styled(after[prefix..after_end].to_owned(), after_style),
+        Span::raw(after[after_end..].to_owned()),
+    ]))
 }
 
 fn display_tag_values(values: &[String]) -> String {
@@ -1677,8 +1841,16 @@ mod tests {
         let before = Tags::from([("artist".into(), vec!["ali, reza".into()])]);
 
         assert_eq!(
-            tag_diff(Some(&before), "artist", &["ali".into(), "reza".into()]),
-            r#"artist: "ali, reza" → ["ali", "reza"]"#
+            tag_diff(
+                Some(&before),
+                "artist",
+                &["ali".into(), "reza".into()],
+                &Theme::default(),
+                ReviewDiffLayout::Overlay,
+            )
+            .to_string()
+            .trim_end(),
+            r#"artist  "ali, reza"["ali", "reza"]"#
         );
     }
 
@@ -1823,12 +1995,21 @@ mod tests {
             vec![0, 1],
         );
         assert!(matches!(&review.rows[0], (0, Row::File(path)) if path == "Track.mp3"));
-        let details = review.detail_lines().join("\n");
-        assert!(details.contains("Filename → Track (Remix).mp3"));
-        assert!(details.contains("Title input: Track (Remix) · from add-remix"));
+        let theme = Theme::default();
+        let details =
+            Text::from(review.detail_lines(&theme, ReviewDiffLayout::Overlay)).to_string();
+        assert!(details.contains("Location  Track (Remix).mp3"));
+        assert!(details.contains("Title input  Track (Remix) · from add-remix"));
         let temporary_tags = Tags::from([("title".into(), vec!["Track (Remix)".into()])]);
-        let restoration = tag_diff(Some(&temporary_tags), "title", &["Track".into()]);
-        assert!(details.lines().any(|line| line == restoration));
+        let restoration = tag_diff(
+            Some(&temporary_tags),
+            "title",
+            &["Track".into()],
+            &theme,
+            ReviewDiffLayout::Overlay,
+        )
+        .to_string();
+        assert!(details.lines().any(|line| line == restoration.trim_end()));
     }
 
     #[test]
@@ -1925,11 +2106,15 @@ mod tests {
             .position(|(_, row)| *row == Row::Blocked(0))
             .unwrap();
         assert_eq!(
-            review.detail_lines(),
+            review
+                .detail_lines(&Theme::default(), ReviewDiffLayout::Overlay)
+                .iter()
+                .map(Line::to_string)
+                .collect::<Vec<_>>(),
             [
-                "From: blocked.mp3",
-                "To: Artist/Album/blocked.mp3",
-                "Blocked: destination already exists"
+                "From  blocked.mp3",
+                "To  Artist/Album/blocked.mp3",
+                "Blocked  destination already exists"
             ]
         );
         assert!(review.scope(false).is_empty());
