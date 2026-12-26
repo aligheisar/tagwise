@@ -25,6 +25,7 @@ pub struct Overview {
     rows: Vec<(usize, Row)>,
     collapsed: HashSet<String>,
     cursor: usize,
+    viewport: crate::list::Viewport,
     error: Option<String>,
 }
 
@@ -47,6 +48,7 @@ impl Overview {
             rows: Vec::new(),
             collapsed: HashSet::new(),
             cursor: 0,
+            viewport: crate::list::Viewport::default(),
             error,
         };
         overview.rebuild();
@@ -179,7 +181,12 @@ impl Overview {
             lines.push(crate::components::Status::Muted.line("No indexed files yet", theme));
         }
         let count = usize::from(height).saturating_sub(lines.len());
-        for (index, (depth, row)) in crate::list::visible(rows, cursor, count) {
+        let visible = if filtering {
+            crate::list::Viewport::default().visible(rows, cursor, count)
+        } else {
+            self.viewport.visible(rows, cursor, count)
+        };
+        for (index, (depth, row)) in visible {
             let content = match row {
                 Row::Folder(path) => vec![tree::folder_label(
                     tree::name(path),

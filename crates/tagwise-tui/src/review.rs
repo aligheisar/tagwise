@@ -54,6 +54,7 @@ pub struct Review {
     collapsed_folders: HashSet<String>,
     collapsed_files: HashSet<String>,
     cursor: usize,
+    viewport: crate::list::Viewport,
     details_scroll: usize,
     metadata_editor: Option<crate::metadata_editor::MetadataEditor>,
     undo: HashMap<String, Undo<ReviewChanges>>,
@@ -78,6 +79,7 @@ impl Review {
             collapsed_folders: HashSet::new(),
             collapsed_files: HashSet::new(),
             cursor: 0,
+            viewport: crate::list::Viewport::default(),
             details_scroll: 0,
             metadata_editor: None,
             undo: HashMap::new(),
@@ -923,7 +925,12 @@ impl Review {
             lines.push(Line::styled("No matches", theme.warning));
         }
         let cursor = if filtering { 0 } else { self.cursor };
-        for (index, (depth, row)) in crate::list::visible(rows, cursor, count) {
+        let visible = if filtering {
+            crate::list::Viewport::default().visible(rows, cursor, count)
+        } else {
+            self.viewport.visible(rows, cursor, count)
+        };
+        for (index, (depth, row)) in visible {
             let content = match row {
                 Row::Folder(path) => {
                     let label = if path.is_empty() && organizer {
