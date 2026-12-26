@@ -12,7 +12,7 @@ use ratatui::{
     text::{Line, Span, Text},
 };
 
-use crate::theme::Theme;
+use crate::{settings::HistoryLayout, theme::Theme};
 use rusqlite::Connection;
 use tagwise_core::{BatchStatus, ExecutionStatus, Operation, OperationBatch, OperationKind};
 use tagwise_database::operation_store::{self, HistoryEvent};
@@ -32,6 +32,8 @@ struct RollbackProgress {
 pub struct History {
     library: String,
     batches: Vec<(String, String, String)>,
+    rows: Vec<(usize, usize)>,
+    layout: HistoryLayout,
     outcomes: BTreeMap<String, Vec<(String, usize)>>,
     batch_cursor: usize,
     detail: Option<BatchDetail>,
@@ -45,7 +47,7 @@ pub struct History {
 }
 
 impl History {
-    pub fn open(conn: &Connection, library: String) -> Self {
+    pub fn open(conn: &Connection, library: String, layout: HistoryLayout) -> Self {
         let (batches, mut message) = match operation_store::recorded_batches(conn, &library) {
             Ok(batches) => (batches, None),
             Err(error) => (Vec::new(), Some(error.to_string())),
@@ -64,8 +66,11 @@ impl History {
                 BTreeMap::new()
             }
         };
+        let rows = batch_rows(&batches, &rollback_sources, layout);
         Self {
             library,
+            rows,
+            layout,
             batches,
             outcomes,
             rollback_sources,
@@ -80,6 +85,31 @@ impl History {
         }
     }
 
+    pub fn set_layout(&mut self, layout: HistoryLayout) {
+        if layout == self.layout {
+            return;
+        }
+        let selected = self.rows.get(self.batch_cursor).map(|&(index, _)| index);
+        self.rows = batch_rows(&self.batches, &self.rollback_sources, layout);
+        self.batch_cursor = self
+            .rows
+            .iter()
+            .position(|&(index, _)| Some(index) == selected)
+            .unwrap_or_default();
+        self.layout = layout;
+    }
+
+    fn selected_batch(&self) -> Option<&(String, String, String)> {
+        let &(index, _) = self.rows.get(self.batch_cursor)?;
+        self.batches.get(index)
+    }
+
+    fn batch_position(&self, id: &str) -> Option<usize> {
+        self.rows
+            .iter()
+            .position(|&(index, _)| self.batches[index].0 == id)
+    }
+
     pub fn running(&self) -> bool {
         self.worker.is_some()
     }
@@ -91,12 +121,11 @@ impl History {
             .is_some_and(|worker| worker.is_finished())
         {
             let result = self.worker.take().unwrap().join();
-            *self = Self::open(conn, self.library.clone());
+            *self = Self::open(conn, self.library.clone(), self.layout);
             match result {
                 Ok(Ok(batch)) => {
                     let status = format!("Rollback: {:?}", batch.status);
-                    if let Some(index) = self.batches.iter().position(|(id, _, _)| id == &batch.id)
-                    {
+                    if let Some(index) = self.batch_position(&batch.id) {
                         self.batch_cursor = index;
                         self.open_batch(conn);
                     }
@@ -114,7 +143,7 @@ impl History {
     }
 
     fn open_batch(&mut self, conn: &Connection) {
-        let Some((id, _, _)) = self.batches.get(self.batch_cursor) else {
+        let Some((id, _, _)) = self.selected_batch() else {
             return;
         };
         let result = (|| -> Result<_> {
@@ -159,8 +188,8 @@ impl History {
                 .map(|index| (&mut self.cursor, index))
         } else {
             query
-                .find(self.batch_cursor, self.batches.len(), |index| {
-                    let (id, status, created) = &self.batches[index];
+                .find(self.batch_cursor, self.rows.len(), |index| {
+                    let (id, status, created) = &self.batches[self.rows[index].0];
                     query.matches(&[id, &status.replace('_', " "), created])
                 })
                 .map(|index| (&mut self.batch_cursor, index))
@@ -204,7 +233,7 @@ impl History {
         let (cursor, count) = if let Some(BatchDetail { batch, .. }) = &self.detail {
             (&mut self.cursor, batch.operations.len())
         } else {
-            (&mut self.batch_cursor, self.batches.len())
+            (&mut self.batch_cursor, self.rows.len())
         };
         if let Some(position) = crate::list::navigate(*cursor, key, count) {
             *cursor = position;
@@ -221,9 +250,9 @@ impl History {
                 self.open_batch(conn);
             }
             KeyCode::Char('r') => {
-                if let Some((id, _, _)) = self.batches.get(self.batch_cursor)
+                if let Some((id, _, _)) = self.selected_batch()
                     && let Some(source) = self.rollback_sources.get(id)
-                    && let Some(index) = self.batches.iter().position(|(id, _, _)| id == source)
+                    && let Some(index) = self.batch_position(source)
                 {
                     self.batch_cursor = index;
                     self.message = None;
@@ -370,11 +399,12 @@ impl History {
                 }
                 .into(),
             );
-            for (index, (id, state, created)) in
-                crate::list::visible(&self.batches, self.batch_cursor, count)
+            for (index, &(batch, depth)) in
+                crate::list::visible(&self.rows, self.batch_cursor, count)
             {
+                let (id, state, created) = &self.batches[batch];
                 lines.push(theme.list_row(
-                    0,
+                    depth,
                     index == self.batch_cursor,
                     [
                         Span::raw(format!("{:.8}", id.escape_debug().to_string())),
@@ -449,7 +479,7 @@ impl History {
             }
             lines.extend(self.rollback_references(&batch.id));
             lines
-        } else if let Some((id, state, created)) = self.batches.get(self.batch_cursor) {
+        } else if let Some((id, state, created)) = self.selected_batch() {
             let mut lines = vec![
                 format!("Created {}", created.escape_debug()),
                 if state == "applying" {
@@ -497,6 +527,52 @@ impl History {
                 .collect::<Vec<_>>(),
         )
     }
+}
+
+fn batch_rows(
+    batches: &[(String, String, String)],
+    sources: &BTreeMap<String, String>,
+    layout: HistoryLayout,
+) -> Vec<(usize, usize)> {
+    if layout == HistoryLayout::Flat {
+        return (0..batches.len()).map(|index| (index, 0)).collect();
+    }
+
+    let indices: BTreeMap<_, _> = batches
+        .iter()
+        .enumerate()
+        .map(|(index, (id, _, _))| (id, index))
+        .collect();
+    let mut children = vec![Vec::new(); batches.len()];
+    let mut roots = Vec::new();
+    for (index, (id, _, _)) in batches.iter().enumerate() {
+        if let Some(&parent) = sources.get(id).and_then(|source| indices.get(source)) {
+            children[parent].push(index);
+        } else {
+            roots.push(index);
+        }
+    }
+
+    let indent = usize::from(layout == HistoryLayout::Tree);
+    let mut rows = Vec::with_capacity(batches.len());
+    let mut visited = vec![false; batches.len()];
+    let mut pending = Vec::new();
+    // Keep batches reachable even if recorded links contain a cycle.
+    for root in roots.into_iter().chain(0..batches.len()) {
+        pending.push((root, 0));
+        while let Some((index, depth)) = pending.pop() {
+            if !std::mem::replace(&mut visited[index], true) {
+                rows.push((index, depth));
+                pending.extend(
+                    children[index]
+                        .iter()
+                        .rev()
+                        .map(|&child| (child, depth + indent)),
+                );
+            }
+        }
+    }
+    rows
 }
 
 fn execution_style(status: &ExecutionStatus, theme: &Theme) -> Style {
@@ -605,6 +681,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn history_layout_groups_rollback_chains_and_keeps_orphans_visible() {
+        let batches = ["redo", "undo2", "orphan", "newer", "undo1", "source"]
+            .map(|id| (id.into(), "applied".into(), "now".into()));
+        let sources = BTreeMap::from([
+            ("redo".into(), "undo2".into()),
+            ("undo2".into(), "source".into()),
+            ("undo1".into(), "source".into()),
+            ("orphan".into(), "missing".into()),
+        ]);
+
+        assert_eq!(
+            batch_rows(&batches, &sources, HistoryLayout::Flat),
+            [(0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (5, 0)]
+        );
+        assert_eq!(
+            batch_rows(&batches, &sources, HistoryLayout::Grouped),
+            [(2, 0), (3, 0), (5, 0), (1, 0), (0, 0), (4, 0)]
+        );
+        assert_eq!(
+            batch_rows(&batches, &sources, HistoryLayout::Tree),
+            [(2, 0), (3, 0), (5, 0), (1, 1), (0, 2), (4, 1)]
+        );
+    }
+
+    #[test]
     fn history_only_lists_recorded_batches_for_the_active_library() {
         let conn = tagwise_database::open_in_memory().unwrap();
         conn.execute_batch(
@@ -615,7 +716,7 @@ mod tests {
                 ('elsewhere','other','applied','now'), ('newer','music','failed','now');",
         )
         .unwrap();
-        let mut history = History::open(&conn, "music".into());
+        let mut history = History::open(&conn, "music".into(), HistoryLayout::Flat);
         assert_eq!(
             history
                 .batches
