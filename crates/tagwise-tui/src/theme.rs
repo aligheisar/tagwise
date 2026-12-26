@@ -59,6 +59,18 @@ impl Theme {
             .border_style(self.border)
     }
 
+    pub fn key_value<'a>(
+        &self,
+        label: impl std::fmt::Display,
+        value: impl Into<std::borrow::Cow<'a, str>>,
+    ) -> [Span<'a>; 2] {
+        [self.key_label(format!("{label}  ")), Span::raw(value)]
+    }
+
+    pub fn key_label<'a>(&self, label: impl Into<std::borrow::Cow<'a, str>>) -> Span<'a> {
+        Span::styled(label, self.accent.remove_modifier(Modifier::BOLD))
+    }
+
     pub fn list_row(
         &self,
         depth: usize,
