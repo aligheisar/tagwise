@@ -233,7 +233,25 @@ impl MetadataEditor {
     pub fn refreshed(&self, kind: &OperationKind) -> Option<Self> {
         let mut editor = Self::new(kind)?;
         editor.candidates.clone_from(&self.candidates);
-        editor.cursor = self.cursor.min(editor.rows.len().saturating_sub(1));
+        // The operation groups tags by name. Keep the editor's visual order
+        // for existing fields, while adopting the restored order of their values.
+        editor.rows.sort_by_key(|(name, _)| {
+            self.rows
+                .iter()
+                .position(|(existing, _)| existing == name)
+                .unwrap_or(self.rows.len())
+        });
+        editor.cursor = self
+            .rows
+            .get(self.cursor)
+            .and_then(|selected| {
+                editor
+                    .rows
+                    .iter()
+                    .position(|row| row == selected)
+                    .or_else(|| editor.rows.iter().position(|row| row.0 == selected.0))
+            })
+            .unwrap_or_else(|| self.cursor.min(editor.rows.len().saturating_sub(1)));
         Some(editor)
     }
 
@@ -331,6 +349,28 @@ impl MetadataEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn undoing_a_value_keeps_the_added_field_in_place() {
+        let kind = OperationKind::UpdateTags {
+            tags: Tags::from([("title".into(), vec!["Track".into()])]),
+        };
+        let mut editor = MetadataEditor::new(&kind).unwrap();
+        editor.rows.push(("bpm".into(), None));
+        editor.cursor = 1;
+        let before = editor.operation();
+        editor.rows[1].1 = Some("128".into());
+        let after = editor.operation();
+
+        let undone = editor.refreshed(&before).unwrap();
+        assert_eq!(undone.rows[0].0, "title");
+        assert_eq!(undone.rows[1], ("bpm".into(), None));
+        assert_eq!(undone.cursor, 1);
+
+        let redone = undone.refreshed(&after).unwrap();
+        assert_eq!(redone.rows, editor.rows);
+        assert_eq!(redone.cursor, 1);
+    }
 
     #[test]
     fn completes_format_specific_fields_in_tag_proposals() {
