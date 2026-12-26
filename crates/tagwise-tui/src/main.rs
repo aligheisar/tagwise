@@ -201,8 +201,7 @@ fn run() -> Result<()> {
                 && scan.is_none();
             if can_navigate && matches!(key.code, KeyCode::Char('1'..='5')) {
                 let target = key.code;
-                if matches!(target, KeyCode::Char('2' | '3' | '4'))
-                    && welcome.active_library().is_none()
+                if matches!(target, KeyCode::Char('2'..='4')) && welcome.active_library().is_none()
                 {
                     continue;
                 }
