@@ -29,6 +29,7 @@ pub struct Workspace<'a> {
     pub history: Option<&'a History>,
     pub settings: Option<&'a Settings>,
     pub show_inspector: bool,
+    pub review_diff_layout: crate::settings::ReviewDiffLayout,
     pub help: Option<&'a mut u16>,
     pub search: Option<&'a Search>,
     pub last_find: Option<&'a SearchQuery>,
@@ -84,6 +85,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         history,
         settings,
         show_inspector,
+        review_diff_layout,
         help,
         search,
         last_find,
@@ -375,7 +377,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
     .areas(content_area);
     let view = |height| {
         if let Some(settings) = settings {
-            settings.view()
+            settings.view(theme)
         } else if let Some(history) = history {
             history.view(height, theme)
         } else if let Some(review) = review {
@@ -439,13 +441,13 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         let widget = if let Some(history) = history {
             components::inspector(history.inspector(theme), theme)
         } else if let Some(review) = review {
-            review.inspector(area, theme)
+            review.inspector(area, theme, review_diff_layout)
         } else if let Some(producers) = producers {
             producers.inspector(area, theme)
         } else if let Some(overview) = overview {
             overview.inspector(area, theme)
         } else {
-            components::inspector(welcome.inspector(), theme)
+            components::inspector(welcome.inspector(theme), theme)
         };
         frame.render_widget(widget, area);
     }

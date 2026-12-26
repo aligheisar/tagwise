@@ -15,6 +15,7 @@ use tagwise_producer_manager::{ProducerManager, ProducerMetadata, ProducerStep, 
 use crate::{
     plugins::Plugins,
     producer_config::{Config, display_value},
+    theme::Theme,
     undo::{Direction, Undo},
 };
 
@@ -596,12 +597,17 @@ impl Producers {
     pub fn inspector(
         &self,
         area: ratatui::layout::Rect,
-        theme: &crate::theme::Theme,
+        theme: &Theme,
     ) -> ratatui::widgets::Paragraph<'static> {
-        crate::components::scrollable_inspector(self.details(), theme, area, &self.details_scroll)
+        crate::components::scrollable_inspector(
+            self.details(theme),
+            theme,
+            area,
+            &self.details_scroll,
+        )
     }
 
-    fn details(&self) -> Text<'static> {
+    fn details(&self, theme: &Theme) -> Text<'static> {
         if let Some(config) = self.creation.as_ref().or(self.config.as_ref()) {
             return config.inspector();
         }
@@ -621,20 +627,28 @@ impl Producers {
         let arguments: Vec<_>;
         if let Some(producer) = self.registry.producers.get(id) {
             let metadata = producer.metadata();
-            details = format!(
-                "{}\n{} · v{}",
-                metadata.title.escape_debug(),
-                id.escape_debug(),
-                metadata.version.escape_debug()
-            );
+            details = vec![
+                Line::raw(metadata.title.escape_debug().to_string()),
+                Line::styled(
+                    format!(
+                        "{} · v{}",
+                        id.escape_debug(),
+                        metadata.version.escape_debug()
+                    ),
+                    theme.muted,
+                ),
+            ];
             if !metadata.tags.is_empty() {
-                details.push_str(&format!(
-                    "\nTags: {}",
-                    metadata.tags.join(", ").escape_debug()
-                ));
+                details.push(Line::from_iter(theme.key_value(
+                    "Tags",
+                    metadata.tags.join(", ").escape_debug().to_string(),
+                )));
             }
             if !metadata.description.is_empty() {
-                details.push_str(&format!("\n\n{}", metadata.description.escape_debug()));
+                details.extend([
+                    Line::default(),
+                    Line::raw(metadata.description.escape_debug().to_string()),
+                ]);
             }
             arguments = metadata
                 .arguments
@@ -647,31 +661,42 @@ impl Producers {
                     } else {
                         ""
                     };
-                    argument_line(&field.name, value, suffix)
+                    argument_line(&field.name, value, suffix, theme)
                 })
                 .collect();
         } else {
-            details = format!("{} · Unavailable", id.escape_debug());
+            details = vec![Line::raw(format!("{} · Unavailable", id.escape_debug()))];
             arguments = step
                 .into_iter()
                 .flat_map(|step| &step.arguments)
-                .map(|(name, value)| argument_line(name, Some(value), ""))
+                .map(|(name, value)| argument_line(name, Some(value), "", theme))
                 .collect();
         }
         if !arguments.is_empty() {
-            details.push_str("\n\nArguments\n");
-            details.push_str(&arguments.join("\n"));
+            details.extend([Line::default(), Line::styled("Arguments", theme.heading)]);
+            details.extend(arguments);
         }
         if let Some(step) = step {
-            details.push_str(&format!("\n\nStep ID {}", step.instance_id));
+            details.extend([
+                Line::default(),
+                Line::from_iter(theme.key_value("Step ID", step.instance_id.to_string())),
+            ]);
         }
         Text::from(details)
     }
 }
 
-fn argument_line(name: &str, value: Option<&tagwise_core::ArgumentValue>, suffix: &str) -> String {
+fn argument_line(
+    name: &str,
+    value: Option<&ArgumentValue>,
+    suffix: &str,
+    theme: &Theme,
+) -> Line<'static> {
     let value = value.map_or_else(|| "(unset)".into(), display_value);
-    format!("{}: {}{suffix}", name.escape_debug(), value.escape_debug())
+    Line::from_iter(theme.key_value(
+        name.escape_debug(),
+        format!("{}{suffix}", value.escape_debug()),
+    ))
 }
 
 #[cfg(test)]

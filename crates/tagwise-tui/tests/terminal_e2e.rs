@@ -424,7 +424,7 @@ fn adds_duplicate_producer_steps_from_an_empty_selection() {
             ("1. Alpha Producer", b"a"),
             ("Alpha Producer", b"\r"),
             ("2. Alpha Producer", b","),
-            ("Inspector:", b"\x1b"),
+            ("Show contextual details", b"\x1b"),
             ("2. Alpha Producer", b"q"),
         ],
     );
@@ -856,7 +856,11 @@ fn saves_inspector_preference_and_uses_it_after_restart() {
     run_from_overview(
         data.path(),
         &root,
-        &[("\x1b[?25l", b","), ("Inspector:", b" "), ("ff", b"q")],
+        &[
+            ("\x1b[?25l", b","),
+            ("Show contextual details", b" "),
+            ("ff", b"q"),
+        ],
     );
 
     let output = run_terminal_steps(data.path(), Some(&root), &[("complete", b"q")]);

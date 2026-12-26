@@ -435,7 +435,11 @@ impl Status {
 }
 
 pub fn inspector<'a>(mut details: Text<'a>, theme: &Theme) -> ratatui::widgets::Paragraph<'a> {
-    if let Some(first) = details.lines.first_mut() {
+    if let Some(first) = details
+        .lines
+        .first_mut()
+        .filter(|line| line.spans.len() == 1)
+    {
         *first = std::mem::take(first).patch_style(theme.heading);
     }
     ratatui::widgets::Paragraph::new(details)

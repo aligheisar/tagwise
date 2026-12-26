@@ -1,6 +1,8 @@
 use anyhow::Result;
 use crossterm::event::KeyCode;
-use ratatui::text::Text;
+use ratatui::text::{Line, Text};
+
+use crate::theme::Theme;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
@@ -42,13 +44,23 @@ impl HistoryLayout {
     }
 }
 
-const SETTINGS: [&str; 2] = ["Inspector", "History layout"];
+#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewDiffLayout {
+    #[serde(alias = "inline")]
+    Overlay,
+    #[default]
+    Stacked,
+}
+
+const SETTINGS: [&str; 3] = ["Inspector", "History layout", "Review diff layout"];
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Debug)]
 #[serde(default)]
 pub struct Preferences {
     pub show_inspector: bool,
     pub history_layout: HistoryLayout,
+    pub review_diff_layout: ReviewDiffLayout,
 }
 
 impl Default for Preferences {
@@ -56,6 +68,7 @@ impl Default for Preferences {
         Self {
             show_inspector: true,
             history_layout: HistoryLayout::default(),
+            review_diff_layout: ReviewDiffLayout::default(),
         }
     }
 }
@@ -123,10 +136,15 @@ impl Settings {
         let mut next = self.current;
         match key {
             KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right => {
-                if self.cursor == 0 {
-                    next.show_inspector = !next.show_inspector;
-                } else {
-                    next.history_layout = next.history_layout.cycle(key == KeyCode::Left);
+                match self.cursor {
+                    0 => next.show_inspector = !next.show_inspector,
+                    1 => next.history_layout = next.history_layout.cycle(key == KeyCode::Left),
+                    _ => {
+                        next.review_diff_layout = match next.review_diff_layout {
+                            ReviewDiffLayout::Overlay => ReviewDiffLayout::Stacked,
+                            ReviewDiffLayout::Stacked => ReviewDiffLayout::Overlay,
+                        };
+                    }
                 }
             }
             KeyCode::Char('d') => next = Preferences::default(),
@@ -154,38 +172,46 @@ impl Settings {
         }
     }
 
-    pub fn view(&self) -> Text<'static> {
+    pub fn view(&self, theme: &Theme) -> Text<'static> {
         let inspector = if self.current.show_inspector {
             "On"
         } else {
             "Off"
         };
         let mut lines = vec![
-            format!("{} {}: {inspector}", self.marker(0), SETTINGS[0]),
-            format!(
-                "{} {}: {}",
-                self.marker(1),
-                SETTINGS[1],
-                self.current.history_layout.label()
+            theme.list_row(0, self.cursor == 0, theme.key_value(SETTINGS[0], inspector)),
+            theme.list_row(
+                0,
+                self.cursor == 1,
+                theme.key_value(SETTINGS[1], self.current.history_layout.label()),
             ),
-            String::new(),
-            if self.cursor == 0 {
-                "Show contextual details beside the workspace when space permits."
-            } else {
-                "Grouped places rollbacks below their source. Tree also indents them."
-            }
-            .into(),
+            theme.list_row(
+                0,
+                self.cursor == 2,
+                theme.key_value(
+                    SETTINGS[2],
+                    match self.current.review_diff_layout {
+                        ReviewDiffLayout::Overlay => "Overlay",
+                        ReviewDiffLayout::Stacked => "Stacked",
+                    },
+                ),
+            ),
+            Line::default(),
+            Line::styled(
+                match self.cursor {
+                    0 => "Show contextual details beside the workspace when space permits.",
+                    1 => "Grouped places rollbacks below their source. Tree also indents them.",
+                    _ => "Stack before and after values or highlight edits in place.",
+                },
+                theme.muted,
+            ),
         ];
         lines.extend(
             self.message
                 .iter()
-                .map(|message| message.escape_debug().to_string()),
+                .map(|message| Line::styled(message.escape_debug().to_string(), theme.warning)),
         );
-        Text::from(lines.join("\n"))
-    }
-
-    fn marker(&self, index: usize) -> &'static str {
-        if self.cursor == index { ">" } else { " " }
+        Text::from(lines)
     }
 }
 
@@ -210,6 +236,23 @@ mod tests {
         screen.key(KeyCode::Right, &conn, &mut preferences);
         assert_eq!(preferences.history_layout, HistoryLayout::Tree);
         assert!(!preferences.show_inspector);
+        assert_eq!(Preferences::load(&conn).unwrap(), preferences);
+    }
+
+    #[test]
+    fn review_diff_layout_is_persisted_and_can_be_undone() {
+        let conn = tagwise_database::open_in_memory().unwrap();
+        let mut preferences = Preferences::load(&conn).unwrap();
+        assert_eq!(preferences.review_diff_layout, ReviewDiffLayout::Stacked);
+        let mut screen = Settings::new(preferences, None);
+        screen.key(KeyCode::Down, &conn, &mut preferences);
+        screen.key(KeyCode::Down, &conn, &mut preferences);
+        screen.key(KeyCode::Enter, &conn, &mut preferences);
+        assert_eq!(preferences.review_diff_layout, ReviewDiffLayout::Overlay);
+        assert_eq!(Preferences::load(&conn).unwrap(), preferences);
+
+        screen.key(KeyCode::Char('u'), &conn, &mut preferences);
+        assert_eq!(preferences.review_diff_layout, ReviewDiffLayout::Stacked);
         assert_eq!(Preferences::load(&conn).unwrap(), preferences);
     }
 
