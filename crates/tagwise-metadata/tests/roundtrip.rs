@@ -36,13 +36,14 @@ fn real_audio_round_trip_workflow() {
         let second = temp.path().join(format!("second.{ext}"));
         let third = temp.path().join(format!("third.{ext}"));
         let fourth = temp.path().join(format!("fourth.{ext}"));
+        let long_title = "A long title with Unicode 日本語 and enough text for a modern tag";
         store
             .write_copy(
                 Path::new(&input),
                 &first,
                 &MetadataEdit {
                     tags: vec![
-                        set("title", &["First"]),
+                        set("title", &[long_title]),
                         set("album", &["Album"]),
                         set("artist", &["Alice", "Bob"]),
                         set("albumartist", &["Carol", "Dan"]),
@@ -52,6 +53,7 @@ fn real_audio_round_trip_workflow() {
             )
             .unwrap_or_else(|e| panic!("{ext} initial write: {e}"));
         let snapshot = store.read(&first).unwrap();
+        assert_eq!(snapshot.tags["title"], [long_title], "{ext}");
         assert_eq!(snapshot.tags["artist"], ["Alice", "Bob"], "{ext}");
         assert_eq!(snapshot.tags["album_artist"], ["Carol", "Dan"], "{ext}");
         assert_eq!(snapshot.artwork, [art()], "{ext}");
@@ -384,19 +386,46 @@ fn synchronizes_secondary_id3v1_fields() {
             },
         )
         .unwrap();
-    let rejected = dir.path().join("rejected.mp3");
-    assert!(matches!(
-        LoftyMetadata.write_copy(
+    let legacy = dir.path().join("legacy.mp3");
+    let title = "Call Me Revenge (Call of Duty: Modern Warfare 3) (Remix)";
+    let artist = "É".repeat(31);
+    let album = format!("日{}", "A".repeat(30));
+    let comment = "x".repeat(31);
+    let edits = [
+        set("title", &[title]),
+        set("artist", &[&artist, "Second"]),
+        set("album", &[&album]),
+        set("comment", &[&comment]),
+        set("track", &["256"]),
+        set("genre", &["Custom genre"]),
+        set("date", &["2024-06-01"]),
+    ];
+    LoftyMetadata
+        .write_copy(
             &input,
-            &rejected,
+            &legacy,
             &MetadataEdit {
-                tags: vec![set("artist", &["First", "Second"])],
+                tags: edits.to_vec(),
                 ..Default::default()
-            }
-        ),
-        Err(MetadataError::InvalidEdit(_))
-    ));
-    assert!(!rejected.exists());
+            },
+        )
+        .unwrap();
+    let tags = LoftyMetadata.read(&legacy).unwrap().tags;
+    for edit in edits {
+        let TagEdit::Set { field, values } = edit else {
+            unreachable!()
+        };
+        assert_eq!(tags[&field], values, "{field}");
+    }
+    let bytes = fs::read(&legacy).unwrap();
+    let footer = &bytes[bytes.len() - 128..];
+    assert_eq!(&footer[3..33], &title.as_bytes()[..30]);
+    assert_eq!(&footer[33..63], &[0xc9; 30]);
+    assert_eq!(footer[63], b'?');
+    assert_eq!(&footer[64..93], &[b'A'; 29]);
+    assert_eq!(&footer[93..97], b"2024");
+    assert_eq!(&footer[97..125], &[b'x'; 28]);
+    assert_eq!(&footer[125..], &[0, 0, 255]);
     assert_eq!(fs::read(input).unwrap(), before);
 }
 
@@ -800,4 +829,68 @@ fn synchronized_lyrics_are_independent_of_plain_lyrics_and_reject_invalid_timing
     );
     assert!(matches!(result, Err(MetadataError::InvalidEdit(_))));
     assert!(!invalid.exists());
+}
+
+#[test]
+fn title_edit_repairs_blank_id3v2_lyrics_language() {
+    use lofty::id3::v2::{Frame, Id3v2Tag, UnsynchronizedTextFrame};
+    use lofty::tag::TagExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("blank-lyrics.mp3");
+    let output = dir.path().join("output.mp3");
+    fs::copy(fixture("mp3"), &input).unwrap();
+    let mut tag = Id3v2Tag::default();
+    for (lang, description, text) in [
+        (*b"eng", "Blank language fixture", "Preserve these lyrics"),
+        (*b"fra", "French", "Preserve the valid language"),
+    ] {
+        tag.insert(Frame::UnsynchronizedText(UnsynchronizedTextFrame::new(
+            lofty::TextEncoding::UTF8,
+            lang,
+            description,
+            text,
+        )));
+    }
+    tag.save_to_path(&input, Default::default()).unwrap();
+    let mut bytes = fs::read(&input).unwrap();
+    let marker = b"engBlank language fixture";
+    let offset = bytes
+        .windows(marker.len())
+        .position(|window| window == marker)
+        .unwrap();
+    bytes[offset..offset + 3].copy_from_slice(b"   ");
+    fs::write(&input, bytes).unwrap();
+
+    LoftyMetadata
+        .write_copy(
+            &input,
+            &output,
+            &MetadataEdit {
+                tags: vec![set("title", &["Interstellar (Full Mix) (Remix)"])],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    use lofty::file::TaggedFileExt;
+    let written = lofty::read_from_path(&output).unwrap();
+    let id3: Id3v2Tag = written.primary_tag().unwrap().clone().into();
+    let lyrics: Vec<_> = id3
+        .unsync_text()
+        .map(|frame| {
+            (
+                frame.language,
+                frame.description.as_ref(),
+                frame.content.as_ref(),
+            )
+        })
+        .collect();
+    assert!(lyrics.contains(&(*b"und", "Blank language fixture", "Preserve these lyrics")));
+    assert!(lyrics.contains(&(*b"fra", "French", "Preserve the valid language")));
+    assert_eq!(lyrics.len(), 2);
+    assert_eq!(
+        LoftyMetadata.read(&output).unwrap().tags["title"],
+        ["Interstellar (Full Mix) (Remix)"]
+    );
 }

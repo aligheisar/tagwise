@@ -346,12 +346,7 @@ impl Review {
                     }
                     _ => ReviewStatus::Accepted,
                 };
-                let result = self.save_scope(
-                    conn,
-                    &indices,
-                    status,
-                    matches!(key, KeyCode::Char('A' | 'D')),
-                );
+                let result = self.save_scope(conn, &indices, status);
                 if result.is_ok() && !indices.is_empty() {
                     self.advance_after_review(key);
                     self.refresh_rows();
@@ -400,13 +395,7 @@ impl Review {
             .batch
             .as_mut()
             .ok_or_else(|| anyhow!("no prepared batch"))?;
-        let (earlier, remaining) = batch.operations.split_at_mut(index);
-        let op = &mut remaining[0];
-        if kind != op.kind || status == ReviewStatus::Accepted {
-            let mut candidate = op.clone();
-            candidate.kind = kind.clone();
-            validate_review(conn, &candidate, earlier)?;
-        }
+        let op = &mut batch.operations[index];
         let updated = operation_store::save_review(conn, &batch.id, op, kind, status)?;
         let before = std::mem::replace(op, updated.clone());
         self.undo
@@ -764,7 +753,6 @@ impl Review {
         conn: &mut Connection,
         indices: &[usize],
         status: ReviewStatus,
-        bulk: bool,
     ) -> Result<()> {
         let Some(batch) = &mut self.batch else {
             return Ok(());
@@ -775,9 +763,6 @@ impl Review {
             let op = &batch.operations[index];
             if op.review == status {
                 continue;
-            }
-            if status == ReviewStatus::Accepted && !bulk {
-                validate_review(&tx, op, &batch.operations[..index])?;
             }
             updated.push((
                 index,
@@ -820,9 +805,6 @@ impl Review {
                 batch.operations.get(*index) == Some(original),
                 "Proposal changed since this action"
             );
-            if original.kind != restored.kind {
-                validate_review(&tx, restored, &batch.operations[..*index])?;
-            }
             operation_store::save_review(
                 &tx,
                 &batch.id,
@@ -1555,16 +1537,6 @@ fn renamer_title_inputs(operations: &[Operation]) -> HashMap<usize, usize> {
     inputs
 }
 
-fn validate_review(conn: &Connection, candidate: &Operation, earlier: &[Operation]) -> Result<()> {
-    tagwise_operations::validate_batch_review(conn, candidate, earlier).map_err(|error| match error
-    {
-        tagwise_operations::ValidationError::Conflict(conflict) => {
-            anyhow!("Conflict: {}", conflict.reason)
-        }
-        error => anyhow!(error),
-    })
-}
-
 fn tag_diff(before: Option<&Tags>, field: &str, values: &[String]) -> String {
     if field.eq_ignore_ascii_case("lyrics") {
         let old = match before {
@@ -1997,6 +1969,7 @@ mod tests {
             .iter()
             .position(|(_, row)| *row == Row::Folder("Artist/Album".into()))
             .unwrap();
+        std::fs::write(music.join("album.mp3"), b"changed after proposal").unwrap();
         review.key(KeyCode::Char(' '), &mut conn);
         let batch = review.batch_to_apply().unwrap();
         assert_eq!(

@@ -162,6 +162,51 @@ fn parse(file: &mut File) -> Result<TaggedFile, MetadataError> {
 
 const ID3V1_YEAR_PARSE_ERROR: &str = "failed to parse Id3v1 tag: expected 4 digit year field";
 
+// ID3v1 is a fallback. Only its copy of an edited value is shortened.
+fn legacy_id3v1_value(key: ItemKey, value: Option<&str>, width: usize) -> Option<String> {
+    match key {
+        ItemKey::Year => {
+            let year = value
+                .and_then(|value| value.get(..4))
+                .filter(|year| year.bytes().all(|byte| byte.is_ascii_digit()))
+                .and_then(|year| year.parse::<u16>().ok())
+                .unwrap_or(0);
+            Some(year.to_string())
+        }
+        ItemKey::TrackNumber => value?
+            .split('/')
+            .next()?
+            .parse::<std::num::NonZeroU8>()
+            .ok()
+            .map(|track| track.to_string()),
+        ItemKey::Genre => {
+            let value = value?;
+            let genres = lofty::id3::v1::GENRES;
+            genres
+                .iter()
+                .copied()
+                .find(|genre| genre.eq_ignore_ascii_case(value))
+                .or_else(|| genres.get(value.parse::<u8>().ok()? as usize).copied())
+                .map(str::to_owned)
+        }
+        _ => value
+            .map(|value| {
+                value
+                    .chars()
+                    .take(width)
+                    .map(|ch| {
+                        if ('\u{1}'..='\u{ff}').contains(&ch) {
+                            ch
+                        } else {
+                            '?'
+                        }
+                    })
+                    .collect::<String>()
+            })
+            .filter(|value| !value.is_empty()),
+    }
+}
+
 fn parse_for_write(
     file: &mut File,
     edit: &MetadataEdit,
@@ -170,28 +215,12 @@ fn parse_for_write(
         Err(MetadataError::Parse(message)) if message.contains(ID3V1_YEAR_PARSE_ERROR) => message,
         result => return result.map(|tagged| (tagged, None)),
     };
-    let year = edit.tags.iter().find_map(|operation| {
-        let TagEdit::Set { field, values } = operation else {
-            return None;
+    let edits_date = edit.tags.iter().any(|operation| {
+        let field = match operation {
+            TagEdit::Set { field, .. } | TagEdit::Remove { field } => field,
         };
-        let [year] = values.as_slice() else {
-            return None;
-        };
-        (canonical_field(field).ok() == Some("date")
-            && year.len() == 4
-            && year.bytes().all(|byte| byte.is_ascii_digit()))
-        .then_some(year)
+        canonical_field(field).ok() == Some("date")
     });
-    if year.is_none()
-        && edit.tags.iter().any(|operation| {
-            let field = match operation {
-                TagEdit::Set { field, .. } | TagEdit::Remove { field } => field,
-            };
-            canonical_field(field).ok() == Some("date")
-        })
-    {
-        return Err(MetadataError::Parse(parse_error));
-    }
 
     file.seek(SeekFrom::End(-128))?;
     let mut footer = [0; 128];
@@ -204,8 +233,8 @@ fn parse_for_write(
     // Use a valid year for strict verification on the staged copy.
     // Restore the original bytes after verification unless the edit sets a date.
     file.seek(SeekFrom::End(-35))?;
-    file.write_all(year.map_or(b"0000", |year| year.as_bytes()))?;
-    Ok((parse(file)?, year.is_none().then_some(original_year)))
+    file.write_all(b"0000")?;
+    Ok((parse(file)?, (!edits_date).then_some(original_year)))
 }
 
 // Allow indexing when the strict parser encounters an invalid ID3v1 year.
@@ -516,12 +545,7 @@ impl LoftyMetadata {
                     (TagType::Id3v1, ItemKey::TrackTitle) => 3..33,
                     (TagType::Id3v1, ItemKey::TrackArtist) => 33..63,
                     (TagType::Id3v1, ItemKey::AlbumTitle) => 63..93,
-                    (TagType::Id3v1, ItemKey::Year) if values.is_some() => 93..97,
-                    (TagType::Id3v1, ItemKey::Year) => {
-                        return Err(MetadataError::InvalidEdit(
-                            "cannot remove ID3v1 date while retaining a valid year field".into(),
-                        ));
-                    }
+                    (TagType::Id3v1, ItemKey::Year) => 93..97,
                     (TagType::Id3v1, ItemKey::Comment) => 97..125,
                     (TagType::Id3v1, ItemKey::TrackNumber) => 125..127,
                     (TagType::Id3v1, ItemKey::Genre) => 127..128,
@@ -533,12 +557,7 @@ impl LoftyMetadata {
                     }
                 };
                 expected.remove_key(key);
-                if let Some(values) = values {
-                    let [value] = values.as_slice() else {
-                        return Err(MetadataError::InvalidEdit(format!(
-                            "ID3v1 {name} supports only one value"
-                        )));
-                    };
+                if let Some(value) = values.and_then(|values| values.first()) {
                     expected.push_unchecked(TagItem::new(key, ItemValue::Text(value.clone())));
                 }
                 ranges.push((name, range));
@@ -608,6 +627,20 @@ impl LoftyMetadata {
                     }
                     tag.push_picture(builder.build());
                 }
+            }
+        }
+        let repaired_lyrics = tag.tag_type() == TagType::Id3v2
+            && tag.items().any(|item| {
+                item.key() == ItemKey::UnsyncLyrics
+                    && item.lang().iter().all(u8::is_ascii_whitespace)
+            });
+        if repaired_lyrics {
+            let lyrics: Vec<_> = tag.take(ItemKey::UnsyncLyrics).collect();
+            for mut item in lyrics {
+                if item.lang().iter().all(u8::is_ascii_whitespace) {
+                    item.set_lang(*b"und");
+                }
+                tag.push_unchecked(item);
             }
         }
         let mut expected = snapshot(Some(&tag));
@@ -698,7 +731,7 @@ impl LoftyMetadata {
                 .save_to(output.as_file_mut(), write_options)
                 .map_err(|e| MetadataError::Write(error_chain(&e)))?;
         }
-        if let Some((expected, ranges)) = &legacy_edit {
+        if let Some((expected, ranges)) = &mut legacy_edit {
             let file = output.as_file_mut();
             file.seek(SeekFrom::End(-128))?;
             let mut footer = [0; 128];
@@ -706,6 +739,7 @@ impl LoftyMetadata {
             if &footer[..3] != b"TAG" {
                 return Err(MetadataError::RoundTrip("ID3v1 footer was lost".into()));
             }
+            let has_track = footer[125] == 0 && footer[126] != 0;
             // Encode one edited field at a time and preserve every unrelated byte.
             for (name, range) in ranges {
                 let mut range = range.clone();
@@ -714,30 +748,25 @@ impl LoftyMetadata {
                 } else {
                     key(name)?
                 };
+                if key == ItemKey::Comment && !has_track {
+                    range.end = 127;
+                }
+                let value = legacy_id3v1_value(key, expected.get_string(key), range.len());
+                expected.remove_key(key);
                 let mut encoded = vec![0; 128];
+                if let Some(value) = &value {
+                    expected.push_unchecked(TagItem::new(key, ItemValue::Text(value.clone())));
+                }
                 if key == ItemKey::Comment {
-                    if footer[125] != 0 || footer[126] == 0 {
-                        range.end = 127;
-                    }
-                    if let Some(value) = expected.get_string(key) {
-                        let bytes = value
-                            .chars()
-                            .map(|ch| u8::try_from(u32::from(ch)))
-                            .collect::<Result<Vec<_>, _>>()
-                            .ok()
-                            .filter(|bytes| bytes.len() <= range.len())
-                            .ok_or_else(|| {
-                                MetadataError::InvalidEdit(format!(
-                                    "ID3v1 comment must fit in {} Latin-1 bytes",
-                                    range.len()
-                                ))
-                            })?;
-                        encoded[range.start..range.start + bytes.len()].copy_from_slice(&bytes);
+                    if let Some(value) = value {
+                        for (byte, ch) in encoded[range.clone()].iter_mut().zip(value.chars()) {
+                            *byte = ch as u8;
+                        }
                     }
                 } else {
                     let mut field = Tag::new(TagType::Id3v1);
-                    if let Some(value) = expected.get_string(key) {
-                        field.push_unchecked(TagItem::new(key, ItemValue::Text(value.to_owned())));
+                    if let Some(value) = value {
+                        field.push_unchecked(TagItem::new(key, ItemValue::Text(value)));
                     }
                     encoded.clear();
                     field
@@ -757,7 +786,15 @@ impl LoftyMetadata {
             file.write_all(&footer)?;
         }
         let written = parse(output.as_file_mut())?;
-        let actual = snapshot(written.primary_tag());
+        let mut actual = snapshot(written.primary_tag());
+        if repaired_lyrics {
+            // Lofty may reorder lyrics frames by language and description.
+            for snapshot in [&mut expected, &mut actual] {
+                if let Some(lyrics) = snapshot.tags.get_mut("lyrics") {
+                    lyrics.sort_unstable();
+                }
+            }
+        }
         if actual != expected {
             return Err(MetadataError::RoundTrip(
                 "requested or unrelated common tags or artwork changed".into(),
