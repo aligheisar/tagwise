@@ -152,10 +152,17 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         })
         .collect::<Vec<_>>()
         .join("  ·  ");
-    let status = Paragraph::new(hints)
+    let help_hint = "? Help";
+    let status_text = if hints.is_empty() {
+        help_hint.to_owned()
+    } else {
+        format!("{hints}  ·  {help_hint}")
+    };
+    let status = Paragraph::new(status_text)
         .style(theme.muted)
         .wrap(Wrap { trim: true });
-    let status_height = status.line_count(area.width).min(3) as u16;
+    let status_lines = status.line_count(area.width);
+    let status_height = status_lines.min(3) as u16;
     let [header, body, footer] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(1),
@@ -166,7 +173,19 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         Paragraph::new(Line::styled(" TagWise", theme.accent)),
         header,
     );
-    frame.render_widget(status, footer);
+    if status_lines > usize::from(footer.height) && footer.height > 0 {
+        let [hints_area, help_area] =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(footer);
+        frame.render_widget(
+            Paragraph::new(hints)
+                .style(theme.muted)
+                .wrap(Wrap { trim: true }),
+            hints_area,
+        );
+        frame.render_widget(Paragraph::new(help_hint).style(theme.muted), help_area);
+    } else {
+        frame.render_widget(status, footer);
+    }
 
     let inspector_visible = show_inspector && settings.is_none() && body.width >= 100;
     let [rail, workspace, inspector] = Layout::horizontal([
@@ -474,12 +493,9 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         );
     }
     if let Some(scroll) = help {
-        let [_, overlay, _] = Layout::horizontal([
-            Constraint::Percentage(12),
-            Constraint::Percentage(76),
-            Constraint::Percentage(12),
-        ])
-        .areas(body);
+        let [overlay] = Layout::horizontal([Constraint::Length(body.width.min(72))])
+            .flex(Flex::Center)
+            .areas(body);
         let [_, overlay, _] = Layout::vertical([
             Constraint::Percentage(14),
             Constraint::Percentage(72),
@@ -487,7 +503,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         ])
         .areas(overlay);
         let text = format!(
-            "↑↓ j/k Scroll help  ·  Esc/?/F1 Close help\n\n{shortcuts}\n\n\
+            "↑↓ j/k Scroll help  ·  Esc/? Close help\n\n{shortcuts}\n\n\
              Navigation while browsing\n\
              See the Navigate sidebar for page shortcuts.\n\
              Overview, Review and History require an active library.\n\
