@@ -73,12 +73,6 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         apply.shortcuts()
     } else if let Some(review) = review {
         review.shortcuts()
-    } else if let Some(scan) = scan.filter(|_| overview.is_some()) {
-        if scan.running() {
-            "Esc Cancel scan"
-        } else {
-            "Enter/Esc Overview  ·  q Quit"
-        }
     } else if let Some(producers) = producers {
         if producers.loading() {
             "Discovering producers…"
@@ -87,6 +81,10 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         } else {
             "↑↓ j/k Move  ·  J/K Reorder  ·  a Add producer  ·  Enter Configure  ·  x Run steps  ·  X Run selected  ·  n Create custom  ·  dd/Delete Remove step  ·  u/R Undo/redo  ·  r Refresh  ·  , Settings  ·  Esc/b Back  ·  q Quit"
         }
+    } else if overview.is_some() && scan.is_some_and(Scan::running) {
+        "j/k Browse  ·  h/l Collapse/expand  ·  Esc Cancel scan  ·  q Quit"
+    } else if overview.is_some() && scan.is_some() {
+        "j/k Browse  ·  h/l Collapse/expand  ·  s Scan  ·  p Producers  ·  v Review  ·  H History  ·  , Settings  ·  Esc Dismiss scan  ·  b Libraries  ·  q Quit"
     } else if overview.is_some() {
         "j/k Browse  ·  h/l Collapse/expand  ·  s Scan  ·  p Producers  ·  v Review  ·  H History  ·  , Settings  ·  Esc/b Libraries  ·  q Quit"
     } else if scan.is_some_and(Scan::running) && !welcome.editing() {

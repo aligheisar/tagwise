@@ -34,7 +34,7 @@ Tagwise remembers the selected library across launches. Number keys
 | Tab or a | Enter a library folder path |
 | ↑ / ↓ or k / j | Move through registered libraries |
 | Tab while typing | Complete the folder path |
-| Enter | Scan the typed folder or highlighted library, then press again on the library row to open it |
+| Enter | Open an up-to-date library, or scan it and press Enter again to open it. Typed folders are scanned first. |
 | Delete | Remove the highlighted library from the picker |
 | ? | Show keyboard shortcuts |
 | p | Open producer selection |
@@ -47,9 +47,8 @@ and expand folders, or `Enter` to toggle a folder. Select a file to see its
 metadata in the inspector. Press `Esc` or `b` to return to the picker.
 
 Press `s` in the overview to scan the active library. The Scan panel shows
-indexing activity and the result below the current view. Press `Esc` during
-a scan to cancel it. Press `Enter` or `Esc` after the scan to dismiss the
-panel and see the refreshed overview.
+indexing activity and the result below the overview. Press `Esc` during
+a scan to cancel it. The overview refreshes automatically when the scan completes.
 
 Press `p` in the overview to open producer selection. The step list starts
 empty. Press `a` to open the producer picker and `Enter` to add the highlighted

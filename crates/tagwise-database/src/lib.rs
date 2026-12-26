@@ -663,6 +663,46 @@ pub enum SyncMode {
     VerifyContent,
 }
 
+/// Check the fast-scan attributes without changing the saved index.
+pub fn library_index_is_current(conn: &Connection, library: &RegisteredLibrary) -> Result<bool> {
+    let root = Path::new(&library.root);
+    let identity = root_identity(root)?;
+    if registered_root_identity(conn, &library.id)? != identity {
+        return Ok(false);
+    }
+    let scan = tagwise_filesystem::scan(root)?;
+    let count: usize = conn.query_row(
+        "SELECT count(*) FROM files WHERE library_id=?1 AND missing=0",
+        [&library.id],
+        |row| row.get(0),
+    )?;
+    if !scan.errors.is_empty() || scan.files.len() != count {
+        return Ok(false);
+    }
+    let mut matches_index = conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM files f
+         JOIN file_tag_index t ON t.file_id=f.id
+         JOIN file_content_hashes h ON h.file_id=f.id
+         WHERE f.library_id=?1 AND f.path=?2 AND f.size=?3 AND f.modified_at=?4
+         AND f.missing=0 AND t.includes_release_type=1)",
+    )?;
+    for file in scan.files {
+        let Some(path) = file.path.strip_prefix(root).ok().and_then(Path::to_str) else {
+            return Ok(false);
+        };
+        let Ok(size) = i64::try_from(file.size) else {
+            return Ok(false);
+        };
+        let modified = unix_nanos(file.modified)?.to_string();
+        if !matches_index.query_row(params![library.id, path, size, modified], |row| {
+            row.get::<_, bool>(0)
+        })? {
+            return Ok(false);
+        }
+    }
+    Ok(root_identity(root)? == identity)
+}
+
 pub fn synchronize_with_mode(
     conn: &mut Connection,
     library_id: &str,

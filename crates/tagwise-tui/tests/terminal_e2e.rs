@@ -231,7 +231,7 @@ fn adds_switches_and_remembers_libraries() {
     assert!(screen.contains("Scan complete"), "{screen}");
     assert!(!screen.contains("Library overview"), "{screen}");
     assert_eq!(selected_name(data), "Records");
-    let output = run_terminal_steps(data, None, &[("\x1b[?25l", b"k\r"), ("complete", b"q")]);
+    let output = run_terminal_steps(data, None, &[("\x1b[?25l", b"k\r"), ("Browse", b"q")]);
     assert!(String::from_utf8_lossy(&output).contains("Records"));
     assert_eq!(selected_name(data), "Albums");
 
@@ -300,6 +300,10 @@ fn opens_indexed_library_browses_files_and_returns_to_picker() {
         "{screen}"
     );
     assert_eq!(selected_name(data.path()), "Music");
+
+    let output = run_terminal_steps(data.path(), None, &[("\x1b[?25l", b"\r"), ("Browse", b"q")]);
+    let screen = String::from_utf8_lossy(&output);
+    assert!(!screen.contains("Scan complete"), "{screen}");
 }
 
 #[test]

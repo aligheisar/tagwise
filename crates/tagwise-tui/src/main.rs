@@ -112,7 +112,17 @@ fn run() -> Result<()> {
                 producers.update(&plugins);
             }
             if let Some(scan) = &mut scan {
+                let was_running = scan.running();
                 scan.update();
+                if was_running
+                    && scan.succeeded()
+                    && overview.is_some()
+                    && let Some(library) = welcome
+                        .active_library()
+                        .filter(|lib| lib.id == scan.library)
+                {
+                    overview = Some(overview::Overview::load(&plugins.conn, library));
+                }
                 if overview.is_none()
                     && scan.succeeded()
                     && scanned_library.as_ref() != Some(&scan.library)
@@ -254,6 +264,7 @@ fn run() -> Result<()> {
                 && can_navigate
                 && !history.as_ref().is_some_and(history::History::confirming)
             {
+                scan = None;
                 settings = Some(settings::Settings::new(
                     preferences,
                     settings_warning.take(),
@@ -306,23 +317,6 @@ fn run() -> Result<()> {
                         _ => screen.key(key.code, &mut plugins.conn),
                     }
                 }
-            } else if let Some(progress) = scan.as_ref().filter(|_| overview.is_some()) {
-                if progress.running() {
-                    if key.code == KeyCode::Esc {
-                        progress.cancel();
-                    }
-                } else {
-                    match key.code {
-                        KeyCode::Char('q') => break,
-                        KeyCode::Enter | KeyCode::Esc => {
-                            scan = None;
-                            if let Some(library) = welcome.active_library() {
-                                overview = Some(overview::Overview::load(&plugins.conn, library));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
             } else if let Some(screen) = &mut producers {
                 if !screen.loading() {
                     match key.code {
@@ -358,8 +352,19 @@ fn run() -> Result<()> {
             } else if let Some(screen) = &mut overview {
                 match key.code {
                     KeyCode::Char('q') => break,
-                    KeyCode::Esc | KeyCode::Char('b') => overview = None,
+                    KeyCode::Esc if scan_running => {
+                        if let Some(progress) = &scan {
+                            progress.cancel();
+                        }
+                    }
+                    KeyCode::Char('b' | 'p' | 'H' | 'v' | 's') if scan_running => {}
+                    KeyCode::Esc if scan.is_some() => scan = None,
+                    KeyCode::Esc | KeyCode::Char('b') => {
+                        scan = None;
+                        overview = None;
+                    }
                     KeyCode::Char('p') => {
+                        scan = None;
                         producers = Some(cached_producers.take().unwrap_or_else(|| {
                             producers::Producers::start(
                                 plugins.manager.clone(),
@@ -368,12 +373,14 @@ fn run() -> Result<()> {
                         }));
                     }
                     KeyCode::Char('H') => {
+                        scan = None;
                         if let Some(library) = welcome.active_library() {
                             history =
                                 Some(history::History::open(&plugins.conn, library.id.clone()));
                         }
                     }
                     KeyCode::Char('v') => {
+                        scan = None;
                         if let Some(library) = welcome.active_library() {
                             review = Some(review::Review::open(&plugins.conn, library.id.clone()));
                         }
@@ -387,7 +394,16 @@ fn run() -> Result<()> {
                             ));
                         }
                     }
-                    _ => screen.key(key.code),
+                    _ => {
+                        let movement = tree::navigation_key(key.code);
+                        if !scan_running
+                            && (matches!(movement, KeyCode::Left | KeyCode::Right)
+                                || list::navigate(0, movement, 0).is_some())
+                        {
+                            scan = None;
+                        }
+                        screen.key(key.code);
+                    }
                 }
             } else {
                 if let Some(progress) = &scan {
@@ -426,7 +442,16 @@ fn run() -> Result<()> {
                     }
                     welcome::Action::Scan => {
                         if let Some(library) = welcome.active_library() {
-                            if opening_row && scanned_library.as_ref() == Some(&library.id) {
+                            let mode = preferences.scan_mode();
+                            if opening_row
+                                && (scanned_library.as_ref() == Some(&library.id)
+                                    || (mode == tagwise_database::SyncMode::Fast
+                                        && tagwise_database::library_index_is_current(
+                                            &plugins.conn,
+                                            library,
+                                        )
+                                        .unwrap_or(false)))
+                            {
                                 scan = None;
                                 scanned_library = None;
                                 overview = Some(overview::Overview::load(&plugins.conn, library));
@@ -435,7 +460,7 @@ fn run() -> Result<()> {
                                 scan = Some(scan::Scan::start(
                                     plugins.database.clone(),
                                     library.id.clone(),
-                                    preferences.scan_mode(),
+                                    mode,
                                 ));
                             }
                         }
