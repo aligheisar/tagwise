@@ -123,7 +123,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         } else if producers.editing() {
             producers.edit_shortcuts()
         } else {
-            "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  J/K Reorder  ·  a Add producer  ·  Enter Configure  ·  x Run steps  ·  X Run selected  ·  n Create custom  ·  dd/Delete Remove step  ·  u/R Undo/redo  ·  r Refresh  ·  Esc/b Back"
+            "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  PgUp/PgDn Scroll details  ·  J/K Reorder  ·  a Add producer  ·  Enter Configure  ·  x Run steps  ·  X Run selected  ·  n Create custom  ·  dd/Delete Remove step  ·  u/R Undo/redo  ·  r Refresh  ·  Esc/b Back"
         }
     } else if overview.is_some() && scan.is_some_and(Scan::running) {
         "↑↓ j/k Browse  ·  Home/gg and End/G First/last  ·  -/+ Collapse/expand  ·  PgUp/PgDn Scroll details  ·  Esc Cancel scan"
@@ -308,7 +308,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         && (section == "Libraries" && !welcome.editing()
             || review.is_some()
             || overview.is_some()
-            || producers.is_some_and(Producers::configuring))
+            || producers.is_some())
         && !inspector_visible
         && workspace.height >= 12
     {
@@ -422,7 +422,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         } else if let Some(review) = review {
             review.inspector(area, theme)
         } else if let Some(producers) = producers {
-            components::inspector(producers.inspector(), theme)
+            producers.inspector(area, theme)
         } else if let Some(overview) = overview {
             overview.inspector(area, theme)
         } else {
