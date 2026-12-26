@@ -2576,6 +2576,25 @@ pub fn rollback_batch(
     undo_batch_id: &str,
     timestamp: &str,
 ) -> Result<tagwise_core::OperationBatch, ExecuteError> {
+    rollback_batch_with_progress(
+        conn,
+        batch_id,
+        operation_id,
+        undo_batch_id,
+        timestamp,
+        |_, _| {},
+    )
+}
+
+/// Report completed and total undo operations after preparation and after each durable outcome.
+pub fn rollback_batch_with_progress(
+    conn: &mut rusqlite::Connection,
+    batch_id: &str,
+    operation_id: Option<&str>,
+    undo_batch_id: &str,
+    timestamp: &str,
+    mut progress: impl FnMut(usize, usize),
+) -> Result<tagwise_core::OperationBatch, ExecuteError> {
     use tagwise_core::{BatchStatus, ExecutionStatus, OperationBatch};
     use tagwise_database::operation_store as store;
 
@@ -2639,7 +2658,19 @@ pub fn rollback_batch(
         ));
     }
     store::prepare_linked(conn, &undo, timestamp, &links)?;
-    execute_prepared_batch(conn, &mut undo, timestamp)?;
+    let total = undo
+        .operations
+        .iter()
+        .filter(|op| op.review == ReviewStatus::Accepted)
+        .count();
+    let mut completed = 0;
+    progress(completed, total);
+    execute_prepared_batch_with_progress(conn, &mut undo, timestamp, |event| {
+        if matches!(event, ApplyEvent::Recorded { .. }) {
+            completed += 1;
+            progress(completed, total);
+        }
+    })?;
     Ok(undo)
 }
 

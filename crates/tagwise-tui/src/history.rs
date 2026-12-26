@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeMap,
     path::PathBuf,
+    sync::{Arc, Mutex},
     thread::{self, JoinHandle},
 };
 
@@ -22,6 +23,12 @@ struct BatchDetail {
     originals: BTreeMap<String, Operation>,
 }
 
+#[derive(Default)]
+struct RollbackProgress {
+    completed: usize,
+    total: usize,
+}
+
 pub struct History {
     library: String,
     batches: Vec<(String, String, String)>,
@@ -33,6 +40,7 @@ pub struct History {
     scroll: usize,
     confirmation: Option<bool>,
     worker: Option<JoinHandle<Result<OperationBatch>>>,
+    progress: Option<Arc<Mutex<RollbackProgress>>>,
     message: Option<String>,
 }
 
@@ -67,6 +75,7 @@ impl History {
             scroll: 0,
             confirmation: None,
             worker: None,
+            progress: None,
             message,
         }
     }
@@ -222,6 +231,8 @@ impl History {
             self.detail.as_ref().expect("confirmation requires a batch");
         let id = batch.id.clone();
         let operation = single.then(|| batch.operations[self.cursor].id.clone());
+        let progress = Arc::new(Mutex::new(RollbackProgress::default()));
+        let worker_progress = Arc::clone(&progress);
         let spawn = thread::Builder::new()
             .name("tagwise-rollback".into())
             .spawn(move || {
@@ -231,21 +242,53 @@ impl History {
                     [],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )?;
-                Ok(tagwise_operations::rollback_batch(
+                Ok(tagwise_operations::rollback_batch_with_progress(
                     &mut conn,
                     &id,
                     operation.as_deref(),
                     &undo,
                     &timestamp,
+                    |completed, total| {
+                        *worker_progress.lock().unwrap() = RollbackProgress { completed, total };
+                    },
                 )?)
             });
         match spawn {
-            Ok(worker) => self.worker = Some(worker),
+            Ok(worker) => {
+                self.worker = Some(worker);
+                self.progress = (!single).then_some(progress);
+            }
             Err(error) => self.message = Some(error.to_string()),
         }
     }
 
+    pub fn progress_ratio(&self) -> Option<f64> {
+        let progress = self
+            .progress
+            .as_ref()?
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        Some(progress.completed as f64 / progress.total.max(1) as f64)
+    }
+
     pub fn view(&self, height: u16, theme: &crate::theme::Theme) -> Text<'static> {
+        if let Some(progress) = &self.progress {
+            let progress = progress.lock().unwrap_or_else(|error| error.into_inner());
+            let line = if progress.total == 0 {
+                "Preparing rollback…".into()
+            } else {
+                format!(
+                    "{}/{} operations recorded",
+                    progress.completed, progress.total
+                )
+            };
+            return crate::components::progress(
+                "Rolling back batch",
+                crate::components::Status::Working,
+                vec![line],
+                theme,
+            );
+        }
         if self.running() {
             return Text::from("Rolling back recorded changes…");
         }

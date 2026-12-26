@@ -215,17 +215,11 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         );
     }
 
-    let [workspace, meter] = Layout::vertical([
-        Constraint::Min(1),
-        Constraint::Length(u16::from(
-            apply.is_some_and(|screen| !screen.confirming()) && workspace.height >= 8,
-        )),
-    ])
-    .areas(workspace);
-    if let Some(apply) = apply.filter(|_| meter.height > 0) {
-        frame.render_widget(components::progress_meter(apply.ratio(), theme), meter);
-    }
-
+    let progress = history.and_then(History::progress_ratio).or_else(|| {
+        apply
+            .filter(|screen| !screen.confirming())
+            .map(Apply::ratio)
+    });
     let block = theme.panel(if settings.is_some() {
         " Preferences "
     } else if history.is_some() {
@@ -259,24 +253,29 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
     } else {
         Layout::vertical([Constraint::Min(0), Constraint::Length(0)]).areas(workspace)
     };
+    let [content_area, meter] = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(u16::from(progress.is_some() && workspace.height >= 8)),
+    ])
+    .areas(block.inner(workspace));
     let text = if let Some(settings) = settings {
         settings.view()
     } else if let Some(history) = history {
-        history.view(block.inner(workspace).height, theme)
+        history.view(content_area.height, theme)
     } else if let Some(apply) = apply {
         apply.view(theme)
     } else if let Some(review) = review {
-        review.view(block.inner(workspace).height, theme)
+        review.view(content_area.height, theme)
     } else if let Some(scan) = scan {
         scan.view(theme)
     } else if let Some(producers) = producers {
-        producers.view(block.inner(workspace).height, theme)
+        producers.view(content_area.height, theme)
     } else if let Some(overview) = overview {
-        overview.view(block.inner(workspace).height, theme)
+        overview.view(content_area.height, theme)
     } else {
-        welcome.view(block.inner(workspace).height, theme)
+        welcome.view(content_area.height, theme)
     };
-    let content = Paragraph::new(text).style(theme.text).block(block);
+    let content = Paragraph::new(text).style(theme.text);
     let content = if settings.is_some()
         || apply.is_some()
         || scan.is_some()
@@ -287,7 +286,11 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
     } else {
         content
     };
-    frame.render_widget(content, workspace);
+    frame.render_widget(block.style(theme.text), workspace);
+    frame.render_widget(content, content_area);
+    if let Some(ratio) = progress.filter(|_| meter.height > 0) {
+        frame.render_widget(components::progress_meter(ratio, theme), meter);
+    }
 
     if inspector_visible || compact_details.height > 0 {
         let details = if let Some(history) = history {
