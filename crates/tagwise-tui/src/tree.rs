@@ -3,7 +3,6 @@ use std::{
     path::Path,
 };
 
-#[derive(Default)]
 pub struct Tree<T> {
     nodes: Vec<Node<T>>,
     folders: HashMap<String, usize>,
@@ -18,6 +17,16 @@ enum Node<T> {
 pub enum Entry<'a, T> {
     Folder(&'a str),
     File(&'a T),
+}
+
+impl<T> Default for Tree<T> {
+    fn default() -> Self {
+        Self {
+            nodes: Vec::new(),
+            folders: HashMap::new(),
+            roots: Vec::new(),
+        }
+    }
 }
 
 impl<T> Tree<T> {

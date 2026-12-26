@@ -450,7 +450,7 @@ fn batch_style(status: &str, theme: &Theme) -> Style {
 fn operation_diff(op: &Operation, original: Option<&Operation>) -> Vec<String> {
     let (label, destination) = match &op.kind {
         OperationKind::RenameFile { destination } => ("Rename file", Some(destination)),
-        OperationKind::MoveFile { destination } => ("Move file", Some(destination)),
+        OperationKind::MoveFile { destination, .. } => ("Move file", Some(destination)),
         OperationKind::RenameDirectory { destination } => ("Rename directory", Some(destination)),
         OperationKind::MoveDirectory { destination } => ("Move directory", Some(destination)),
         OperationKind::UpdateTags { .. } => ("Update tags", None),

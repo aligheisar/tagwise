@@ -13,6 +13,7 @@ fn operation(id: &str) -> Operation {
         producer_id: "producer".into(),
         kind: OperationKind::MoveFile {
             destination: format!("{id}-new.mp3"),
+            remove_empty_source_folders: false,
         },
         expected: ExpectedFileState {
             size: 2,
@@ -183,7 +184,7 @@ fn version_three_migrates_with_applying_batch_guard() {
     let version: i64 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 10);
+    assert_eq!(version, 15);
     conn.execute("INSERT INTO libraries(id,name,root_path,created_at) VALUES ('lib','Library','/music','now')", []).unwrap();
     conn.execute("INSERT INTO operation_batches(id,library_id,state,created_at) VALUES ('a','lib','applying','now')", []).unwrap();
     assert!(conn.execute("INSERT INTO operation_batches(id,library_id,state,created_at) VALUES ('b','lib','applying','now')", []).is_err());
@@ -329,6 +330,7 @@ fn review_edits_reject_stale_snapshots_and_started_batches() {
     operation_store::prepare(&mut conn, &batch, "now").unwrap();
     let kind = OperationKind::MoveFile {
         destination: "edited.mp3".into(),
+        remove_empty_source_folders: false,
     };
     let accepted =
         operation_store::save_review(&conn, "batch", &op, kind, ReviewStatus::Accepted).unwrap();

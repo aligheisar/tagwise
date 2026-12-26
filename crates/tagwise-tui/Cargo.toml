@@ -9,6 +9,7 @@ name = "tagwise"
 path = "src/main.rs"
 
 [dependencies]
+tagwise-builtins = { path = "../tagwise-builtins" }
 tagwise-operations = { path = "../tagwise-operations" }
 tagwise-metadata = { path = "../tagwise-metadata" }
 tagwise-core = { path = "../tagwise-core" }

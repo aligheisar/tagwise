@@ -141,6 +141,57 @@ impl ProducerRunner {
         }
     }
 
+    fn filter_organizer_conflicts<'a>(
+        &self,
+        root: &str,
+        output: &mut ProducerOutput,
+        source_for: impl Fn(&str) -> Option<&'a str>,
+    ) {
+        if !matches!(
+            self.backend,
+            Backend::Builtin(tagwise_builtins::Builtin::OrganizeByArtist)
+        ) {
+            return;
+        }
+        output.proposals.retain(|proposal| {
+            let tagwise_core::OperationKind::MoveFile { destination, .. } = &proposal.kind else {
+                return true;
+            };
+            let mut paths = Path::new(destination)
+                .ancestors()
+                .filter(|path| !path.as_os_str().is_empty());
+            let path_conflict = |path: &Path, destination: bool| match std::fs::symlink_metadata(
+                Path::new(root).join(path),
+            ) {
+                Ok(metadata) => destination || !metadata.is_dir(),
+                Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+            };
+            let reason = if paths.next().is_some_and(|path| path_conflict(path, true)) {
+                Some("destination already exists or is inaccessible")
+            } else if paths.any(|path| path_conflict(path, false)) {
+                Some("destination parent is unavailable")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                let source = match &proposal.target {
+                    ProposalTarget::File { id } => source_for(id).unwrap_or_default(),
+                    ProposalTarget::Directory { path } => path,
+                };
+                output.diagnostics.push(Diagnostic {
+                    severity: tagwise_plugin_protocol::Severity::Warning,
+                    message: format!("Blocked {source} → {destination} · {reason}"),
+                    placement: Some(tagwise_plugin_protocol::PlacementNotice {
+                        source: source.into(),
+                        destination: Some(destination.clone()),
+                        reason: reason.into(),
+                    }),
+                });
+            }
+            reason.is_none()
+        });
+    }
+
     /// Build a pending batch in memory. The caller supplies a unique batch ID
     /// and controls review and persistence through the normal operation flow.
     pub fn run(
@@ -185,8 +236,12 @@ impl ProducerRunner {
             .flat_map(|file| Path::new(&file.path).ancestors().skip(1))
             .filter(|path| !path.as_os_str().is_empty())
             .collect();
+        let root = library.root.clone();
         let snapshot = snapshot(library, files.values().copied());
-        let (output, stderr) = self.request(snapshot, arguments)?;
+        let (mut output, stderr) = self.request(snapshot, arguments)?;
+        self.filter_organizer_conflicts(&root, &mut output, |id| {
+            files.get(id).map(|file| file.path.as_str())
+        });
         let operations = if output
             .proposals
             .iter()

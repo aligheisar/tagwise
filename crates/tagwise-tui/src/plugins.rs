@@ -62,8 +62,14 @@ impl Plugins {
                 .query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", [], |row| {
                     row.get(0)
                 })?;
+        let notices = producer_notices(&run);
         crate::logging::timed("save operation batch", || {
-            tagwise_database::operation_store::prepare(&mut self.conn, &run.batch, &timestamp)
+            tagwise_database::operation_store::prepare_with_notices(
+                &mut self.conn,
+                &run.batch,
+                &timestamp,
+                &notices,
+            )
         })?;
         if !run.stderr.is_empty() {
             eprintln!("{}", run.stderr);
@@ -89,4 +95,18 @@ impl Plugins {
         println!("{}", serde_json::to_string_pretty(&projection)?);
         Ok(())
     }
+}
+
+pub(crate) fn producer_notices(
+    run: &tagwise_producer_manager::ProducerRun,
+) -> Vec<tagwise_core::BatchNotice> {
+    use tagwise_core::BatchNotice;
+    run.diagnostics
+        .iter()
+        .map(|diagnostic| match &diagnostic.placement {
+            Some(placement) => BatchNotice::Placement(placement.clone()),
+            None => BatchNotice::Message(diagnostic.message.clone()),
+        })
+        .chain((!run.stderr.is_empty()).then(|| BatchNotice::Message(run.stderr.clone())))
+        .collect()
 }

@@ -1,12 +1,17 @@
-use std::path::Path;
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 use tagwise_sdk::{
-    ArgumentKind, ArgumentValue, Arguments, FileSnapshot, LibrarySnapshot, OperationKind, Producer,
-    ProducerArgument, ProducerMetadata, ProducerOutput, Proposal, ProposalTarget,
+    ArgumentKind, ArgumentValue, Arguments, Diagnostic, FileSnapshot, LibrarySnapshot,
+    OperationKind, PlacementNotice, Producer, ProducerArgument, ProducerMetadata, ProducerOutput,
+    Proposal, ProposalTarget, Severity, Tags,
 };
 
 const REMIX_SUFFIX: &str = " (Remix)";
 const DEFAULT_SEPARATOR: &str = ", ";
+const SKIP_SINGLE_TRACK_ALBUMS: &str = "skip_single_track_albums";
 
 #[derive(Clone, Copy)]
 pub enum Builtin {
@@ -16,6 +21,7 @@ pub enum Builtin {
     RemixTag,
     RemoveRemixTag,
     Renamer,
+    OrganizeByArtist,
 }
 
 impl Producer for Builtin {
@@ -52,6 +58,12 @@ impl Producer for Builtin {
                 "Remove a trailing (Remix) from the title.",
                 vec!["metadata", "title"],
             ),
+            OrganizeByArtist => (
+                "organize-by-artist",
+                "Organize by Artist",
+                "Move tracks into artist and album folders.",
+                vec!["filesystem", "artist"],
+            ),
             Renamer => (
                 "renamer",
                 "Renamer",
@@ -79,6 +91,22 @@ impl Producer for Builtin {
                     [",", ";"].map(str::to_owned).into(),
                 )),
             }]
+        } else if matches!(self, OrganizeByArtist) {
+            vec![ProducerArgument {
+                name: SKIP_SINGLE_TRACK_ALBUMS.into(),
+                description:
+                    "Skip the album folder when only one track from the album is in the library."
+                        .into(),
+                required: false,
+                kind: ArgumentKind::Boolean,
+                value: Some(ArgumentValue::Boolean(true)),
+            }, ProducerArgument {
+                name: "remove_empty_source_folders".into(),
+                description: "Remove empty source folders after moving tracks.".into(),
+                required: false,
+                kind: ArgumentKind::Boolean,
+                value: Some(ArgumentValue::Boolean(false)),
+            }]
         } else {
             vec![]
         };
@@ -102,6 +130,21 @@ impl Producer for Builtin {
             .metadata()
             .resolve_arguments(arguments)
             .map_err(|e| e.to_string())?;
+        if matches!(self, Self::OrganizeByArtist) {
+            let skip_single_track_albums = !matches!(
+                arguments.get(SKIP_SINGLE_TRACK_ALBUMS),
+                Some(ArgumentValue::Boolean(false))
+            );
+            let remove_empty_source_folders = matches!(
+                arguments.get("remove_empty_source_folders"),
+                Some(ArgumentValue::Boolean(true))
+            );
+            return Ok(organize(
+                &library.files,
+                skip_single_track_albums,
+                remove_empty_source_folders,
+            ));
+        }
         let separator = match arguments.get("separator") {
             Some(ArgumentValue::String(separator)) => separator.as_str(),
             _ => DEFAULT_SEPARATOR,
@@ -234,15 +277,147 @@ fn split(values: &[String], mp3: bool) -> Vec<String> {
     result
 }
 
+pub fn organization_tags(tags: &Tags) -> Option<(&'static str, &str, Option<&str>, bool)> {
+    let first = |field: &str| {
+        tags.get(field)?
+            .iter()
+            .map(|value| value.trim())
+            .find(|value| !value.is_empty())
+    };
+    let single = tags.get("release_type").is_some_and(|values| {
+        values
+            .iter()
+            .any(|value| value.trim().eq_ignore_ascii_case("single"))
+    });
+    let album = if single { None } else { first("album") };
+    if album.is_some()
+        && let Some(artist) = first("album_artist")
+    {
+        return Some(("album_artist", artist, album, single));
+    }
+    Some(("artist", first("artist")?, album, single))
+}
+
+fn folder_component(value: &str) -> Option<String> {
+    let mut name = safe_name(value);
+    name.truncate(name.floor_char_boundary(255));
+    let name = name.trim().trim_end_matches([' ', '.']);
+    (!name.is_empty() && !reserved(name) && !name.starts_with(".tagwise-")).then(|| name.to_owned())
+}
+
+fn organize(
+    files: &[FileSnapshot],
+    skip_single_track_albums: bool,
+    remove_empty_source_folders: bool,
+) -> ProducerOutput {
+    let mut album_counts = HashMap::new();
+    if skip_single_track_albums {
+        for file in files {
+            if let Some((_, artist, Some(album), _)) = organization_tags(&file.tags) {
+                *album_counts.entry((artist, album)).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut output = ProducerOutput::default();
+    let occupied: HashSet<_> = files.iter().map(|file| file.path.as_str()).collect();
+    let candidates: Vec<_> = files
+        .iter()
+        .filter_map(|file| {
+            let path = Path::new(&file.path);
+            let destination = (|| {
+                let (_, artist_tag, album, _) =
+                    organization_tags(&file.tags).ok_or("missing artist tag")?;
+                let artist =
+                    folder_component(artist_tag).ok_or("artist cannot form a safe folder name")?;
+                let mut destination = Path::new(&artist).to_path_buf();
+                if let Some(album) = album
+                    && album_counts.get(&(artist_tag, album)) != Some(&1)
+                {
+                    destination.push(
+                        folder_component(album).ok_or("album cannot form a safe folder name")?,
+                    );
+                }
+                destination.push(path.file_name().ok_or("missing filename")?);
+                destination
+                    .into_os_string()
+                    .into_string()
+                    .map_err(|_| "invalid destination")
+            })();
+            match destination {
+                Ok(destination) if destination != file.path => Some((file, destination)),
+                Ok(_) => None,
+                Err(reason) => {
+                    output.diagnostics.push(Diagnostic {
+                        severity: Severity::Warning,
+                        message: format!("Skipped {} · {reason}", file.path),
+                        placement: Some(PlacementNotice {
+                            source: file.path.clone(),
+                            destination: None,
+                            reason: reason.into(),
+                        }),
+                    });
+                    None
+                }
+            }
+        })
+        .collect();
+    let mut counts = HashMap::new();
+    for (_, destination) in &candidates {
+        *counts.entry(destination.as_str()).or_insert(0) += 1;
+    }
+    let destination_folders: HashSet<_> = candidates
+        .iter()
+        .flat_map(|(_, destination)| Path::new(destination).ancestors().skip(1))
+        .collect();
+    for (file, destination) in &candidates {
+        let path = Path::new(destination);
+        let reason = if occupied.contains(destination.as_str()) {
+            Some("destination already exists")
+        } else if counts[destination.as_str()] > 1 {
+            Some("multiple tracks have the same destination")
+        } else if destination_folders.contains(path)
+            || path.ancestors().skip(1).any(|parent| {
+                parent
+                    .to_str()
+                    .is_some_and(|parent| counts.contains_key(parent))
+            })
+        {
+            Some("destination conflicts with a planned folder")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            output.diagnostics.push(Diagnostic {
+                severity: Severity::Warning,
+                message: format!("Blocked {} → {destination} · {reason}", file.path),
+                placement: Some(PlacementNotice {
+                    source: file.path.clone(),
+                    destination: Some(destination.clone()),
+                    reason: reason.into(),
+                }),
+            });
+        } else {
+            output.proposals.push(Proposal {
+                target: ProposalTarget::File {
+                    id: file.id.clone(),
+                },
+                kind: OperationKind::MoveFile {
+                    destination: destination.clone(),
+                    remove_empty_source_folders,
+                },
+            });
+        }
+    }
+    output
+}
+
 fn rename(path: &str, title: &str) -> Option<OperationKind> {
     let path = Path::new(path);
     let extension = path
         .extension()
         .and_then(|ext| ext.to_str())
         .map_or_else(String::new, |ext| format!(".{ext}"));
-    let mut stem: String = title.chars().filter(|&c| {
-        !matches!(c, '/' | '?' | '<' | '>' | '\\' | ':' | '*' | '|' | '"' | '\0'..='\u{1f}' | '\u{80}'..='\u{9f}')
-    }).collect();
+    let mut stem = safe_name(title);
     if reserved(&stem) {
         return None;
     }
@@ -256,6 +431,12 @@ fn rename(path: &str, title: &str) -> Option<OperationKind> {
     Some(OperationKind::RenameFile {
         destination: destination.to_str()?.into(),
     })
+}
+
+fn safe_name(value: &str) -> String {
+    value.chars().filter(|&c| {
+        !matches!(c, '/' | '?' | '<' | '>' | '\\' | ':' | '*' | '|' | '"' | '\0'..='\u{1f}' | '\u{80}'..='\u{9f}')
+    }).collect()
 }
 
 fn reserved(stem: &str) -> bool {
@@ -279,6 +460,57 @@ fn reserved(stem: &str) -> bool {
 mod tests {
     use super::*;
     use tagwise_sdk::Tags;
+
+    #[test]
+    fn organizer_skips_single_track_albums_by_default() {
+        let file = |path: &str, artist: &str| FileSnapshot {
+            id: path.into(),
+            path: path.into(),
+            tags: [
+                ("artist".into(), vec![artist.into()]),
+                ("album".into(), vec!["Collection".into()]),
+            ]
+            .into(),
+        };
+        let run = |arguments| {
+            Builtin::OrganizeByArtist
+                .run(
+                    LibrarySnapshot {
+                        id: "music".into(),
+                        name: "Music".into(),
+                        files: vec![
+                            file("one.mp3", "Artist"),
+                            file("Band/Collection/two.mp3", "Band"),
+                            file("three.mp3", "Band"),
+                        ],
+                    },
+                    arguments,
+                )
+                .unwrap()
+                .proposals
+                .into_iter()
+                .map(|proposal| {
+                    let OperationKind::MoveFile { destination, .. } = proposal.kind else {
+                        panic!("expected a file move");
+                    };
+                    destination
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            run(Arguments::new()),
+            ["Artist/one.mp3", "Band/Collection/three.mp3"]
+        );
+        assert_eq!(
+            run([(
+                SKIP_SINGLE_TRACK_ALBUMS.into(),
+                ArgumentValue::Boolean(false)
+            )]
+            .into()),
+            ["Artist/Collection/one.mp3", "Band/Collection/three.mp3"]
+        );
+    }
 
     fn run(
         builtin: Builtin,

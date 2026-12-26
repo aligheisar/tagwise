@@ -88,6 +88,7 @@ const FIELDS: &[(&str, ItemKey)] = &[
     ("artist", ItemKey::TrackArtist),
     ("album", ItemKey::AlbumTitle),
     ("album_artist", ItemKey::AlbumArtist),
+    ("release_type", ItemKey::MusicBrainzReleaseType),
     ("genre", ItemKey::Genre),
     ("date", ItemKey::RecordingDate),
     ("track", ItemKey::TrackNumber),
@@ -327,6 +328,18 @@ impl MetadataStore for LoftyMetadata {
         destination: &Path,
         edit: &MetadataEdit,
     ) -> Result<(), MetadataError> {
+        self.write_copy_restoring_footer(source, destination, edit, None)
+    }
+}
+
+impl LoftyMetadata {
+    pub fn write_copy_restoring_footer(
+        &self,
+        source: &Path,
+        destination: &Path,
+        edit: &MetadataEdit,
+        footer: Option<&[u8]>,
+    ) -> Result<(), MetadataError> {
         // Validate before creating output; duplicate edits are ambiguous.
         let mut names = std::collections::HashSet::new();
         for operation in &edit.tags {
@@ -370,6 +383,24 @@ impl MetadataStore for LoftyMetadata {
             .unwrap_or(Path::new("."));
         let mut output = NamedTempFile::new_in(parent)?;
         io::copy(&mut input, output.as_file_mut())?;
+        if let Some(footer) = footer {
+            if footer.len() != 128 || !footer.starts_with(b"TAG") {
+                return Err(MetadataError::InvalidEdit(
+                    "invalid stored ID3v1 footer".into(),
+                ));
+            }
+            let file = output.as_file_mut();
+            file.seek(SeekFrom::End(-128))?;
+            let mut current = [0; 128];
+            file.read_exact(&mut current)?;
+            if !current.starts_with(b"TAG") {
+                return Err(MetadataError::InvalidEdit(
+                    "current ID3v1 footer is missing".into(),
+                ));
+            }
+            file.set_len(file.metadata()?.len() - 128)?;
+            file.seek(SeekFrom::Start(0))?;
+        }
         let (tagged, original_year) = parse_for_write(output.as_file_mut(), edit)?;
         let mut legacy_edit = None;
         for secondary in tagged
@@ -675,6 +706,11 @@ impl MetadataStore for LoftyMetadata {
             let file = output.as_file_mut();
             file.seek(SeekFrom::End(-35))?;
             file.write_all(&year)?;
+        }
+        if let Some(footer) = footer {
+            let file = output.as_file_mut();
+            file.seek(SeekFrom::End(0))?;
+            file.write_all(footer)?;
         }
         output
             .as_file()

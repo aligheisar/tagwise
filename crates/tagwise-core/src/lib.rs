@@ -187,6 +187,8 @@ pub enum OperationKind {
     },
     MoveFile {
         destination: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        remove_empty_source_folders: bool,
     },
     RenameDirectory {
         destination: String,
@@ -279,7 +281,7 @@ impl Operation {
                 Err("invalid tag removals")
             }
             OperationKind::RenameFile { destination }
-            | OperationKind::MoveFile { destination }
+            | OperationKind::MoveFile { destination, .. }
             | OperationKind::RenameDirectory { destination }
             | OperationKind::MoveDirectory { destination }
                 if destination.trim().is_empty() || destination == &self.target =>
@@ -329,6 +331,21 @@ impl OperationBatch {
         Ok(())
     }
 }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlacementNotice {
+    pub source: String,
+    pub destination: Option<String>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum BatchNotice {
+    Message(String),
+    Placement(PlacementNotice),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

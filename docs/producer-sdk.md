@@ -149,7 +149,7 @@ recompilation against a host that supports that protocol.
 
 ## Built-in producers
 
-The Rust app includes all six built-ins. It loads external Cargo projects
+The Rust app includes all seven built-ins. It loads external Cargo projects
 from the configured plugin directories. The standalone projects under
 [plugins](../plugins) remain available for testing and packaging.
 
@@ -161,6 +161,19 @@ from the configured plugin directories. The standalone projects under
 | `remove-remix-tag` | metadata, title | Trims the first title value and removes one exact trailing ` (Remix)` when the remaining title is nonempty. |
 | `remix-tag` | metadata, title | Trims the first title value and appends ` (Remix)` when the title is nonempty and lacks that exact suffix. |
 | `renamer` | filesystem | Uses the first title value as the new filename stem, preserving the directory and original extension. Skips empty, reserved, and unchanged stems. Removes unsafe filename characters and bounds the complete filename to 255 UTF-8 bytes, including the extension. |
+| `organize-by-artist` | filesystem, artist | Proposes moves to `artist/album/filename` or `artist/filename`. Uses the first nonempty album artist for album tracks, falling back to the track artist. A blank album or a `release_type` of `single` puts a track directly under its artist. The boolean `skip_single_track_albums` defaults to true and omits the album folder when the library contains only one track for that artist and album. |
+
+Review groups file moves by destination. Use Space to accept or reset the selected
+folder or track, and expand a folder to review its tracks individually. The review
+shows the source paths, which destination folders are new, and which moves reuse
+paths held by missing index entries. Organize by Artist also places blocked moves
+under their intended destinations, lists skipped tracks, and shows the reason for
+each placement with its source and destination. The apply confirmation summarizes
+selected moves, folders to create, and paths to reuse. Reuse requires an empty destination on disk
+and preserves the previous entry’s history. Applying a move
+creates its destination folders as needed. Undo removes folders created by file
+moves once they are empty. Enable `remove_empty_source_folders` in Organize by Artist to also remove empty source folders after applying moves. This option defaults to off. Rescan existing libraries to index
+release type tags added before this producer was available.
 
 Rust uses the common tag key `album_artist`. Splitting a field that contains
 only separators or whitespace clears that field. In an `update_tags`
