@@ -265,7 +265,7 @@ impl Welcome {
         } else if self.input_focused {
             "↑↓/Ctrl+N/P Suggestions  ·  Tab Complete  ·  Enter Scan  ·  Shift+Tab Browse  ·  Esc Cancel"
         } else {
-            "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  Enter Open  ·  a/Tab Add folder  ·  dd/Delete Remove  ·  Esc/q Quit"
+            "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  Enter Open  ·  H History  ·  a/Tab Add folder  ·  dd/Delete Remove  ·  Esc/q Quit"
         }
     }
 
