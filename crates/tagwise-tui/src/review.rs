@@ -1,3 +1,4 @@
+use crate::settings::InitialReview;
 use crate::settings::ReviewDiffLayout;
 use std::{
     collections::{HashMap, HashSet},
@@ -48,6 +49,7 @@ struct FileEditorRow {
 
 pub struct Review {
     library: String,
+    initial_review: InitialReview,
     root: Option<PathBuf>,
     diagnostics: Vec<BatchNotice>,
     missing_paths: HashSet<String>,
@@ -75,6 +77,7 @@ impl Review {
     fn new(library: String) -> Self {
         Self {
             library,
+            initial_review: InitialReview::default(),
             root: None,
             diagnostics: Vec::new(),
             missing_paths: HashSet::new(),
@@ -99,8 +102,9 @@ impl Review {
         }
     }
 
-    pub fn open(conn: &Connection, library: String) -> Self {
+    pub fn open(conn: &Connection, library: String, initial_review: InitialReview) -> Self {
         let mut screen = Self::new(library);
+        screen.initial_review = initial_review;
         screen.load(conn, None);
         screen
     }
@@ -110,8 +114,10 @@ impl Review {
         library: String,
         registry: Arc<Registry>,
         steps: Vec<ProducerStep>,
+        initial_review: InitialReview,
     ) -> Self {
         let mut screen = Self::new(library.clone());
+        screen.initial_review = initial_review;
         let spawn = thread::Builder::new()
             .name("tagwise-proposals".into())
             .spawn(move || {
@@ -122,11 +128,12 @@ impl Review {
                         [],
                         |row| Ok((row.get(0)?, row.get(1)?)),
                     )?;
-                    let run =
+                    let mut run =
                         crate::logging::timed("run producers and preflight proposals", || {
                             registry.run_steps_for_review(&mut conn, &steps, &library, &batch_id)
                         })?;
                     let notices = crate::plugins::producer_notices(&run);
+                    initial_review.initialize(&mut run.batch);
                     crate::logging::timed("save operation batch", || {
                         operation_store::prepare_with_notices(
                             &mut conn, &run.batch, &timestamp, &notices,
@@ -140,6 +147,10 @@ impl Review {
             Err(error) => screen.message = Some(error.to_string()),
         }
         screen
+    }
+
+    pub fn set_initial_review(&mut self, initial_review: InitialReview) {
+        self.initial_review = initial_review;
     }
 
     pub fn running(&self) -> bool {
@@ -242,8 +253,8 @@ impl Review {
             .then(|| self.organizer_summary(batch))
     }
 
-    pub fn shortcuts(&self) -> &'static str {
-        if self.running() {
+    pub fn shortcuts(&self) -> std::borrow::Cow<'static, str> {
+        let shortcuts = if self.running() {
             "Generating proposals…"
         } else if let Some(editor) = &self.metadata_editor {
             if self.file_editor_cursor.is_some() && editor.typing_value() {
@@ -254,7 +265,20 @@ impl Review {
         } else if self.file_editor_cursor.is_some() {
             "↑↓ j/k Move  ·  Enter Edit change  ·  + Add value  ·  n Add manual field  ·  dd/Delete Remove manual change  ·  u/R Undo/redo  ·  Esc Close"
         } else {
-            "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  -/+ Collapse/expand  ·  Space Accept/reset  ·  a/r Accept/reject  ·  A/D Accept/reject all  ·  u/R Undo/redo  ·  e Edit  ·  Enter Apply  ·  [/] Switch batch  ·  v All proposals/effects  ·  PgUp/PgDn Details  ·  Esc/b Back  ·  q Quit"
+            return format!(
+                "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  -/+ Collapse/expand  ·  {}  ·  a/r Accept/reject  ·  A/D Accept/reject all  ·  u/R Undo/redo  ·  e Edit  ·  Enter Apply  ·  [/] Switch batch  ·  v All proposals/effects  ·  PgUp/PgDn Details  ·  Esc/b Back  ·  q Quit",
+                self.space_shortcut()
+            )
+            .into();
+        };
+        shortcuts.into()
+    }
+
+    fn space_shortcut(&self) -> &'static str {
+        if self.initial_review == InitialReview::Pending {
+            "Space Accept/reset"
+        } else {
+            "Space Accept/reject"
         }
     }
 
@@ -300,7 +324,7 @@ impl Review {
                     if let Some(index) = selected
                         && self.batch.as_ref().unwrap().operations[index].kind != kind
                     {
-                        self.update_proposal(conn, index, kind, ReviewStatus::Pending)?;
+                        self.edit_proposal(conn, index, kind)?;
                     }
                     return Ok(self.file_editor_cursor.is_some()
                         || editor.is_destination()
@@ -423,7 +447,11 @@ impl Review {
                             batch.operations[*index].review == ReviewStatus::Accepted
                         }) =>
                     {
-                        ReviewStatus::Pending
+                        if self.initial_review == InitialReview::Pending {
+                            ReviewStatus::Pending
+                        } else {
+                            ReviewStatus::Rejected
+                        }
                     }
                     _ => ReviewStatus::Accepted,
                 };
@@ -575,7 +603,7 @@ impl Review {
             id,
             producer_id: operation_store::MANUAL_REVIEW_PRODUCER.into(),
             kind,
-            review: ReviewStatus::Pending,
+            review: self.initial_review.status(),
             ..batch.operations[source].clone()
         };
         let index = batch.operations.len();
@@ -620,7 +648,7 @@ impl Review {
                 .count();
             editor.select_row(position);
             if let Some(kind) = editor.key(KeyCode::Delete)? {
-                self.update_proposal(conn, index, kind, ReviewStatus::Pending)?;
+                self.edit_proposal(conn, index, kind)?;
             }
         } else {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -642,6 +670,22 @@ impl Review {
             self.file_editor_cursor =
                 Some(cursor.min(self.file_editor_rows().len().saturating_sub(1)));
         }
+    }
+
+    fn edit_proposal(
+        &mut self,
+        conn: &mut Connection,
+        index: usize,
+        kind: OperationKind,
+    ) -> Result<()> {
+        let status = if self.initial_review == InitialReview::Pending {
+            ReviewStatus::Pending
+        } else {
+            self.batch.as_ref().unwrap().operations[index]
+                .review
+                .clone()
+        };
+        self.update_proposal(conn, index, kind, status)
     }
 
     fn update_proposal(
@@ -1824,7 +1868,7 @@ impl Review {
             } else {
                 vec![
                     Line::raw(format!("{} operations", scope.len())),
-                    Line::styled("Space Accept/reset · r Reject", theme.muted),
+                    Line::styled(format!("{} · r Reject", self.space_shortcut()), theme.muted),
                 ]
             };
         };
@@ -2213,7 +2257,7 @@ mod tests {
                 .remove(0)
         };
 
-        let mut review = Review::open(&conn, "music".into());
+        let mut review = Review::open(&conn, "music".into(), InitialReview::Pending);
         review.cursor = review
             .rows
             .iter()
@@ -2333,7 +2377,7 @@ mod tests {
         review.key(KeyCode::Home, &mut conn);
         let file_row = first_artist_row(&review);
 
-        let mut review = Review::open(&conn, "music".into());
+        let mut review = Review::open(&conn, "music".into(), InitialReview::Pending);
         review.cursor = review
             .rows
             .iter()
@@ -2617,7 +2661,7 @@ mod tests {
             ],
         )
         .unwrap();
-        let mut review = Review::open(&conn, "music".into());
+        let mut review = Review::open(&conn, "music".into(), InitialReview::Pending);
         assert!(matches!(&review.rows[0], (0, Row::Folder(path)) if path == "Artist"));
         review.key(KeyCode::Char('-'), &mut conn);
         assert!(review.collapsed_folders.contains("Artist/Album"));

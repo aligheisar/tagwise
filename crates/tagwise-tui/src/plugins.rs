@@ -54,7 +54,8 @@ impl Plugins {
         for diagnostic in &registry.diagnostics {
             eprintln!("{}: {}", diagnostic.path.display(), diagnostic.message);
         }
-        let run = crate::logging::timed("run producer and validate proposals", || {
+        let initial_review = crate::settings::Preferences::load(&self.conn)?.initial_review;
+        let mut run = crate::logging::timed("run producer and validate proposals", || {
             registry.run(&mut self.conn, id, library, batch)
         })?;
         let timestamp: String =
@@ -63,6 +64,7 @@ impl Plugins {
                     row.get(0)
                 })?;
         let notices = producer_notices(&run);
+        initial_review.initialize(&mut run.batch);
         crate::logging::timed("save operation batch", || {
             tagwise_database::operation_store::prepare_with_notices(
                 &mut self.conn,
