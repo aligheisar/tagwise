@@ -5,8 +5,16 @@ applies the changes you approve.
 
 ## Install and run
 
-Use stable Rust with Cargo and a C compiler for bundled SQLite. From the
-checkout, run:
+For Linux x86_64, download the binary archive from
+[GitHub Releases](https://github.com/aligheisar/tagwise/releases), extract it,
+and run `./tagwise` from the extracted directory.
+
+On Arch Linux, the AUR recipes are `tagwise` for a source build and
+`tagwise-bin` for the prebuilt binary. See [Tagwise releases](docs/releasing.md)
+for how the packages are built and published.
+
+To build from source, use stable Rust with Cargo and a C compiler for bundled
+SQLite. From the checkout, run:
 
 ```bash
 cargo run --locked -p tagwise-tui --bin tagwise

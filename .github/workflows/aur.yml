@@ -1,0 +1,55 @@
+name: Publish to AUR
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+      validate_only:
+        type: boolean
+    secrets:
+      AUR_SSH_PRIVATE_KEY:
+        required: true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published release tag
+        required: true
+        type: string
+      validate_only:
+        description: Build and lint packages without publishing
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aur-publish
+
+jobs:
+  publish:
+    if: inputs.validate_only || vars.AUR_PUBLISH_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container: archlinux:base-devel
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install publishing tools
+        run: |
+          pacman -Syu --noconfirm --needed git openssh github-cli rust namcap
+          useradd --create-home builder
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate and publish AUR packages
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          VALIDATE_ONLY: ${{ inputs.validate_only }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          AUR_SSH_PRIVATE_KEY: ${{ !inputs.validate_only && secrets.AUR_SSH_PRIVATE_KEY || '' }}
+          AUR_KNOWN_HOSTS: ${{ vars.AUR_KNOWN_HOSTS }}
+        run: bash packaging/aur/publish.sh "$RELEASE_TAG"

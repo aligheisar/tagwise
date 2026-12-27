@@ -1,0 +1,21 @@
+# Maintainer: Ali Gheisar <95249292+aligheisar@users.noreply.github.com>
+pkgname=tagwise-bin
+pkgver=0.1.1
+pkgrel=1
+pkgdesc='Terminal tool for reviewing and applying music tag and filename changes'
+arch=('x86_64')
+url='https://github.com/aligheisar/tagwise'
+license=('MIT')
+depends=('glibc' 'libgcc')
+optdepends=('cargo: build custom producers')
+provides=("tagwise=$pkgver")
+conflicts=('tagwise')
+options=('!strip' '!debug')
+source=("$url/releases/download/v$pkgver/tagwise-$pkgver-x86_64-unknown-linux-gnu.tar.gz")
+sha256sums=('REPLACE_WITH_RELEASE_SHA256')
+
+package() {
+  cd "$srcdir/tagwise-$pkgver-x86_64-unknown-linux-gnu"
+  install -Dm755 tagwise "$pkgdir/usr/bin/tagwise"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
