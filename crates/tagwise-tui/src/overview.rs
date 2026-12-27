@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::{cell::RefCell, collections::HashSet};
 
 use crossterm::event::KeyCode;
 use ratatui::text::{Line, Span, Text};
@@ -7,6 +7,7 @@ use tagwise_core::IndexedFile;
 use tagwise_database::{RegisteredLibrary, indexed_file_summaries};
 
 use crate::{
+    components::SearchQuery,
     theme::Theme,
     tree::{self, Entry, Tree},
 };
@@ -17,12 +18,18 @@ enum Row {
     File(usize),
 }
 
+struct FilteredRows {
+    query: SearchQuery,
+    rows: Vec<(usize, Row)>,
+}
+
 pub struct Overview {
     root: String,
     files: Vec<(IndexedFile, usize)>,
     missing: usize,
     tree: Tree<usize>,
     rows: Vec<(usize, Row)>,
+    filtered: RefCell<Option<FilteredRows>>,
     collapsed: HashSet<String>,
     cursor: usize,
     details_scroll: std::cell::Cell<u16>,
@@ -47,6 +54,7 @@ impl Overview {
             missing,
             tree,
             rows: Vec::new(),
+            filtered: RefCell::new(None),
             collapsed: HashSet::new(),
             cursor: 0,
             details_scroll: std::cell::Cell::new(0),
@@ -73,7 +81,7 @@ impl Overview {
         rows
     }
 
-    pub fn find(&mut self, query: &crate::components::SearchQuery) -> bool {
+    pub fn find(&mut self, query: &SearchQuery) -> bool {
         let rows = self.build_rows(&HashSet::new());
         let current = self.rows.get(self.cursor);
         let cursor = current.and_then(|row| rows.iter().position(|candidate| candidate == row));
@@ -166,7 +174,7 @@ impl Overview {
         }
     }
 
-    fn matches(&self, query: &crate::components::SearchQuery, row: &Row) -> bool {
+    fn matches(&self, query: &SearchQuery, row: &Row) -> bool {
         let path = match row {
             Row::Folder(path) => path,
             Row::File(index) => &self.files[*index].0.path,
@@ -178,16 +186,22 @@ impl Overview {
         self.render(height, theme, &self.rows, self.cursor, None)
     }
 
-    pub fn filter(
-        &self,
-        height: u16,
-        theme: &Theme,
-        query: &crate::components::SearchQuery,
-    ) -> Text<'static> {
-        let rows = tree::filter(self.build_rows(&HashSet::new()), |row| {
-            self.matches(query, row)
-        });
-        self.render(height, theme, &rows, 0, Some(query))
+    pub fn filter(&self, height: u16, theme: &Theme, query: &SearchQuery) -> Text<'static> {
+        let mut filtered = self.filtered.borrow_mut();
+        if filtered
+            .as_ref()
+            .is_none_or(|cached| cached.query != *query)
+        {
+            let rows = tree::filter(self.build_rows(&HashSet::new()), |row| {
+                self.matches(query, row)
+            });
+            *filtered = Some(FilteredRows {
+                query: query.clone(),
+                rows,
+            });
+        }
+        let rows = &filtered.as_ref().expect("filter cache populated").rows;
+        self.render(height, theme, rows, 0, Some(query))
     }
 
     fn render(
@@ -196,7 +210,7 @@ impl Overview {
         theme: &Theme,
         rows: &[(usize, Row)],
         cursor: usize,
-        query: Option<&crate::components::SearchQuery>,
+        query: Option<&SearchQuery>,
     ) -> Text<'static> {
         let filtering = query.is_some();
         if let Some(error) = &self.error {

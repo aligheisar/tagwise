@@ -6,7 +6,7 @@ use ratatui::text::{Line, Span, Text};
 use tagwise_core::{ArgumentKind, ArgumentValue, ProducerArgument};
 
 use crate::{
-    components::{Edit, InputKind, MultiSelect, TextInput, checkbox, cycle_choice},
+    components::{Edit, InputKind, MultiSelect, TextInput, checkbox, cycle_choice, field_row},
     list,
     theme::Theme,
     undo::{Direction, Undo},
@@ -248,33 +248,62 @@ impl Config {
         } else {
             for (index, field) in list::visible(&self.fields, self.cursor, count) {
                 let required = if field.required { "*" } else { "" };
-                let label = format!("{}{required}", field.name.escape_debug());
+                let label = format!("{}{required}", field.name);
                 if let Some(input) = self.input.as_ref().filter(|_| index == self.cursor) {
-                    lines.push(theme.list_row(
+                    lines.push(field_row(
+                        &label,
+                        Some(input.value()),
+                        Some((false, input)),
                         0,
                         true,
-                        std::iter::once(Span::raw(format!("{label}: "))).chain(input.spans(theme)),
+                        theme,
                     ));
                     continue;
                 }
-                let content = match self.value(field) {
-                    Some(ArgumentValue::Boolean(checked)) => checkbox(*checked, label, theme),
-                    Some(value) => Span::styled(
-                        format!("{label}: {}", display_value(value).escape_debug()),
-                        theme.text,
-                    ),
-                    None => Span::styled(format!("{label}: (unset)"), theme.muted),
+                let selected = index == self.cursor;
+                let value = self.value(field);
+                let mut row = match field.kind {
+                    ArgumentKind::String { choices: None }
+                    | ArgumentKind::Integer { .. }
+                    | ArgumentKind::Number
+                    | ArgumentKind::MultiSelect { .. } => {
+                        let display = value.map(display_value);
+                        let mut row = field_row(
+                            &label,
+                            Some(display.as_deref().unwrap_or("(unset)")),
+                            None,
+                            0,
+                            selected,
+                            theme,
+                        );
+                        if let Some(span) = row.spans.last_mut() {
+                            span.style = if display.is_some() {
+                                theme.accent
+                            } else {
+                                theme.muted
+                            };
+                        }
+                        row
+                    }
+                    _ => {
+                        let label = label.escape_debug().to_string();
+                        let content = match value {
+                            Some(ArgumentValue::Boolean(checked)) => {
+                                checkbox(*checked, label, theme)
+                            }
+                            Some(value) => Span::styled(
+                                format!("{label}: {}", display_value(value).escape_debug()),
+                                theme.text,
+                            ),
+                            None => Span::styled(format!("{label}: (unset)"), theme.muted),
+                        };
+                        theme.list_row(0, selected, [content])
+                    }
                 };
-                let default = if field.value.is_some() && !self.values.contains_key(&field.name) {
-                    " [default]"
-                } else {
-                    ""
-                };
-                lines.push(theme.list_row(
-                    0,
-                    index == self.cursor,
-                    [content, Span::styled(default, theme.muted)],
-                ));
+                if field.value.is_some() && !self.values.contains_key(&field.name) {
+                    row.spans.push(Span::styled(" [default]", theme.muted));
+                }
+                lines.push(row);
             }
         }
         Text::from(lines)

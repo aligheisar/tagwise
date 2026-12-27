@@ -680,6 +680,17 @@ pub fn library_index_is_current(conn: &Connection, library: &RegisteredLibrary) 
         return Ok(false);
     }
     let scan = tagwise_filesystem::scan(root)?;
+    Ok(discovery_matches_index(conn, library, &scan, &|| false)?
+        && root_identity(root)? == identity)
+}
+
+fn discovery_matches_index(
+    conn: &Connection,
+    library: &RegisteredLibrary,
+    scan: &tagwise_filesystem::ScanResult,
+    cancelled: &impl Fn() -> bool,
+) -> Result<bool> {
+    let root = Path::new(&library.root);
     let count: usize = conn.query_row(
         "SELECT count(*) FROM files WHERE library_id=?1 AND missing=0",
         [&library.id],
@@ -695,7 +706,10 @@ pub fn library_index_is_current(conn: &Connection, library: &RegisteredLibrary) 
          WHERE f.library_id=?1 AND f.path=?2 AND f.size=?3 AND f.modified_at=?4
          AND f.missing=0 AND t.field_set_version=?5)",
     )?;
-    for file in scan.files {
+    for file in &scan.files {
+        if cancelled() {
+            return Err(DatabaseError::ScanCancelled);
+        }
         let Some(path) = file.path.strip_prefix(root).ok().and_then(Path::to_str) else {
             return Ok(false);
         };
@@ -716,7 +730,7 @@ pub fn library_index_is_current(conn: &Connection, library: &RegisteredLibrary) 
             return Ok(false);
         }
     }
-    Ok(root_identity(root)? == identity)
+    Ok(true)
 }
 
 pub fn synchronize_cancellable(
@@ -727,14 +741,46 @@ pub fn synchronize_cancellable(
     cancelled: impl Fn() -> bool + Sync,
     mut event: impl FnMut(SyncEvent),
 ) -> Result<()> {
-    let result = synchronize_inner(
-        conn,
-        library_id,
-        metadata,
-        concurrency,
-        &cancelled,
+    report_scan_result(
+        synchronize_inner(
+            conn,
+            library_id,
+            metadata,
+            concurrency,
+            false,
+            &cancelled,
+            &mut event,
+        ),
         &mut event,
-    );
+    )
+    .map(|_| ())
+}
+
+/// Check and, if stale, synchronize using the same filesystem discovery.
+/// Returns whether a synchronization committed.
+pub fn synchronize_if_stale(
+    conn: &mut Connection,
+    library_id: &str,
+    metadata: &(impl tagwise_metadata::MetadataStore + Sync),
+    concurrency: usize,
+    cancelled: impl Fn() -> bool + Sync,
+    mut event: impl FnMut(SyncEvent),
+) -> Result<bool> {
+    report_scan_result(
+        synchronize_inner(
+            conn,
+            library_id,
+            metadata,
+            concurrency,
+            true,
+            &cancelled,
+            &mut event,
+        ),
+        &mut event,
+    )
+}
+
+fn report_scan_result(result: Result<bool>, event: &mut impl FnMut(SyncEvent)) -> Result<bool> {
     if let Err(error) = &result {
         event(SyncEvent::Error(error.to_string()));
     }
@@ -748,6 +794,7 @@ struct ScanInput<'a> {
     size: i64,
     modified: String,
     current_hash: Option<String>,
+    missing: bool,
 }
 
 fn scan_input<'a>(
@@ -767,16 +814,16 @@ fn scan_input<'a>(
     let modified = unix_nanos(file.modified)?.to_string();
     tx.prepare_cached("INSERT INTO sync_seen(path) VALUES (?1)")?
         .execute([path])?;
-    let current: Option<(String, Option<String>)> = tx.prepare_cached(
-        "SELECT f.id, CASE WHEN f.size=?3 AND f.modified_at=?4 AND t.field_set_version=?5 THEN h.content_hash END
+    let current: Option<(String, Option<String>, bool)> = tx.prepare_cached(
+        "SELECT f.id, CASE WHEN f.size=?3 AND f.modified_at=?4 AND t.field_set_version=?5 THEN h.content_hash END, f.missing
          FROM files f LEFT JOIN file_tag_index t ON t.file_id=f.id
          LEFT JOIN file_content_hashes h ON h.file_id=f.id WHERE f.library_id=?1 AND f.path=?2",
     )?.query_row(
-        params![library_id,path,size,modified,TAG_INDEX_FIELD_SET_VERSION], |r| Ok((r.get(0)?,r.get(1)?)),
+        params![library_id,path,size,modified,TAG_INDEX_FIELD_SET_VERSION], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
     ).optional()?;
-    let (id, current_hash) = match current {
-        Some((id, hash)) => (Some(id), hash),
-        None => (None, None),
+    let (id, current_hash, missing) = match current {
+        Some((id, hash, missing)) => (Some(id), hash, missing),
+        None => (None, None, false),
     };
     Ok(ScanInput {
         file,
@@ -785,6 +832,7 @@ fn scan_input<'a>(
         size,
         modified,
         current_hash,
+        missing,
     })
 }
 
@@ -841,9 +889,10 @@ fn synchronize_inner(
     library_id: &str,
     metadata: &(impl tagwise_metadata::MetadataStore + Sync),
     concurrency: usize,
+    only_if_stale: bool,
     cancelled: &(impl Fn() -> bool + Sync),
     event: &mut impl FnMut(SyncEvent),
-) -> Result<()> {
+) -> Result<bool> {
     let library = active_library(conn, library_id)?
         .ok_or_else(|| DatabaseError::Invalid("library is not registered".into()))?;
     let root = Path::new(&library.root);
@@ -887,6 +936,16 @@ fn synchronize_inner(
     event(SyncEvent::Discovered(scan.files.len()));
     let indexing = std::time::Instant::now();
     let previous_identity = registered_root_identity(&tx, library_id)?;
+    if only_if_stale
+        && previous_identity == identity
+        && discovery_matches_index(&tx, &library, &scan, cancelled)?
+    {
+        if cancelled() {
+            return Err(DatabaseError::ScanCancelled);
+        }
+        check_root()?;
+        return Ok(false);
+    }
     if let Some((device, inode)) = identity
         && previous_identity != identity
     {
@@ -917,6 +976,7 @@ fn synchronize_inner(
     let mut readers = None;
     let mut indexed = 0;
     let mut unchanged = 0;
+    let mut added_files = false;
     for files in scan.files.chunks(concurrency.clamp(1, 256)) {
         if cancelled() {
             return Err(DatabaseError::ScanCancelled);
@@ -963,11 +1023,14 @@ fn synchronize_inner(
                 id,
                 size,
                 modified,
+                missing,
                 ..
             } = input;
             let Some(metadata) = result else {
-                tx.prepare_cached("UPDATE files SET missing=0 WHERE id=?1 AND missing!=0")?
-                    .execute([id])?;
+                if missing {
+                    tx.prepare_cached("UPDATE files SET missing=0 WHERE id=?1")?
+                        .execute([id])?;
+                }
                 unchanged += 1;
                 continue;
             };
@@ -978,6 +1041,7 @@ fn synchronize_inner(
                         tx.query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?;
                     tx.prepare_cached("INSERT INTO sync_new VALUES (?1)")?
                         .execute([&id])?;
+                    added_files = true;
                     id
                 }
             };
@@ -988,7 +1052,7 @@ fn synchronize_inner(
             indexed += 1;
         }
     }
-    if previous_identity == identity {
+    if added_files && previous_identity == identity {
         reconcile_scanned_moves(&tx, library_id)?;
     }
     let missing = tx.execute("UPDATE files SET missing=1 WHERE library_id=?1 AND missing=0 AND path NOT IN (SELECT path FROM sync_seen)", [library_id])?;
@@ -1003,7 +1067,7 @@ fn synchronize_inner(
         unchanged,
         missing,
     });
-    Ok(())
+    Ok(true)
 }
 
 fn reconcile_scanned_moves(tx: &Transaction<'_>, library_id: &str) -> Result<()> {

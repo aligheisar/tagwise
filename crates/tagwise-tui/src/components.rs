@@ -146,6 +146,29 @@ impl TextInput {
     }
 }
 
+pub fn field_row(
+    field: &str,
+    value: Option<&str>,
+    draft: Option<(bool, &TextInput)>,
+    depth: usize,
+    selected: bool,
+    theme: &Theme,
+) -> Line<'static> {
+    let mut row = Vec::new();
+    match draft {
+        Some((true, input)) => row.extend(input.spans(theme)),
+        _ => row.push(Span::styled(field.escape_debug().to_string(), theme.folder)),
+    }
+    if let Some(value) = value {
+        row.push(Span::raw("  "));
+        match draft {
+            Some((false, input)) => row.extend(input.spans(theme)),
+            _ => row.push(Span::styled(value.escape_debug().to_string(), theme.text)),
+        }
+    }
+    theme.list_row(depth, selected, row)
+}
+
 /// Tracks the highlighted item in an autocomplete list.
 #[derive(Clone, Default)]
 pub struct Autocomplete {
@@ -259,6 +282,7 @@ impl Search {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
 pub struct SearchQuery {
     text: String,
     backward: bool,
