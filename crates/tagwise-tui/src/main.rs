@@ -7,6 +7,7 @@ mod metadata_editor;
 mod overview;
 mod plugins;
 mod producer_config;
+mod producer_templates;
 mod producers;
 mod review;
 mod scan;
@@ -466,6 +467,8 @@ fn run() -> Result<()> {
                             }
                         }
                         KeyCode::Char('a') => screen.begin_picker(),
+                        KeyCode::Char('t') => screen.begin_templates(&plugins.conn),
+                        KeyCode::Char('s') => screen.begin_save_template(),
                         KeyCode::Enter => screen.begin_arguments(),
                         KeyCode::Char('r') => screen.refresh(&plugins),
                         _ => screen.key(key.code),

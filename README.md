@@ -61,6 +61,15 @@ refresh discovery. In the picker, press `Delete` on a custom producer, then
 `Enter` to confirm removal or `Esc` to cancel.
 Press `Esc` or `b` to go back. Tagwise keeps the step list for the current session.
 
+Press `t` in the step list to browse built-in and custom templates. Built-in
+templates cover artist tag normalization and removing remix suffixes before
+renaming files from their titles. Press `Enter` to replace the current steps with the highlighted template,
+or `u` afterward to undo the replacement. Use `s` in the step list, enter a
+name, and press `Enter` to save the current steps and their arguments. Custom
+templates are available across libraries and app launches. In the template
+picker, highlight a custom template and press `r` to rename it or `Delete`
+to open the deletion confirmation.
+
 Press `n` from the step list or picker to create a custom producer. Edit the
 metadata fields and press `s`. With Rust and Cargo installed, Cargo fetches the
 matching `tagwise-sdk` release from crates.io into its local cache. The optional

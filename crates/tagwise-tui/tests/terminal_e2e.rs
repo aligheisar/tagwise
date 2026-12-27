@@ -867,3 +867,94 @@ fn saves_inspector_preference_and_uses_it_after_restart() {
     let screen = String::from_utf8_lossy(&output);
     assert!(!screen.contains("Inspector"), "{screen}");
 }
+
+#[test]
+fn saves_and_reloads_producer_templates_across_sessions() {
+    let data = tempfile::tempdir().unwrap();
+    for (id, title) in [
+        ("split-artist-tags", "Split Artist Tags"),
+        ("set-album-artist", "Set Album Artist"),
+    ] {
+        producer_project(data.path(), id, title, serde_json::json!([]));
+    }
+    run_terminal_steps(
+        data.path(),
+        None,
+        &[
+            ("\x1b[?25l", b"\x1b[Zp"),
+            ("Press a to add a producer", b"t"),
+            ("Normalize artist tags", b"\r"),
+            ("s Save template", b"s"),
+            ("Template name:", b"My workflow\r"),
+            ("s Save template", b"q"),
+        ],
+    );
+    run_terminal_steps(
+        data.path(),
+        None,
+        &[
+            ("\x1b[?25l", b"\x1b[Zp"),
+            ("Press a to add a producer", b"t"),
+            ("My workflow", b"G\r"),
+            ("s Save template", b"u"),
+            ("Press a to add a producer", b"q"),
+        ],
+    );
+}
+
+#[test]
+fn renames_and_deletes_custom_producer_templates() {
+    let data = tempfile::tempdir().unwrap();
+    let conn = tagwise_database::open(data.path().join("tagwise.sqlite3")).unwrap();
+    let steps = r#"[{"producer_id":"split-artist-tags","arguments":{}}]"#;
+    conn.execute(
+        "INSERT INTO settings (key, value_json) VALUES ('producer_template:My workflow', ?1)",
+        [steps],
+    )
+    .unwrap();
+
+    run_terminal_steps(
+        data.path(),
+        None,
+        &[
+            ("\x1b[?25l", b"\x1b[Zp"),
+            ("Press a to add a producer", b"t"),
+            ("My workflow", b"Gr"),
+            ("Template name:", b"\x1b[3~Renamed workflow\r"),
+            ("r Rename", b"q"),
+        ],
+    );
+    let saved: (String, String) = conn
+        .query_row(
+            "SELECT key, value_json FROM settings WHERE key LIKE 'producer_template:%'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        saved,
+        ("producer_template:Renamed workflow".into(), steps.into())
+    );
+
+    run_terminal_steps(
+        data.path(),
+        None,
+        &[
+            ("\x1b[?25l", b"\x1b[Zp"),
+            ("Press a to add a producer", b"t"),
+            ("Renamed workflow", b"Gdd"),
+            ("Delete template \"Renamed workflow\"?", b"n"),
+            ("r Rename", b"dd"),
+            ("Delete template \"Renamed workflow\"?", b"y"),
+            ("Template deleted", b"q"),
+        ],
+    );
+    let count: usize = conn
+        .query_row(
+            "SELECT count(*) FROM settings WHERE key LIKE 'producer_template:%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 0);
+}

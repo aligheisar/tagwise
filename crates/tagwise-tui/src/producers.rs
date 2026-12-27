@@ -13,8 +13,10 @@ use tagwise_core::{ArgumentKind, ArgumentValue, ProducerArgument};
 use tagwise_producer_manager::{ProducerManager, ProducerMetadata, ProducerStep, Registry};
 
 use crate::{
+    components::{Edit, InputKind, TextInput},
     plugins::Plugins,
     producer_config::{Config, display_value},
+    producer_templates::{Template, TemplateStep},
     theme::Theme,
     undo::{Direction, Undo},
 };
@@ -32,6 +34,9 @@ pub struct Producers {
     steps: Vec<ProducerStep>,
     undo: Undo<Vec<ProducerStep>>,
     picker: Option<usize>,
+    templates: Option<(Vec<Template>, usize)>,
+    template_name: Option<TextInput>,
+    deleting_template: bool,
     message: Option<String>,
 }
 
@@ -68,6 +73,9 @@ impl Producers {
             steps: Vec::new(),
             undo: Undo::default(),
             picker: None,
+            templates: None,
+            template_name: None,
+            deleting_template: false,
             message,
         }
     }
@@ -77,19 +85,22 @@ impl Producers {
             || self.creation.is_some()
             || self.removing.is_some()
             || self.picker.is_some()
+            || self.templates_open()
     }
 
     pub fn confirming(&self) -> bool {
-        self.removing.is_some()
+        self.removing.is_some() || self.deleting_template
     }
 
     pub fn typing(&self) -> bool {
-        self.config.as_ref().is_some_and(Config::typing)
+        self.template_name.is_some()
+            || self.config.as_ref().is_some_and(Config::typing)
             || self.creation.as_ref().is_some_and(Config::typing)
     }
 
     pub fn can_remove(&self) -> bool {
         !self.editing()
+            || (self.templates.is_some() && !self.typing() && !self.confirming())
             || (self.picker.is_some() && self.removing.is_none() && self.creation.is_none())
     }
 
@@ -129,6 +140,160 @@ impl Producers {
         self.details_scroll.set(0);
         self.message = None;
         self.picker = Some(0);
+    }
+
+    pub fn templates_open(&self) -> bool {
+        self.templates.is_some() || self.template_name.is_some()
+    }
+
+    pub fn begin_templates(&mut self, conn: &Connection) {
+        self.message = None;
+        self.details_scroll.set(0);
+        match Template::load(conn) {
+            Ok(templates) => self.templates = Some((templates, 0)),
+            Err(error) => self.show_message(&error.to_string()),
+        }
+    }
+
+    pub fn begin_save_template(&mut self) {
+        if self.steps.is_empty() {
+            self.show_message("Add a producer before saving a template");
+            return;
+        }
+        self.message = None;
+        self.template_name = Some(TextInput::new(String::new(), InputKind::Text));
+    }
+
+    fn apply_template(&mut self, conn: &Connection) -> Result<()> {
+        let (templates, cursor) = self.templates.as_ref().expect("template picker is open");
+        let mut steps = Vec::new();
+        for step in &templates[*cursor].steps {
+            anyhow::ensure!(
+                self.registry.producers.contains_key(&step.producer_id),
+                "Producer {:?} is unavailable",
+                step.producer_id
+            );
+            steps.push(ProducerStep {
+                instance_id: conn
+                    .query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?,
+                producer_id: step.producer_id.clone(),
+                arguments: step.arguments.clone(),
+            });
+        }
+        let before = std::mem::replace(&mut self.steps, steps);
+        self.undo.record(before, self.steps.clone());
+        self.cursor = 0;
+        self.templates = None;
+        self.message = None;
+        Ok(())
+    }
+
+    fn reload_templates(&mut self, conn: &Connection, selected: Option<&str>, message: &str) {
+        let previous = self.templates.as_ref().map_or(0, |(_, cursor)| *cursor);
+        match Template::load(conn) {
+            Ok(templates) => {
+                let cursor = templates
+                    .iter()
+                    .position(|template| !template.built_in && selected == Some(&template.name))
+                    .unwrap_or_else(|| previous.min(templates.len().saturating_sub(1)));
+                self.templates = Some((templates, cursor));
+                self.show_message(message);
+            }
+            Err(error) => {
+                self.templates = None;
+                self.show_message(&format!("{message}. Could not reload templates: {error}"));
+            }
+        }
+    }
+
+    fn edit_template(&mut self, key: KeyCode, conn: &Connection) {
+        if self.deleting_template {
+            self.deleting_template = false;
+            if key == KeyCode::Enter
+                && let Some((templates, cursor)) = &self.templates
+            {
+                match Template::delete(conn, &templates[*cursor].name) {
+                    Ok(()) => self.reload_templates(conn, None, "Template deleted"),
+                    Err(error) => self.show_message(&error.to_string()),
+                }
+            }
+        } else if let Some(input) = &mut self.template_name {
+            self.message = None;
+            match input.key(key) {
+                Edit::Cancel => self.template_name = None,
+                Edit::Confirm(name) => {
+                    if let Some((templates, cursor)) = &self.templates {
+                        let name = name.trim().to_owned();
+                        match Template::rename(conn, &templates[*cursor].name, &name) {
+                            Ok(()) => {
+                                self.template_name = None;
+                                self.reload_templates(conn, Some(&name), "Template renamed");
+                            }
+                            Err(error) => self.show_message(&error.to_string()),
+                        }
+                        return;
+                    }
+                    let steps = self
+                        .steps
+                        .iter()
+                        .map(|step| {
+                            let mut arguments = step.arguments.clone();
+                            if let Some(producer) = self.registry.producers.get(&step.producer_id) {
+                                for field in &producer.metadata().arguments {
+                                    if let Some(value) = &field.value {
+                                        arguments
+                                            .entry(field.name.clone())
+                                            .or_insert_with(|| value.clone());
+                                    }
+                                }
+                            }
+                            TemplateStep {
+                                producer_id: step.producer_id.clone(),
+                                arguments,
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    match Template::save(conn, name, &steps) {
+                        Ok(()) => {
+                            self.template_name = None;
+                            self.show_message("Template saved");
+                        }
+                        Err(error) => self.show_message(&error.to_string()),
+                    }
+                }
+                Edit::Pending => {}
+            }
+        } else if let Some((templates, cursor)) = &mut self.templates {
+            match key {
+                KeyCode::Esc => {
+                    self.templates = None;
+                    self.message = None;
+                }
+                KeyCode::Enter => {
+                    if let Err(error) = self.apply_template(conn) {
+                        self.show_message(&error.to_string());
+                    }
+                }
+                KeyCode::Char('r') | KeyCode::Delete => {
+                    let template = &templates[*cursor];
+                    if template.built_in {
+                        self.show_message("Only custom templates can be renamed or deleted");
+                    } else {
+                        self.message = None;
+                        if key == KeyCode::Delete {
+                            self.deleting_template = true;
+                        } else {
+                            self.template_name =
+                                Some(TextInput::new(template.name.clone(), InputKind::Text));
+                        }
+                    }
+                }
+                _ => {
+                    self.message = None;
+                    *cursor = destination(*cursor, templates.len(), key);
+                }
+            }
+        }
     }
 
     pub fn remove_step(&mut self) {
@@ -184,6 +349,19 @@ impl Producers {
     }
 
     pub fn edit_shortcuts(&self) -> &'static str {
+        if self.deleting_template {
+            return "y Delete template  ·  n Cancel";
+        }
+        if self.template_name.is_some() {
+            return if self.templates.is_some() {
+                "Enter Rename template  ·  Esc Cancel"
+            } else {
+                "Enter Save template  ·  Esc Cancel"
+            };
+        }
+        if self.templates.is_some() {
+            return "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  PgUp/PgDn Scroll details  ·  Enter Replace steps  ·  r Rename  ·  dd/Delete Delete template  ·  Esc Back";
+        }
         if self.removing.is_some() {
             return "y OK  ·  n No";
         }
@@ -201,6 +379,16 @@ impl Producers {
     }
 
     pub fn edit(&mut self, key: KeyCode, plugins: &mut Plugins) {
+        if self.templates_open() {
+            if self.templates.is_some() && !self.typing() && !self.confirming() {
+                if self.scroll_details(key) {
+                    return;
+                }
+                self.details_scroll.set(0);
+            }
+            self.edit_template(key, &plugins.conn);
+            return;
+        }
         if self.picker.is_some()
             && !self.configuring()
             && !self.confirming()
@@ -434,6 +622,16 @@ impl Producers {
         if let Some(config) = self.creation.as_mut().or(self.config.as_mut()) {
             return config.find(query);
         }
+        if let Some((templates, cursor)) = &mut self.templates {
+            if let Some(index) = query.find(*cursor, templates.len(), |index| {
+                query.matches(&[&templates[index].name])
+            }) {
+                *cursor = index;
+                self.details_scroll.set(0);
+                return true;
+            }
+            return false;
+        }
         let matches = |id: &str| {
             query.matches(&[id])
                 || self.registry.producers.get(id).is_some_and(|producer| {
@@ -492,6 +690,15 @@ impl Producers {
     }
 
     pub fn confirmation(&self, theme: &crate::theme::Theme) -> Option<Text<'static>> {
+        if self.deleting_template
+            && let Some((templates, cursor)) = &self.templates
+        {
+            return Some(crate::components::confirmation(
+                format!("Delete template {:?}?", templates[*cursor].name),
+                None,
+                theme,
+            ));
+        }
         if let Some(id) = &self.removing {
             return Some(crate::components::confirmation(
                 format!(
@@ -520,6 +727,30 @@ impl Producers {
         if let Some(message) = &self.message {
             lines.push(message.escape_debug().to_string());
         }
+        if let Some(input) = &self.template_name {
+            let mut rows: Vec<Line> = lines.into_iter().map(Line::raw).collect();
+            rows.push(Line::from_iter(
+                std::iter::once(Span::raw("Template name: ")).chain(input.spans(theme)),
+            ));
+            return Text::from(rows);
+        }
+        if let Some((templates, cursor)) = &self.templates {
+            let count = usize::from(height).saturating_sub(lines.len());
+            let mut rows: Vec<Line> = lines.into_iter().map(Line::raw).collect();
+            for (index, template) in crate::list::visible(templates, *cursor, count) {
+                let origin = if template.built_in {
+                    "Built-in"
+                } else {
+                    "Custom"
+                };
+                rows.push(theme.list_row(
+                    0,
+                    index == *cursor,
+                    theme.key_value(template.name.escape_debug(), origin),
+                ));
+            }
+            return Text::from(rows);
+        }
         if let Some(diagnostic) = self.registry.diagnostics.first() {
             lines.push(format!("{} unavailable", self.registry.diagnostics.len()));
             lines.extend(diagnostic.message.lines().take(4).map(str::to_owned));
@@ -543,7 +774,8 @@ impl Producers {
         } else {
             if self.steps.is_empty() {
                 lines.push(
-                    crate::components::Status::Muted.line("Press a to add a producer", theme),
+                    crate::components::Status::Muted
+                        .line("Press a to add a producer or t to choose a template", theme),
                 );
             }
             for (index, step) in crate::list::visible(&self.steps, self.cursor, count) {
@@ -608,6 +840,27 @@ impl Producers {
     }
 
     fn details(&self, theme: &Theme) -> Text<'static> {
+        if let Some((templates, cursor)) = &self.templates {
+            let template = &templates[*cursor];
+            let mut lines = vec![Line::styled("Template steps", theme.heading)];
+            for (index, step) in template.steps.iter().enumerate() {
+                let title = self
+                    .registry
+                    .producers
+                    .get(&step.producer_id)
+                    .map(|producer| producer.metadata().title.escape_debug().to_string())
+                    .unwrap_or_else(|| {
+                        format!("{} · Unavailable", step.producer_id.escape_debug())
+                    });
+                lines.push(Line::raw(format!("{}. {title}", index + 1)));
+                lines.extend(
+                    step.arguments
+                        .iter()
+                        .map(|(name, value)| argument_line(name, Some(value), "", theme)),
+                );
+            }
+            return Text::from(lines);
+        }
         if let Some(config) = self.creation.as_ref().or(self.config.as_ref()) {
             return config.inspector();
         }
