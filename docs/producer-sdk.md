@@ -196,16 +196,6 @@ checked through the regular proposal and operation flow.
 ## Publish the SDK
 
 The SDK depends on two TagWise crates. Package and verify them together with
-`cargo package -p tagwise-core -p tagwise-plugin-protocol -p tagwise-sdk`.
-Publish in dependency order and let each release appear in the crates.io index
-before publishing the next.
-
-```sh
-cargo publish -p tagwise-core
-cargo publish -p tagwise-plugin-protocol
-cargo publish -p tagwise-sdk
-```
-
-Publish the matching SDK before distributing a TagWise binary that scaffolds
-projects against it. When releasing a new workspace version, update the
-registry version requirements in the protocol and SDK manifests.
+`cargo publish --locked --dry-run -p tagwise-core -p tagwise-plugin-protocol -p tagwise-sdk`.
+The [release workflow](releasing.md) publishes the three crates before the
+matching Tagwise binary becomes available on GitHub.
