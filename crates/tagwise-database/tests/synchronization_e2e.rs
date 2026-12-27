@@ -319,3 +319,59 @@ fn rescan_keeps_the_file_id_of_a_manually_moved_track() {
     assert_eq!(files[0].path, "track.mp3");
     assert!(!files[0].missing);
 }
+
+#[test]
+fn conditional_scan_reuses_the_index_and_restores_unchanged_returning_tracks() {
+    use tagwise_database::{indexed_files, synchronize_if_stale};
+
+    let dir = tempfile::tempdir().unwrap();
+    let track = dir.path().join("track.mp3");
+    let hidden = dir.path().join("track.offline");
+    let audio = include_bytes!("../../tagwise-metadata/tests/fixtures/silence.mp3");
+    std::fs::write(&track, audio).unwrap();
+    let mut conn = tagwise_database::open_in_memory().unwrap();
+    LibraryService::new(&mut conn)
+        .register("one", "One", dir.path(), "now")
+        .unwrap();
+    synchronize(&mut conn, "one", &LoftyMetadata, |_| {}).unwrap();
+    let original = indexed_files(&conn, "one").unwrap().remove(0);
+
+    let mut events = Vec::new();
+    let scan = |conn: &mut _, events: &mut Vec<_>| {
+        events.clear();
+        synchronize_if_stale(
+            conn,
+            "one",
+            &LoftyMetadata,
+            1,
+            || false,
+            |event| {
+                events.push(event);
+            },
+        )
+        .unwrap()
+    };
+    assert!(!scan(&mut conn, &mut events));
+    assert!(matches!(events.as_slice(), [SyncEvent::Discovered(1)]));
+
+    std::fs::rename(&track, &hidden).unwrap();
+    assert!(scan(&mut conn, &mut events));
+    assert!(indexed_files(&conn, "one").unwrap()[0].missing);
+
+    std::fs::rename(&hidden, &track).unwrap();
+    assert!(scan(&mut conn, &mut events));
+    assert!(matches!(
+        events.as_slice(),
+        [
+            SyncEvent::Discovered(1),
+            SyncEvent::Finished {
+                indexed: 0,
+                unchanged: 1,
+                missing: 0,
+            }
+        ]
+    ));
+    let restored = indexed_files(&conn, "one").unwrap().remove(0);
+    assert_eq!(restored.id, original.id);
+    assert!(!restored.missing);
+}
