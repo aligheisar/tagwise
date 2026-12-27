@@ -91,6 +91,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         last_find,
     } = workspace;
     let area = frame.area();
+    frame.buffer_mut().set_style(area, theme.background);
     let section = if settings.is_some() {
         "Settings"
     } else if history.is_some() {
@@ -495,6 +496,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         let [message, buttons] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)])
             .areas(panel.inner(overlay));
         frame.render_widget(Clear, overlay);
+        frame.buffer_mut().set_style(overlay, theme.background);
         frame.render_widget(panel, overlay);
         frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }), message);
         frame.render_widget(
@@ -538,6 +540,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
             .saturating_sub(usize::from(inner.height));
         *scroll = (*scroll).min(max_scroll.try_into().unwrap_or(u16::MAX));
         frame.render_widget(Clear, overlay);
+        frame.buffer_mut().set_style(overlay, theme.background);
         frame.render_widget(panel, overlay);
         frame.render_widget(paragraph.scroll((*scroll, 0)), inner);
     }

@@ -79,7 +79,6 @@ fn run() -> Result<()> {
         let mut stdout = io::stdout();
         execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
         let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
-        let theme = theme::Theme::default();
         let mut overview = None;
         let mut scan = welcome
             .startup_library()
@@ -137,6 +136,7 @@ fn run() -> Result<()> {
                     scanned_library = Some(scan.library.clone());
                 }
             }
+            let theme = theme::Theme::new(preferences.theme);
             let mut workspace = workspace::Workspace {
                 theme: &theme,
                 welcome: &welcome,

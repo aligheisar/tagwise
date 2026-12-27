@@ -122,8 +122,9 @@ remaining applied operations. Both actions require confirmation and record a new
 batch. Rollback checks for conflicts before changing files.
 
 Press `,` while browsing Libraries, Overview, Review, History, or Producers to
-open Settings and turn the workspace inspector on or off. Press
-`d` to restore defaults or `Esc` to go back. Changes save immediately.
+open Settings. Select **Theme** and use the left or right arrow to switch
+between Classic, Midnight, Forest, and Paper. The theme updates immediately
+and is saved for your next session. Press `d` to restore defaults or `Esc` to go back.
 
 The Rust TUI writes its log to
 `${XDG_CACHE_HOME:-~/.cache}/tagwise/logs/tagwise.log`.
