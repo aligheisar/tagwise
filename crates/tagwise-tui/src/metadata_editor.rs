@@ -121,7 +121,7 @@ impl MetadataEditor {
         } else if matches!(self.fields, Fields::Destination(_)) {
             "Enter Edit value  ·  u/R Undo/redo  ·  Esc Close"
         } else if !self.can_add_field {
-            "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  f Edit field  ·  Enter Edit value  ·  + Add value  ·  dd/Delete Remove row  ·  u/R Undo/redo  ·  Esc Close"
+            "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  Enter Edit value  ·  + Add value  ·  dd/Delete Remove row  ·  u/R Undo/redo  ·  Esc Close"
         } else {
             "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  f Edit field  ·  Enter Edit value  ·  n Add field  ·  + Add value  ·  dd/Delete Remove row  ·  u/R Undo/redo  ·  Esc Close"
         }
@@ -205,7 +205,8 @@ impl MetadataEditor {
             KeyCode::Char('f') | KeyCode::Enter
                 if !self.rows.is_empty()
                     && (key == KeyCode::Enter
-                        || !matches!(self.fields, Fields::Destination(_))) =>
+                        || (self.can_add_field
+                            && !matches!(self.fields, Fields::Destination(_)))) =>
             {
                 let (name, value) = &self.rows[self.cursor];
                 let field = matches!(self.fields, Fields::Names) || key == KeyCode::Char('f');
@@ -340,26 +341,9 @@ impl MetadataEditor {
         let mut lines: Vec<_> = list::visible(&self.rows, self.cursor, row_height)
             .map(|(index, (field, value))| {
                 let draft = self.input.as_ref().filter(|_| index == self.cursor);
-                let mut row = Vec::new();
-                match draft {
-                    Some((true, input)) => row.extend(input.spans(theme)),
-                    _ => row.push(Span::styled(field.escape_debug().to_string(), theme.folder)),
-                }
-                if !matches!(self.fields, Fields::Names) {
-                    row.push(Span::raw("  "));
-                    match draft {
-                        Some((false, input)) => row.extend(input.spans(theme)),
-                        _ => row.push(Span::styled(
-                            value
-                                .as_deref()
-                                .unwrap_or("(clear field)")
-                                .escape_debug()
-                                .to_string(),
-                            theme.text,
-                        )),
-                    }
-                }
-                theme.list_row(depth, index == self.cursor, row)
+                let value = (!matches!(self.fields, Fields::Names))
+                    .then(|| value.as_deref().unwrap_or("(clear field)"));
+                field_row(field, value, draft, depth, index == self.cursor, theme)
             })
             .collect();
         lines.extend(self.autocomplete.rows(
@@ -371,6 +355,29 @@ impl MetadataEditor {
         ));
         lines
     }
+}
+
+pub(crate) fn field_row(
+    field: &str,
+    value: Option<&str>,
+    draft: Option<&(bool, TextInput)>,
+    depth: usize,
+    selected: bool,
+    theme: &Theme,
+) -> Line<'static> {
+    let mut row = Vec::new();
+    match draft {
+        Some((true, input)) => row.extend(input.spans(theme)),
+        _ => row.push(Span::styled(field.escape_debug().to_string(), theme.folder)),
+    }
+    if let Some(value) = value {
+        row.push(Span::raw("  "));
+        match draft {
+            Some((false, input)) => row.extend(input.spans(theme)),
+            _ => row.push(Span::styled(value.escape_debug().to_string(), theme.text)),
+        }
+    }
+    theme.list_row(depth, selected, row)
 }
 
 #[cfg(test)]

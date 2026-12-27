@@ -43,7 +43,7 @@ struct FileEditorRow {
     operation: usize,
     source: String,
     field: String,
-    value: String,
+    value: Option<String>,
 }
 
 pub struct Review {
@@ -527,7 +527,7 @@ impl Review {
             let source = review_editor_source(op);
             let next_group = source_order.len();
             source_order.entry(source).or_insert(next_group);
-            let mut push = |field: String, value: String| {
+            let mut push = |field: String, value: Option<String>| {
                 rows.push(FileEditorRow {
                     operation: index,
                     source: source.to_owned(),
@@ -539,23 +539,23 @@ impl Review {
                 OperationKind::UpdateTags { tags } => {
                     for (field, values) in tags {
                         if values.is_empty() {
-                            push(field.clone(), " (clear)".into());
+                            push(field.clone(), Some("(clear field)".into()));
                         }
                         for value in values {
-                            push(field.clone(), format!(" = {value}"));
+                            push(field.clone(), Some(value.clone()));
                         }
                     }
                 }
                 OperationKind::RemoveTags { fields } => {
                     for field in fields {
-                        push(format!("Remove {field}"), String::new());
+                        push(format!("Remove {field}"), None);
                     }
                 }
                 kind => {
                     if let Some(path) = destination(kind) {
-                        push("Destination".into(), format!("  {path}"));
+                        push("Destination".into(), Some(path.into()));
                     } else {
-                        push(label(kind).into(), String::new());
+                        push(label(kind).into(), None);
                     }
                 }
             }
@@ -795,7 +795,12 @@ impl Review {
             let rows = self.file_editor_rows();
             if let Some(index) = query.find(cursor, rows.len(), |index| {
                 let row = &rows[index];
-                query.matches(&[&format!("{}  {}{}", row.source, row.field, row.value)])
+                query.matches(&[&format!(
+                    "{}  {}  {}",
+                    row.source,
+                    row.field,
+                    row.value.as_deref().unwrap_or_default()
+                )])
             }) {
                 self.file_editor_cursor = Some(index);
                 return true;
@@ -1198,7 +1203,7 @@ impl Review {
                         operation: 0,
                         source: "Manual".into(),
                         field: String::new(),
-                        value: String::new(),
+                        value: None,
                     });
                 }
                 if self
@@ -1211,7 +1216,7 @@ impl Review {
                         operation: row.operation,
                         source: row.source.clone(),
                         field: String::new(),
-                        value: String::new(),
+                        value: None,
                     };
                     cursor += 1;
                     rows.insert(cursor, draft);
@@ -1249,13 +1254,13 @@ impl Review {
                     {
                         lines.push(row.clone());
                     } else {
-                        lines.push(theme.list_row(
+                        lines.push(crate::metadata_editor::field_row(
+                            &change.field,
+                            change.value.as_deref(),
+                            None,
                             0,
                             position == cursor,
-                            [
-                                Span::styled(change.field.escape_debug().to_string(), theme.folder),
-                                Span::styled(change.value.escape_debug().to_string(), theme.accent),
-                            ],
+                            theme,
                         ));
                     }
                 }
@@ -2257,15 +2262,15 @@ mod tests {
         let view = |review: &Review| review.view(20, &Theme::default()).to_string();
         let grouped = view(&review);
         assert!(grouped.contains("test:"));
-        assert!(grouped.contains("artist = First"));
+        assert!(grouped.contains("artist  First"));
         assert!(grouped.contains("Manual:"));
-        assert!(view(&review).contains("bpm = 128"));
+        assert!(view(&review).contains("bpm  128"));
         review.key(KeyCode::Char('u'), &mut conn);
         review.key(KeyCode::Char('u'), &mut conn);
         assert!(!view(&review).contains("Manual"));
         review.key(KeyCode::Char('R'), &mut conn);
         review.key(KeyCode::Char('R'), &mut conn);
-        assert!(view(&review).contains("bpm = 128"));
+        assert!(view(&review).contains("bpm  128"));
 
         review.key(KeyCode::Home, &mut conn);
         review.key(KeyCode::Tab, &mut conn);
@@ -2303,18 +2308,30 @@ mod tests {
         assert!(view(&review).contains("Edited artist"));
         review.key(KeyCode::Char('u'), &mut conn);
         let restored = view(&review);
-        assert!(restored.find("bpm = 130").unwrap() < restored.find("genre = X").unwrap());
+        assert!(restored.find("bpm  130").unwrap() < restored.find("genre  X").unwrap());
         review.key(KeyCode::Char('R'), &mut conn);
         assert!(!view(&review).contains("bpm"));
 
         review.key(KeyCode::Home, &mut conn);
         review.key(KeyCode::Char('+'), &mut conn);
         assert!(review.typing());
-        assert!(view(&review).contains("artist = Edited artist"));
+        assert!(view(&review).contains("artist  Edited artist"));
         review.key(KeyCode::Char('Y'), &mut conn);
         review.key(KeyCode::Enter, &mut conn);
-        assert!(view(&review).contains("artist = Y"));
-        assert!(view(&review).contains("artist = Edited artist"));
+        assert!(view(&review).contains("artist  Y"));
+        assert!(view(&review).contains("artist  Edited artist"));
+
+        let theme = Theme::default();
+        let first_artist_row = |review: &Review| {
+            review
+                .view(20, &theme)
+                .lines
+                .into_iter()
+                .find(|line| line.to_string().contains("artist  Edited artist"))
+                .unwrap()
+        };
+        review.key(KeyCode::Home, &mut conn);
+        let file_row = first_artist_row(&review);
 
         let mut review = Review::open(&conn, "music".into());
         review.cursor = review
@@ -2323,11 +2340,16 @@ mod tests {
             .position(|(_, row)| *row == Row::Operation(0))
             .unwrap();
         review.key(KeyCode::Char('e'), &mut conn);
-        assert!(view(&review).contains("artist"));
+        assert_eq!(file_row, first_artist_row(&review));
         review.key(KeyCode::Char('n'), &mut conn);
         assert!(!review.typing());
         assert!(!review.shortcuts().contains("Add field"));
         assert!(!view(&review).contains("bpm"));
+        assert!(!review.shortcuts().contains("f Edit field"));
+        review.key(KeyCode::Char('f'), &mut conn);
+        assert!(!review.typing());
+        review.key(KeyCode::Enter, &mut conn);
+        assert!(review.typing());
     }
 
     #[test]
