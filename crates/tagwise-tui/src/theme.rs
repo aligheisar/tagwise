@@ -3,8 +3,10 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders},
 };
+use serde::{Deserialize, Serialize};
 
 pub struct Theme {
+    pub background: Style,
     pub text: Style,
     pub muted: Style,
     pub accent: Style,
@@ -20,38 +22,152 @@ pub struct Theme {
     selection: Style,
 }
 
-impl Default for Theme {
-    fn default() -> Self {
-        Self {
-            text: Style::new().fg(Color::Reset),
-            muted: Style::new().fg(Color::Gray),
-            accent: Style::new()
-                .fg(Color::LightCyan)
-                .add_modifier(Modifier::BOLD),
-            heading: Style::new()
-                .fg(Color::LightMagenta)
-                .add_modifier(Modifier::BOLD),
-            folder: Style::new()
-                .fg(Color::LightBlue)
-                .add_modifier(Modifier::BOLD),
-            file: Style::new(),
-            success: Style::new().fg(Color::LightGreen),
-            warning: Style::new().fg(Color::LightYellow),
-            rollback: Style::new()
-                .fg(Color::LightMagenta)
-                .add_modifier(Modifier::BOLD),
-            danger: Style::new().fg(Color::LightRed),
-            search_match: Style::new().bg(Color::Rgb(28, 44, 44)),
-            border: Style::new().fg(Color::Blue),
-            selection: Style::new()
-                .bg(Color::Rgb(30, 48, 73))
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeChoice {
+    Midnight,
+    Forest,
+    Paper,
+    #[default]
+    #[serde(other)]
+    Classic,
+}
+
+impl ThemeChoice {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Classic => "Classic",
+            Self::Midnight => "Midnight",
+            Self::Forest => "Forest",
+            Self::Paper => "Paper",
+        }
+    }
+
+    pub fn cycle(self, backwards: bool) -> Self {
+        match (self, backwards) {
+            (Self::Classic, false) | (Self::Forest, true) => Self::Midnight,
+            (Self::Midnight, false) | (Self::Paper, true) => Self::Forest,
+            (Self::Forest, false) | (Self::Classic, true) => Self::Paper,
+            (Self::Paper, false) | (Self::Midnight, true) => Self::Classic,
+        }
+    }
+
+    fn palette(self) -> Palette {
+        match self {
+            Self::Classic => Palette {
+                background: Color::Reset,
+                text: Color::Reset,
+                muted: Color::Gray,
+                accent: Color::LightCyan,
+                heading: Color::LightMagenta,
+                folder: Color::LightBlue,
+                success: Color::LightGreen,
+                warning: Color::LightYellow,
+                danger: Color::LightRed,
+                search: rgb(0x1c2c2c),
+                border: Color::Blue,
+                selection: rgb(0x1e3049),
+                selected_text: Color::White,
+            },
+            Self::Midnight => Palette {
+                background: rgb(0x111827),
+                text: rgb(0xe5edf9),
+                muted: rgb(0xa0aec4),
+                accent: rgb(0x80dfff),
+                heading: rgb(0xc4b5fd),
+                folder: rgb(0x91b8ff),
+                success: rgb(0x86efac),
+                warning: rgb(0xfacc79),
+                danger: rgb(0xfda4af),
+                search: rgb(0x253c50),
+                border: rgb(0x6c89bd),
+                selection: rgb(0x283756),
+                selected_text: rgb(0xffffff),
+            },
+            Self::Forest => Palette {
+                background: rgb(0x14231d),
+                text: rgb(0xe5f0e2),
+                muted: rgb(0xa5bba9),
+                accent: rgb(0x8ce6b5),
+                heading: rgb(0xdef39a),
+                folder: rgb(0x9adcc8),
+                success: rgb(0xa9e677),
+                warning: rgb(0xffd28a),
+                danger: rgb(0xffa9a0),
+                search: rgb(0x324539),
+                border: rgb(0x729c7f),
+                selection: rgb(0x304c3e),
+                selected_text: rgb(0xffffff),
+            },
+            Self::Paper => Palette {
+                background: rgb(0xfaf4e8),
+                text: rgb(0x332820),
+                muted: rgb(0x6b594b),
+                accent: rgb(0x075d65),
+                heading: rgb(0x783859),
+                folder: rgb(0x244e80),
+                success: rgb(0x316331),
+                warning: rgb(0x795000),
+                danger: rgb(0x9a2c31),
+                search: rgb(0xeaddae),
+                border: rgb(0x8b7060),
+                selection: rgb(0xe6dccb),
+                selected_text: rgb(0x282018),
+            },
         }
     }
 }
 
+struct Palette {
+    background: Color,
+    text: Color,
+    muted: Color,
+    accent: Color,
+    heading: Color,
+    folder: Color,
+    success: Color,
+    warning: Color,
+    danger: Color,
+    search: Color,
+    border: Color,
+    selection: Color,
+    selected_text: Color,
+}
+
+fn rgb(hex: u32) -> Color {
+    let [_, red, green, blue] = hex.to_be_bytes();
+    Color::Rgb(red, green, blue)
+}
+
+impl Default for Theme {
+    fn default() -> Self {
+        Self::new(ThemeChoice::default())
+    }
+}
+
 impl Theme {
+    pub fn new(choice: ThemeChoice) -> Self {
+        let palette = choice.palette();
+        let bold = |color| Style::new().fg(color).add_modifier(Modifier::BOLD);
+        let text = Style::new().fg(palette.text);
+        Self {
+            background: text.bg(palette.background),
+            text,
+            muted: Style::new().fg(palette.muted),
+            accent: bold(palette.accent),
+            heading: bold(palette.heading),
+            folder: bold(palette.folder),
+            file: Style::new(),
+            success: Style::new().fg(palette.success),
+            warning: Style::new().fg(palette.warning),
+            rollback: bold(palette.heading),
+            danger: Style::new().fg(palette.danger),
+            search_match: Style::new().bg(palette.search),
+            border: Style::new().fg(palette.border),
+            selection: bold(palette.selected_text).bg(palette.selection),
+        }
+    }
+
     pub fn panel(&self, title: &'static str) -> Block<'static> {
         Block::default()
             .title(Span::styled(title, self.heading))
