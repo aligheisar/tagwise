@@ -109,6 +109,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         |library| library.name.escape_debug().to_string(),
     );
     let rail_visible = area.width >= 70;
+    let review_shortcuts = review.map(Review::shortcuts);
     let shortcuts = if search.is_some() {
         "Enter Jump to match  ·  Esc Cancel search"
     } else if settings.is_some() {
@@ -117,8 +118,8 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         history.shortcuts()
     } else if let Some(apply) = apply {
         apply.shortcuts()
-    } else if let Some(review) = review {
-        review.shortcuts()
+    } else if let Some(shortcuts) = review_shortcuts.as_deref() {
+        shortcuts
     } else if let Some(producers) = producers {
         if producers.loading() {
             "Discovering producers…"

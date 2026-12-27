@@ -612,6 +612,37 @@ fn main() {{
     );
     let screen = String::from_utf8_lossy(&output);
     assert!(screen.contains("second.mp3"), "{screen}");
+
+    for (count, label, expected) in [
+        (2, "Rejected", ReviewStatus::Rejected),
+        (3, "Accepted", ReviewStatus::Accepted),
+    ] {
+        run_from_overview(
+            data.path(),
+            &root,
+            &[("\x1b[?25l", b"\r,"), ("Default batch item state", b"G\rq")],
+        );
+        run_from_overview(
+            data.path(),
+            &root,
+            &[
+                ("\x1b[?25l", b"\rp"),
+                ("Press a to add a producer", b"a"),
+                ("Reviewer", b"\r"),
+                ("1. Reviewer", b"x"),
+                (label, b"q"),
+            ],
+        );
+        let conn = tagwise_database::open(&db).unwrap();
+        let ids = operation_store::prepared_batches(&conn, "music").unwrap();
+        assert_eq!(ids.len(), count);
+        let batch = operation_store::load(&conn, &ids[0]).unwrap().unwrap();
+        assert_eq!(batch.operations.len(), 2);
+        for operation in batch.operations {
+            assert_eq!(operation.review, expected);
+            assert_eq!(operation.execution, tagwise_core::ExecutionStatus::Pending);
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]

@@ -5,6 +5,7 @@ use ratatui::text::{Line, Text};
 use crate::theme::Theme;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use tagwise_core::{OperationBatch, ReviewStatus};
 
 pub fn read_limit(name: &str, default: usize, maximum: usize) -> Result<usize> {
     let Some(value) = std::env::var_os(name) else {
@@ -53,7 +54,53 @@ pub enum ReviewDiffLayout {
     Stacked,
 }
 
-const SETTINGS: [&str; 3] = ["Inspector", "History layout", "Review diff layout"];
+#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum InitialReview {
+    #[default]
+    Pending,
+    Rejected,
+    Accepted,
+}
+
+impl InitialReview {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Pending => "Pending",
+            Self::Rejected => "Reject",
+            Self::Accepted => "Accept",
+        }
+    }
+
+    fn cycle(self, backwards: bool) -> Self {
+        match (self, backwards) {
+            (Self::Pending, false) | (Self::Accepted, true) => Self::Rejected,
+            (Self::Rejected, false) | (Self::Pending, true) => Self::Accepted,
+            (Self::Accepted, false) | (Self::Rejected, true) => Self::Pending,
+        }
+    }
+
+    pub fn status(self) -> ReviewStatus {
+        match self {
+            Self::Pending => ReviewStatus::Pending,
+            Self::Rejected => ReviewStatus::Rejected,
+            Self::Accepted => ReviewStatus::Accepted,
+        }
+    }
+
+    pub fn initialize(self, batch: &mut OperationBatch) {
+        for operation in &mut batch.operations {
+            operation.review = self.status();
+        }
+    }
+}
+
+const SETTINGS: [&str; 4] = [
+    "Inspector",
+    "History layout",
+    "Review diff layout",
+    "Default batch item state",
+];
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Debug)]
 #[serde(default)]
@@ -61,6 +108,7 @@ pub struct Preferences {
     pub show_inspector: bool,
     pub history_layout: HistoryLayout,
     pub review_diff_layout: ReviewDiffLayout,
+    pub initial_review: InitialReview,
 }
 
 impl Default for Preferences {
@@ -69,6 +117,7 @@ impl Default for Preferences {
             show_inspector: true,
             history_layout: HistoryLayout::default(),
             review_diff_layout: ReviewDiffLayout::default(),
+            initial_review: InitialReview::default(),
         }
     }
 }
@@ -139,12 +188,13 @@ impl Settings {
                 match self.cursor {
                     0 => next.show_inspector = !next.show_inspector,
                     1 => next.history_layout = next.history_layout.cycle(key == KeyCode::Left),
-                    _ => {
+                    2 => {
                         next.review_diff_layout = match next.review_diff_layout {
                             ReviewDiffLayout::Overlay => ReviewDiffLayout::Stacked,
                             ReviewDiffLayout::Stacked => ReviewDiffLayout::Overlay,
                         };
                     }
+                    _ => next.initial_review = next.initial_review.cycle(key == KeyCode::Left),
                 }
             }
             KeyCode::Char('d') => next = Preferences::default(),
@@ -196,12 +246,18 @@ impl Settings {
                     },
                 ),
             ),
+            theme.list_row(
+                0,
+                self.cursor == 3,
+                theme.key_value(SETTINGS[3], self.current.initial_review.label()),
+            ),
             Line::default(),
             Line::styled(
                 match self.cursor {
                     0 => "Show contextual details beside the workspace when space permits.",
                     1 => "Grouped places rollbacks below their source. Tree also indents them.",
-                    _ => "Stack before and after values or highlight edits in place.",
+                    2 => "Stack before and after values or highlight edits in place.",
+                    _ => "Choose the starting review state of new batch items.",
                 },
                 theme.muted,
             ),
@@ -229,6 +285,7 @@ mod tests {
         .unwrap();
         let mut preferences = Preferences::load(&conn).unwrap();
         assert_eq!(preferences.history_layout, HistoryLayout::Flat);
+        assert_eq!(preferences.initial_review, InitialReview::Pending);
         let mut screen = Settings::new(preferences, None);
         screen.key(KeyCode::Down, &conn, &mut preferences);
         screen.key(KeyCode::Right, &conn, &mut preferences);
@@ -254,6 +311,25 @@ mod tests {
         screen.key(KeyCode::Char('u'), &conn, &mut preferences);
         assert_eq!(preferences.review_diff_layout, ReviewDiffLayout::Stacked);
         assert_eq!(Preferences::load(&conn).unwrap(), preferences);
+    }
+
+    #[test]
+    fn default_batch_item_state_cycles_and_persists() {
+        let conn = tagwise_database::open_in_memory().unwrap();
+        let mut preferences = Preferences::load(&conn).unwrap();
+        let mut screen = Settings::new(preferences, None);
+        screen.key(KeyCode::End, &conn, &mut preferences);
+
+        for (key, expected) in [
+            (KeyCode::Right, InitialReview::Rejected),
+            (KeyCode::Right, InitialReview::Accepted),
+            (KeyCode::Right, InitialReview::Pending),
+            (KeyCode::Left, InitialReview::Accepted),
+        ] {
+            screen.key(key, &conn, &mut preferences);
+            assert_eq!(preferences.initial_review, expected);
+            assert_eq!(Preferences::load(&conn).unwrap(), preferences);
+        }
     }
 
     #[test]

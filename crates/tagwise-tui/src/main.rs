@@ -353,9 +353,13 @@ fn run() -> Result<()> {
                             .map(|library| overview::Overview::load(&plugins.conn, library));
                     }
                     KeyCode::Char('3') => {
-                        review = welcome
-                            .active_library()
-                            .map(|library| review::Review::open(&plugins.conn, library.id.clone()));
+                        review = welcome.active_library().map(|library| {
+                            review::Review::open(
+                                &plugins.conn,
+                                library.id.clone(),
+                                preferences.initial_review,
+                            )
+                        });
                     }
                     KeyCode::Char('4') => {
                         history = welcome.active_library().map(|library| {
@@ -384,6 +388,9 @@ fn run() -> Result<()> {
                     KeyCode::Esc => settings = None,
                     _ => {
                         screen.key(key.code, &plugins.conn, &mut preferences);
+                        if let Some(review) = &mut review {
+                            review.set_initial_review(preferences.initial_review);
+                        }
                         if let Some(history) = &mut history {
                             history.set_layout(preferences.history_layout);
                         }
@@ -457,6 +464,7 @@ fn run() -> Result<()> {
                                             library.id.clone(),
                                             registry,
                                             steps,
+                                            preferences.initial_review,
                                         ));
                                     }
                                     Ok(None) => {}
@@ -510,7 +518,11 @@ fn run() -> Result<()> {
                     KeyCode::Char('v') => {
                         scan = None;
                         if let Some(library) = welcome.active_library() {
-                            review = Some(review::Review::open(&plugins.conn, library.id.clone()));
+                            review = Some(review::Review::open(
+                                &plugins.conn,
+                                library.id.clone(),
+                                preferences.initial_review,
+                            ));
                         }
                     }
                     KeyCode::Char('s') => {
