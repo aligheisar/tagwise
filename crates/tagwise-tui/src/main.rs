@@ -82,7 +82,7 @@ fn run() -> Result<()> {
         let mut overview = None;
         let mut scan = welcome
             .startup_library()
-            .map(|id| scan::Scan::start(plugins.database.clone(), id));
+            .map(|id| scan::Scan::start(plugins.database.clone(), id, scan::Mode::Scan));
         let mut scanned_library = None;
         let mut help: Option<u16> = None;
         let mut search: Option<components::Search> = None;
@@ -117,23 +117,24 @@ fn run() -> Result<()> {
             if let Some(producers) = &mut producers {
                 producers.update(&plugins);
             }
-            if let Some(scan) = &mut scan {
-                let was_running = scan.running();
-                scan.update();
+            if let Some(worker) = &mut scan {
+                let was_running = worker.running();
+                worker.update();
                 if was_running
-                    && scan.succeeded()
-                    && overview.is_some()
-                    && let Some(library) = welcome
+                    && worker.succeeded()
+                    && welcome
                         .active_library()
-                        .filter(|lib| lib.id == scan.library)
+                        .is_some_and(|lib| lib.id == worker.library)
                 {
-                    overview = Some(overview::Overview::load(&plugins.conn, library));
-                }
-                if overview.is_none()
-                    && scan.succeeded()
-                    && scanned_library.as_ref() != Some(&scan.library)
-                {
-                    scanned_library = Some(scan.library.clone());
+                    if let Some(loaded) = worker.take_overview() {
+                        let refreshing = overview.is_some();
+                        overview = Some(loaded);
+                        if !refreshing {
+                            scan = None;
+                        }
+                    } else if overview.is_none() {
+                        scanned_library = Some(worker.library.clone());
+                    }
                 }
             }
             let theme = theme::Theme::new(preferences.theme);
@@ -348,9 +349,14 @@ fn run() -> Result<()> {
                 match target {
                     KeyCode::Char('1') => overview = None,
                     KeyCode::Char('2') => {
-                        overview = welcome
-                            .active_library()
-                            .map(|library| overview::Overview::load(&plugins.conn, library));
+                        if let Some(library) = welcome.active_library() {
+                            overview = None;
+                            scan = Some(scan::Scan::start(
+                                plugins.database.clone(),
+                                library.id.clone(),
+                                scan::Mode::Load,
+                            ));
+                        }
                     }
                     KeyCode::Char('3') => {
                         review = welcome.active_library().map(|library| {
@@ -409,7 +415,12 @@ fn run() -> Result<()> {
                 if screen.key(key.code, &plugins.conn, &plugins.database) {
                     history = None;
                     if let Some(library) = welcome.active_library() {
-                        overview = Some(overview::Overview::load(&plugins.conn, library));
+                        overview = None;
+                        scan = Some(scan::Scan::start(
+                            plugins.database.clone(),
+                            library.id.clone(),
+                            scan::Mode::Load,
+                        ));
                     }
                 }
             } else if let Some(screen) = &mut apply {
@@ -424,7 +435,12 @@ fn run() -> Result<()> {
                             review = None;
                             cached_producers = producers.take().or(cached_producers);
                             if let Some(library) = welcome.active_library() {
-                                overview = Some(overview::Overview::load(&plugins.conn, library));
+                                overview = None;
+                                scan = Some(scan::Scan::start(
+                                    plugins.database.clone(),
+                                    library.id.clone(),
+                                    scan::Mode::Load,
+                                ));
                             }
                         }
                         _ => {}
@@ -530,6 +546,7 @@ fn run() -> Result<()> {
                             scan = Some(scan::Scan::start(
                                 plugins.database.clone(),
                                 library.id.clone(),
+                                scan::Mode::Refresh,
                             ));
                         }
                     }
@@ -590,24 +607,19 @@ fn run() -> Result<()> {
                     }
                     welcome::Action::Scan => {
                         if let Some(library) = welcome.active_library() {
-                            if opening_row
-                                && (scanned_library.as_ref() == Some(&library.id)
-                                    || tagwise_database::library_index_is_current(
-                                        &plugins.conn,
-                                        library,
-                                    )
-                                    .unwrap_or(false))
-                            {
-                                scan = None;
-                                scanned_library = None;
-                                overview = Some(overview::Overview::load(&plugins.conn, library));
+                            let mode = if !opening_row {
+                                scan::Mode::Scan
+                            } else if scanned_library.as_ref() == Some(&library.id) {
+                                scan::Mode::Load
                             } else {
-                                scanned_library = None;
-                                scan = Some(scan::Scan::start(
-                                    plugins.database.clone(),
-                                    library.id.clone(),
-                                ));
-                            }
+                                scan::Mode::Open
+                            };
+                            scanned_library = None;
+                            scan = Some(scan::Scan::start(
+                                plugins.database.clone(),
+                                library.id.clone(),
+                                mode,
+                            ));
                         }
                     }
                     welcome::Action::Stay => {}

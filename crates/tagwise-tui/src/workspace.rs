@@ -276,13 +276,15 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
     ])
     .areas(workspace);
     if let Some(apply) = active_apply {
+        let panel = theme.panel(" Apply ");
+        let inner = panel.inner(activity);
+        frame.render_widget(panel, activity);
         let meter_height = u16::from(apply.running() && activity.height >= 5);
         let [details, meter] =
-            Layout::vertical([Constraint::Min(1), Constraint::Length(meter_height)])
-                .areas(activity);
+            Layout::vertical([Constraint::Min(1), Constraint::Length(meter_height)]).areas(inner);
         let mut text = apply.view(theme);
         if let Some(query) = &live_query {
-            text = query.filter_text(text, details.height.saturating_sub(2), theme);
+            text = query.filter_text(text, details.height, theme);
         }
         if let Some(query) = live_query
             .as_ref()
@@ -290,12 +292,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         {
             query.highlight(&mut text, theme);
         }
-        frame.render_widget(
-            Paragraph::new(text)
-                .block(theme.panel(" Apply "))
-                .wrap(Wrap { trim: false }),
-            details,
-        );
+        frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), details);
         if meter_height > 0 {
             frame.render_widget(components::progress_meter(apply.ratio(), theme), meter);
         }

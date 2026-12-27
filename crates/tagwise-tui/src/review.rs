@@ -1298,7 +1298,7 @@ impl Review {
                     {
                         lines.push(row.clone());
                     } else {
-                        lines.push(crate::metadata_editor::field_row(
+                        lines.push(crate::components::field_row(
                             &change.field,
                             change.value.as_deref(),
                             None,

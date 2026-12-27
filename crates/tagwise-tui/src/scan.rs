@@ -10,6 +10,8 @@ use std::{
 use ratatui::text::Text;
 use tagwise_database::SyncEvent;
 
+use crate::overview::Overview;
+
 #[derive(Default)]
 struct Progress {
     discovered: Option<usize>,
@@ -34,17 +36,27 @@ impl Progress {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Scan,
+    Refresh,
+    Open,
+    Load,
+}
+
 pub struct Scan {
     pub library: String,
     progress: Arc<Mutex<Progress>>,
-    worker: Option<JoinHandle<tagwise_database::Result<()>>>,
+    worker: Option<JoinHandle<tagwise_database::Result<Option<Overview>>>>,
+    mode: Mode,
+    overview: Option<Overview>,
     error: Option<String>,
     cancel: Arc<AtomicBool>,
     cancelled: bool,
 }
 
 impl Scan {
-    pub fn start(database: PathBuf, library: String) -> Self {
+    pub fn start(database: PathBuf, library: String, mode: Mode) -> Self {
         let progress = Arc::new(Mutex::new(Progress::default()));
         let shared = Arc::clone(&progress);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -56,24 +68,55 @@ impl Scan {
                 let library = worker_library;
                 crate::logging::timed("scan", || {
                     let mut conn = tagwise_database::open(database)?;
-                    let concurrency =
-                        crate::settings::read_limit("TAGWISE_FILESYSTEM_CONCURRENCY", 8, 256)
-                            .map_err(|error| {
+                    let cancelled = || requested.load(Ordering::Relaxed);
+                    if mode != Mode::Load {
+                        let concurrency =
+                            crate::settings::read_limit("TAGWISE_FILESYSTEM_CONCURRENCY", 8, 256)
+                                .map_err(|error| {
                                 tagwise_database::DatabaseError::Invalid(error.to_string())
                             })?;
-                    tracing::info!(%library, concurrency, "scan started");
-                    let result = tagwise_database::synchronize_cancellable(
-                        &mut conn,
-                        &library,
-                        &tagwise_metadata::LoftyMetadata,
-                        concurrency,
-                        || requested.load(Ordering::Relaxed),
-                        &mut |event| {
-                            shared.lock().unwrap().record(event);
-                        },
-                    );
-                    tracing::info!(%library, ?result, "scan finished");
-                    result
+                        tracing::info!(%library, concurrency, "scan started");
+                        let event = |event| shared.lock().unwrap().record(event);
+                        let metadata = &tagwise_metadata::LoftyMetadata;
+                        if mode == Mode::Open {
+                            if tagwise_database::synchronize_if_stale(
+                                &mut conn,
+                                &library,
+                                metadata,
+                                concurrency,
+                                cancelled,
+                                event,
+                            )? {
+                                return Ok(None);
+                            }
+                        } else {
+                            tagwise_database::synchronize_cancellable(
+                                &mut conn,
+                                &library,
+                                metadata,
+                                concurrency,
+                                cancelled,
+                                event,
+                            )?;
+                        }
+                    }
+                    if mode == Mode::Scan {
+                        return Ok(None);
+                    }
+                    if cancelled() && mode != Mode::Refresh {
+                        return Err(tagwise_database::DatabaseError::ScanCancelled);
+                    }
+                    let library =
+                        tagwise_database::active_library(&conn, &library)?.ok_or_else(|| {
+                            tagwise_database::DatabaseError::Invalid(
+                                "library is not registered".into(),
+                            )
+                        })?;
+                    let overview = Overview::load(&conn, &library);
+                    if cancelled() && mode != Mode::Refresh {
+                        return Err(tagwise_database::DatabaseError::ScanCancelled);
+                    }
+                    Ok(Some(overview))
                 })
             });
         let (worker, error) = match spawn {
@@ -84,6 +127,8 @@ impl Scan {
             library,
             progress,
             worker,
+            mode,
+            overview: None,
             error,
             cancel,
             cancelled: false,
@@ -101,10 +146,18 @@ impl Scan {
                     self.cancelled = true;
                     None
                 }
-                Ok(result) => result.err().map(|error| error.to_string()),
+                Ok(Ok(overview)) => {
+                    self.overview = overview;
+                    None
+                }
+                Ok(Err(error)) => Some(error.to_string()),
                 Err(_) => Some("Scan worker stopped unexpectedly".into()),
             };
         }
+    }
+
+    pub fn take_overview(&mut self) -> Option<Overview> {
+        self.overview.take()
     }
 
     pub fn cancel(&self) {
@@ -152,8 +205,16 @@ impl Scan {
             );
         }
         let Some(count) = state.discovered else {
-            return progress("Discovering audio files…", Status::Working, [], theme);
+            let title = match self.mode {
+                Mode::Load => "Loading indexed files…",
+                Mode::Open => "Checking library index…",
+                Mode::Scan | Mode::Refresh => "Discovering audio files…",
+            };
+            return progress(title, Status::Working, [], theme);
         };
+        if state.summary.is_some() {
+            return progress("Loading indexed files…", Status::Working, [], theme);
+        }
         let activity = state.reading.as_ref().map_or_else(
             || "Checking the library index…".into(),
             |path| format!("Reading {}", path.to_string_lossy().escape_debug()),
