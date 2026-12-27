@@ -126,7 +126,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         } else if producers.editing() {
             producers.edit_shortcuts()
         } else {
-            "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  PgUp/PgDn Scroll details  ·  J/K Reorder  ·  a Add producer  ·  Enter Configure  ·  x Run steps  ·  X Run selected  ·  n Create custom  ·  dd/Delete Remove step  ·  u/R Undo/redo  ·  r Refresh  ·  Esc/b Back"
+            "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  PgUp/PgDn Scroll details  ·  J/K Reorder  ·  a Add producer  ·  t Templates  ·  s Save template  ·  Enter Configure  ·  x Run steps  ·  X Run selected  ·  n Create custom  ·  dd/Delete Remove step  ·  u/R Undo/redo  ·  r Refresh  ·  Esc/b Back"
         }
     } else if overview.is_some() && scan.is_some_and(Scan::running) {
         "↑↓ j/k Browse  ·  Home/gg and End/G First/last  ·  -/+ Collapse/expand  ·  PgUp/PgDn Scroll details  ·  Esc Cancel scan"
@@ -316,6 +316,8 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         " Edit proposal "
     } else if review.is_some() {
         " Operation review "
+    } else if producers.is_some_and(Producers::templates_open) {
+        " Producer templates "
     } else if producers.is_some_and(Producers::configuring) {
         " Producer configuration "
     } else if producers.is_some() {
@@ -467,9 +469,14 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         })
         .or_else(|| {
             producers.and_then(|screen| {
-                screen
-                    .confirmation(theme)
-                    .map(|text| (" Remove producer ", text))
+                screen.confirmation(theme).map(|text| {
+                    let title = if screen.templates_open() {
+                        " Delete template "
+                    } else {
+                        " Remove producer "
+                    };
+                    (title, text)
+                })
             })
         })
         .or_else(|| {
