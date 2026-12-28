@@ -108,8 +108,12 @@ fn run() -> Result<()> {
             if let Some(history) = &mut history {
                 history.update(&plugins.conn);
             }
-            if let Some(apply) = &mut apply {
-                apply.update();
+            if let Some(library) = apply.as_mut().and_then(apply::Apply::update) {
+                scan = Some(scan::Scan::start(
+                    plugins.database.clone(),
+                    library.to_owned(),
+                    scan::Mode::AfterApply,
+                ));
             }
             if let Some(review) = &mut review {
                 review.update(&plugins.conn);
@@ -120,20 +124,30 @@ fn run() -> Result<()> {
             if let Some(worker) = &mut scan {
                 let was_running = worker.running();
                 worker.update();
-                if was_running
-                    && worker.succeeded()
-                    && welcome
-                        .active_library()
-                        .is_some_and(|lib| lib.id == worker.library)
+                if welcome
+                    .active_library()
+                    .is_some_and(|lib| lib.id == worker.library)
                 {
-                    if let Some(loaded) = worker.take_overview() {
-                        let refreshing = overview.is_some();
-                        overview = Some(loaded);
-                        if !refreshing {
+                    if let Some(preview) = worker.take_preview() {
+                        overview = Some(preview);
+                    }
+                    if was_running && worker.succeeded() {
+                        if let Some(mut loaded) = worker.take_overview() {
+                            let refreshing = overview.is_some();
+                            if worker.opening()
+                                && let Some(previous) = &overview
+                            {
+                                loaded.retain_selection(previous);
+                            }
+                            overview = Some(loaded);
+                            if !refreshing && apply.is_none() {
+                                scan = None;
+                            }
+                        } else if overview.is_none() {
+                            scanned_library = Some(worker.library.clone());
+                        } else if worker.opening() {
                             scan = None;
                         }
-                    } else if overview.is_none() {
-                        scanned_library = Some(worker.library.clone());
                     }
                 }
             }
@@ -434,7 +448,9 @@ fn run() -> Result<()> {
                             apply = None;
                             review = None;
                             cached_producers = producers.take().or(cached_producers);
-                            if let Some(library) = welcome.active_library() {
+                            if scan.is_none()
+                                && let Some(library) = welcome.active_library()
+                            {
                                 overview = None;
                                 scan = Some(scan::Scan::start(
                                     plugins.database.clone(),

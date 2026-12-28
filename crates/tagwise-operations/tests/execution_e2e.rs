@@ -1838,7 +1838,9 @@ fn rollback_preserves_external_changes_and_continues_independent_moves() {
         operations,
     };
     execute_batch(&mut conn, &mut batch, "now").unwrap();
-    fs::write(root.join("second-moved.mp3"), b"external edit").unwrap();
+    let moved = root.join("second-moved.mp3");
+    let original_modified = fs::metadata(&moved).unwrap().modified().unwrap();
+    fs::write(&moved, b"external edit").unwrap();
     let mut progress = Vec::new();
     let undo = tagwise_operations::rollback_batch_with_progress(
         &mut conn,
@@ -1863,6 +1865,29 @@ fn rollback_preserves_external_changes_and_continues_independent_moves() {
         .unwrap()
         .unwrap();
     assert_eq!(original.status, BatchStatus::PartiallyReverted);
+
+    // Rebuild the index as an upgrade with existing undo links, including
+    // the conflicted attempt that must allow a retry.
+    conn.execute_batch(
+        "DROP INDEX operation_undos_original_idx;
+         PRAGMA user_version=17;",
+    )
+    .unwrap();
+    tagwise_database::migrate(&mut conn).unwrap();
+    fs::write(&moved, b"second").unwrap();
+    fs::File::open(&moved)
+        .unwrap()
+        .set_modified(original_modified)
+        .unwrap();
+    let retry =
+        tagwise_operations::rollback_batch(&mut conn, "moves", None, "retry", "later").unwrap();
+    assert_eq!(retry.status, BatchStatus::Applied);
+    assert_eq!(retry.operations.len(), 1);
+    assert_eq!(fs::read(root.join("second.mp3")).unwrap(), b"second");
+    let original = tagwise_database::operation_store::load(&conn, "moves")
+        .unwrap()
+        .unwrap();
+    assert_eq!(original.status, BatchStatus::Reverted);
 }
 
 #[test]
@@ -1975,4 +2000,114 @@ fn undo_prunes_generated_folders_only_after_the_last_track_leaves() {
         fs::read(root.join("Other/Album/cover.jpg")).unwrap(),
         b"cover"
     );
+}
+
+#[test]
+fn file_moves_block_active_index_entries_and_reuse_missing_paths() {
+    use tagwise_database::LibraryService;
+
+    let root = tempfile::tempdir().unwrap();
+    let mut conn = tagwise_database::open_in_memory().unwrap();
+    LibraryService::new(&mut conn)
+        .register("lib", "Library", root.path(), "now")
+        .unwrap();
+    conn.execute(
+        "INSERT INTO producers(id,name,version) VALUES ('producer','Producer','1')",
+        [],
+    )
+    .unwrap();
+    conn.execute_batch(
+        "INSERT INTO files(id,library_id,path,size,missing) VALUES
+          ('active','lib','active.mp3',0,0), ('missing','lib','missing.mp3',0,1);",
+    )
+    .unwrap();
+
+    let operations = ["active", "missing"]
+        .into_iter()
+        .map(|destination| {
+            let source = format!("{destination}-source.mp3");
+            fs::write(root.path().join(&source), b"audio").unwrap();
+            proposal(
+                root.path(),
+                destination,
+                &source,
+                OperationKind::MoveFile {
+                    destination: format!("{destination}.mp3"),
+                    remove_empty_source_folders: false,
+                },
+            )
+        })
+        .collect();
+    let mut batch = OperationBatch {
+        id: "batch".into(),
+        library_id: "lib".into(),
+        status: BatchStatus::Prepared,
+        operations,
+    };
+    execute_batch(&mut conn, &mut batch, "now").unwrap();
+
+    assert_eq!(batch.operations[0].execution, ExecutionStatus::Conflict);
+    assert!(root.path().join("active-source.mp3").exists());
+    assert_eq!(batch.operations[1].execution, ExecutionStatus::Applied);
+    assert_eq!(fs::read(root.path().join("missing.mp3")).unwrap(), b"audio");
+}
+
+#[test]
+fn parallel_tag_edits_in_library_root_are_recorded_and_installed() {
+    use std::collections::BTreeMap;
+    use tagwise_database::{LibraryService, operation_store};
+    use tagwise_metadata::{LoftyMetadata, MetadataStore};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("music");
+    fs::create_dir(&root).unwrap();
+    let mut conn = tagwise_database::open(temp.path().join("db.sqlite")).unwrap();
+    LibraryService::new(&mut conn)
+        .register("lib", "Library", &root, "now")
+        .unwrap();
+    conn.execute(
+        "INSERT INTO producers(id,name,version) VALUES ('producer','Producer','1')",
+        [],
+    )
+    .unwrap();
+    let operations = (0..32)
+        .map(|index| {
+            let path = format!("track-{index}.mp3");
+            fs::write(
+                root.join(&path),
+                include_bytes!("../../tagwise-metadata/tests/fixtures/silence.mp3"),
+            )
+            .unwrap();
+            proposal(
+                &root,
+                &format!("op-{index}"),
+                &path,
+                OperationKind::UpdateTags {
+                    tags: BTreeMap::from([("title".into(), vec![path.clone()])]),
+                },
+            )
+        })
+        .collect();
+    let mut batch = OperationBatch {
+        id: "batch".into(),
+        library_id: "lib".into(),
+        status: BatchStatus::Prepared,
+        operations,
+    };
+    operation_store::prepare(&mut conn, &batch, "now").unwrap();
+    tagwise_operations::execute_prepared_batch_tuned(&mut conn, &mut batch, "now", 16, 8, |_| {})
+        .unwrap();
+
+    assert_eq!(batch.status, BatchStatus::Applied);
+    assert_eq!(
+        operation_store::load(&conn, &batch.id).unwrap(),
+        Some(batch.clone())
+    );
+    for op in batch.operations {
+        assert_eq!(op.execution, ExecutionStatus::Applied);
+        assert_eq!(
+            LoftyMetadata.read(&root.join(&op.target)).unwrap().tags["title"],
+            [op.target]
+        );
+    }
 }

@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::Result;
-use ratatui::text::Text;
+use ratatui::text::{Line, Text};
 use tagwise_core::{BatchStatus, ExecutionStatus, OperationBatch, ReviewStatus};
 use tagwise_operations::{ApplyEvent, execute_prepared_batch_tuned};
 
@@ -51,6 +51,7 @@ impl Progress {
 pub struct Apply {
     batch: Option<OperationBatch>,
     batch_id: String,
+    library: String,
     summary: Option<String>,
     total: usize,
     progress: Arc<Mutex<Progress>>,
@@ -63,6 +64,7 @@ impl Apply {
     pub fn new(batch: OperationBatch, summary: Option<String>) -> Self {
         Self {
             batch_id: batch.id.clone(),
+            library: batch.library_id.clone(),
             summary,
             total: batch
                 .operations
@@ -122,18 +124,25 @@ impl Apply {
         }
     }
 
-    pub fn update(&mut self) {
-        if self
+    pub fn update(&mut self) -> Option<&str> {
+        if !self
             .worker
             .as_ref()
             .is_some_and(|worker| worker.is_finished())
         {
-            self.result = Some(self.worker.take().unwrap().join().unwrap_or_else(|_| {
-                Err(anyhow::anyhow!(
-                    "Apply worker stopped unexpectedly; check the batch before retrying"
-                ))
-            }));
+            return None;
         }
+        let result = self.worker.take().unwrap().join().unwrap_or_else(|_| {
+            Err(anyhow::anyhow!(
+                "Apply worker stopped unexpectedly; check the batch before retrying"
+            ))
+        });
+        let changed = matches!(
+            result,
+            Ok(BatchStatus::Applied | BatchStatus::PartiallyApplied)
+        );
+        self.result = Some(result);
+        changed.then_some(self.library.as_str())
     }
 
     pub fn status(&self) -> &'static str {
@@ -225,7 +234,11 @@ impl Apply {
         None
     }
 
-    pub fn view(&self, theme: &crate::theme::Theme) -> Text<'static> {
+    pub fn view(
+        &self,
+        scan: Option<&crate::scan::Scan>,
+        theme: &crate::theme::Theme,
+    ) -> Text<'static> {
         let progress = self
             .progress
             .lock()
@@ -251,18 +264,28 @@ impl Apply {
         {
             lines.push(format!("Current: {}", path.escape_debug()));
         }
-        lines.extend(progress.issues.iter().skip(self.scroll).cloned());
         let status = match self.status() {
             "Apply complete" => crate::components::Status::Success,
             "Apply stopped" | "No operations applied" => crate::components::Status::Error,
             _ => crate::components::Status::Working,
         };
-        crate::components::progress(
+        let mut text = crate::components::progress(
             format!("{} · Batch {:.8}", self.status(), self.batch_id),
             status,
             lines,
             theme,
-        )
+        );
+        if let Some(scan) = scan {
+            text.lines.extend(scan.view(theme).lines);
+        }
+        text.lines.extend(
+            progress
+                .issues
+                .iter()
+                .skip(self.scroll)
+                .map(|issue| Line::styled(issue.clone(), theme.text)),
+        );
+        text
     }
 }
 

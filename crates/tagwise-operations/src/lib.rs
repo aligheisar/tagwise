@@ -42,12 +42,20 @@ fn nanos(time: SystemTime) -> io::Result<i64> {
 }
 
 #[cfg(unix)]
+fn same_inode(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(not(unix))]
+fn same_inode(_a: &fs::Metadata, _b: &fs::Metadata) -> bool {
+    true
+}
+
+#[cfg(unix)]
 fn same_file_identity(a: &fs::Metadata, b: &fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
-    a.dev() == b.dev()
-        && a.ino() == b.ino()
-        && a.ctime() == b.ctime()
-        && a.ctime_nsec() == b.ctime_nsec()
+    same_inode(a, b) && a.ctime() == b.ctime() && a.ctime_nsec() == b.ctime_nsec()
 }
 
 #[cfg(not(unix))]
@@ -265,7 +273,9 @@ impl RootGuard {
         registered_root(&self.path)?;
         let original = self.handle.metadata()?;
         let current = fs::symlink_metadata(&self.path)?;
-        if !same_file_identity(&original, &current) {
+        // Parallel edits can change the directory's ctime between these reads.
+        // The open handle pins the original inode, so device and inode identify it.
+        if !same_inode(&original, &current) {
             return Err(io::Error::other(
                 "registered library root was replaced during execution",
             ));
@@ -810,6 +820,7 @@ pub fn execute_prepared_batch_tuned(
     } else {
         1
     };
+    let stage_journal = std::sync::Mutex::new(());
     let rollback_originals = store::rollback_originals(conn, &batch.id)?;
     store::claim_prepared(conn, batch)?;
     batch.status = BatchStatus::Applying;
@@ -895,7 +906,14 @@ pub fn execute_prepared_batch_tuned(
                         "operation depends on a failed or conflicting operation".into(),
                     ))
                 } else {
-                    execute_one(conn, &root_guard, &batch.library_id, &batch.id, op)
+                    execute_one(
+                        conn,
+                        &root_guard,
+                        &batch.library_id,
+                        &batch.id,
+                        op,
+                        &stage_journal,
+                    )
                 }
             };
             let outcomes = if let [op] = wave {
@@ -1181,6 +1199,7 @@ fn execute_one(
     library_id: &str,
     batch_id: &str,
     op: &mut Operation,
+    stage_journal: &std::sync::Mutex<()>,
 ) -> Result<(), ValidationError> {
     root_guard.check()?;
     let root = root_guard.path.as_path();
@@ -1189,7 +1208,7 @@ fn execute_one(
         validate_index_destination(conn, op, movement)?;
         move_noclobber(conn, root_guard, op, movement)
     } else {
-        edit_metadata(conn, root_guard, batch_id, op)
+        edit_metadata(conn, root_guard, batch_id, op, stage_journal)
     }
 }
 
@@ -1202,14 +1221,21 @@ fn validate_index_destination(
         ..
     }: MoveDetails<'_>,
 ) -> Result<(), ValidationError> {
+    // Keep file moves on the (library_id, path) index. Combining the exact
+    // path lookup with a directory prefix condition makes SQLite scan the library.
+    let sql = if directory {
+        "SELECT EXISTS(SELECT 1 FROM files WHERE library_id=?1
+         AND (path=?2 OR substr(path,1,length(?2)+1)=?2 || '/'))"
+    } else {
+        "SELECT EXISTS(SELECT 1 FROM files WHERE library_id=?1 AND path=?2 AND missing=0)"
+    };
     let occupied: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM files WHERE library_id=?1
-         AND ((path=?2 AND (missing=0 OR ?3))
-              OR (?3 AND substr(path,1,length(?2)+1)=?2 || '/')))",
-            rusqlite::params![op.library_id, destination, directory],
-            |row| row.get(0),
-        )
+        .prepare_cached(sql)
+        .and_then(|mut statement| {
+            statement.query_row(rusqlite::params![op.library_id, destination], |row| {
+                row.get(0)
+            })
+        })
         .map_err(|e| ValidationError::Invalid(format!("cannot check indexed destination: {e}")))?;
     if occupied {
         return Err(ValidationError::Conflict(Conflict {
@@ -1797,6 +1823,7 @@ fn edit_metadata(
     root_guard: &RootGuard,
     batch_id: &str,
     op: &mut Operation,
+    stage_journal: &std::sync::Mutex<()>,
 ) -> Result<(), ValidationError> {
     use rusqlite::OptionalExtension;
     use rustix::fs::{Mode, OFlags, RenameFlags, open, renameat_with};
@@ -2023,16 +2050,23 @@ fn edit_metadata(
             .collect(),
     );
     let exchange = (|| {
-        tagwise_database::operation_store::record_stage(
-            conn,
-            batch_id,
-            op,
-            &written,
-            footer.as_ref().map(|bytes| bytes.as_slice()),
-        )
-        .map_err(|error| {
-            ValidationError::Invalid(format!("could not record metadata staging: {error}"))
-        })?;
+        {
+            // SQLite permits one writer. Queue these short transactions here so
+            // parallel workers do not spend time backing off on the write lock.
+            let _journal = stage_journal
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            tagwise_database::operation_store::record_stage(
+                conn,
+                batch_id,
+                op,
+                &written,
+                footer.as_ref().map(|bytes| bytes.as_slice()),
+            )
+            .map_err(|error| {
+                ValidationError::Invalid(format!("could not record metadata staging: {error}"))
+            })?;
+        }
         use std::os::unix::fs::MetadataExt;
         let file =
             open_regular_nofollow(&source).map_err(|error| classify_source_error(error, op))?;
@@ -2204,6 +2238,7 @@ fn edit_metadata(
     _root_guard: &RootGuard,
     _batch_id: &str,
     _op: &mut Operation,
+    _stage_journal: &std::sync::Mutex<()>,
 ) -> Result<(), ValidationError> {
     Err(ValidationError::Invalid(
         "metadata installation is unsupported on this platform".into(),

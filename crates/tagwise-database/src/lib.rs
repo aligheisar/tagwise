@@ -3,7 +3,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::path::Path;
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 16;
+const SCHEMA_VERSION: i64 = 18;
 const TAG_INDEX_FIELD_SET_VERSION: i64 = 2;
 
 #[derive(Debug, Error)]
@@ -249,6 +249,24 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
             )?;
         }
         tx.pragma_update(None, "user_version", 16)?;
+        tx.commit()?;
+    }
+    if version < 17 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS operations_batch_idx ON operations(batch_id);
+             CREATE INDEX IF NOT EXISTS operation_history_operation_idx ON operation_history(operation_id);
+             CREATE INDEX IF NOT EXISTS operations_file_idx ON operations(file_id) WHERE file_id IS NOT NULL;",
+        )?;
+        tx.pragma_update(None, "user_version", 17)?;
+        tx.commit()?;
+    }
+    if version < 18 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS operation_undos_original_idx ON operation_undos(original_id);",
+        )?;
+        tx.pragma_update(None, "user_version", 18)?;
         tx.commit()?;
     }
     Ok(())
@@ -672,6 +690,11 @@ pub fn synchronize(
     synchronize_cancellable(conn, library_id, metadata, 1, || false, event)
 }
 
+/// Check whether cached paths refer to the current registered root directory.
+pub fn library_root_matches_index(conn: &Connection, library: &RegisteredLibrary) -> Result<bool> {
+    Ok(registered_root_identity(conn, &library.id)? == root_identity(Path::new(&library.root))?)
+}
+
 /// Check whether the saved index matches the library's file attributes.
 pub fn library_index_is_current(conn: &Connection, library: &RegisteredLibrary) -> Result<bool> {
     let root = Path::new(&library.root);
@@ -856,23 +879,44 @@ fn read_scan_input(
         ensure_unchanged(file, &std::fs::symlink_metadata(&file.path)?)?;
         return Ok(None);
     }
-    let before = hash_file(&file.path)?;
-    if cancelled() {
-        return Err(DatabaseError::ScanCancelled);
-    }
+    let mut audio = std::fs::File::open(&file.path)?;
+    let before = audio.metadata()?;
+    ensure_unchanged(file, &std::fs::symlink_metadata(&file.path)?)?;
+    ensure_unchanged(file, &before)?;
+    let hash = hash_file(&mut audio, cancelled)?;
     let snapshot = metadata.read(&file.path).map_err(|e| {
         DatabaseError::Invalid(format!(
             "metadata read failed at {}: {e}",
             file.path.display()
         ))
     })?;
-    let after = hash_file(&file.path)?;
-    ensure_unchanged(file, &std::fs::symlink_metadata(&file.path)?)?;
-    if before != after {
-        return Err(DatabaseError::Invalid(format!(
-            "file changed during scan: {}",
-            file.path.display()
-        )));
+    let after = std::fs::symlink_metadata(&file.path)?;
+    ensure_unchanged(file, &after)?;
+
+    // A precise Unix change time detects writes even when a writer restores
+    // the modification time. Check both the open inode and the indexed path.
+    #[cfg(unix)]
+    let verified = {
+        use std::os::unix::fs::MetadataExt;
+        let identity = |state: &std::fs::Metadata| {
+            (state.dev(), state.ino(), state.ctime(), state.ctime_nsec())
+        };
+        if identity(&before) != identity(&audio.metadata()?)
+            || identity(&before) != identity(&after)
+        {
+            return Err(file_changed_during_scan(file));
+        }
+        before.ctime_nsec() != 0
+    };
+    #[cfg(not(unix))]
+    let verified = false;
+
+    if !verified {
+        let mut current = std::fs::File::open(&file.path)?;
+        if hash_file(&mut current, cancelled)? != hash {
+            return Err(file_changed_during_scan(file));
+        }
+        ensure_unchanged(file, &std::fs::symlink_metadata(&file.path)?)?;
     }
     Ok(Some(IndexedMetadata {
         snapshot_json: serde_json::to_string(&snapshot)
@@ -880,7 +924,7 @@ fn read_scan_input(
         tags_json: serde_json::to_string(&snapshot.tags)
             .map_err(|e| DatabaseError::Invalid(e.to_string()))?,
         artwork_count: snapshot.artwork.len(),
-        hash: after,
+        hash,
     }))
 }
 
@@ -1113,13 +1157,15 @@ fn reconcile_scanned_moves(tx: &Transaction<'_>, library_id: &str) -> Result<()>
     Ok(())
 }
 
-fn hash_file(path: &Path) -> Result<String> {
+fn hash_file(file: &mut std::fs::File, cancelled: &impl Fn() -> bool) -> Result<String> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
-    let mut file = std::fs::File::open(path)?;
     let mut digest = Sha256::new();
     let mut buffer = [0u8; 65536];
     loop {
+        if cancelled() {
+            return Err(DatabaseError::ScanCancelled);
+        }
         let n = file.read(&mut buffer)?;
         if n == 0 {
             break;
@@ -1138,12 +1184,13 @@ fn ensure_unchanged(
         || after.len() != file.size
         || after.modified()? != file.modified
     {
-        return Err(DatabaseError::Invalid(format!(
-            "file changed during scan: {}",
-            file.path.display()
-        )));
+        return Err(file_changed_during_scan(file));
     }
     Ok(())
+}
+
+fn file_changed_during_scan(file: &tagwise_filesystem::DiscoveredFile) -> DatabaseError {
+    DatabaseError::Invalid(format!("file changed during scan: {}", file.path.display()))
 }
 
 /// Paths still held by missing rows in the library index.
@@ -1548,8 +1595,9 @@ pub mod operation_store {
             tx.prepare_cached("INSERT INTO operations(id,batch_id,file_id,producer_id,operation_json,review_status,execution_status) VALUES (?1,?2,?3,?4,?5,?6,?7)")?.execute(params![op.id,batch.id,op.file_id,producer_id,json(op)?,status(&op.review)?,status(&op.execution)?])?;
         }
         for (inverse, original) in undo_links {
-            let inserted = tx.execute(
-                "INSERT INTO operation_undos(inverse_id,original_id)
+            let inserted = tx
+                .prepare_cached(
+                    "INSERT INTO operation_undos(inverse_id,original_id)
                  SELECT inverse.id,original.id FROM operations inverse
                  JOIN operations original ON original.id=?2
                  JOIN operation_batches b ON b.id=original.batch_id
@@ -1562,8 +1610,8 @@ pub mod operation_store {
                      WHERE u.original_id=original.id
                        AND o.execution_status IN ('pending','applying','uncertain','applied')
                    )",
-                params![inverse, original, batch.id, batch.library_id],
-            )?;
+                )?
+                .execute(params![inverse, original, batch.id, batch.library_id])?;
             if inserted != 1 {
                 return Err(DatabaseError::Invalid(
                     "operation already has an undo or cannot be undone".into(),

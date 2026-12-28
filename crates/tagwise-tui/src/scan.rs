@@ -17,6 +17,7 @@ struct Progress {
     discovered: Option<usize>,
     reading: Option<PathBuf>,
     summary: Option<(usize, usize, usize)>,
+    preview: Option<Overview>,
 }
 
 impl Progress {
@@ -40,6 +41,7 @@ impl Progress {
 pub enum Mode {
     Scan,
     Refresh,
+    AfterApply,
     Open,
     Load,
 }
@@ -69,6 +71,17 @@ impl Scan {
                 crate::logging::timed("scan", || {
                     let mut conn = tagwise_database::open(database)?;
                     let cancelled = || requested.load(Ordering::Relaxed);
+                    let mut has_preview = false;
+                    if mode == Mode::Open
+                        && let Some(library) = tagwise_database::active_library(&conn, &library)?
+                        && tagwise_database::library_root_matches_index(&conn, &library)?
+                    {
+                        let overview = Overview::load(&conn, &library);
+                        if overview.has_indexed_files() {
+                            shared.lock().unwrap().preview = Some(overview);
+                            has_preview = true;
+                        }
+                    }
                     if mode != Mode::Load {
                         let concurrency =
                             crate::settings::read_limit("TAGWISE_FILESYSTEM_CONCURRENCY", 8, 256)
@@ -78,15 +91,16 @@ impl Scan {
                         tracing::info!(%library, concurrency, "scan started");
                         let event = |event| shared.lock().unwrap().record(event);
                         let metadata = &tagwise_metadata::LoftyMetadata;
-                        if mode == Mode::Open {
-                            if tagwise_database::synchronize_if_stale(
+                        if matches!(mode, Mode::Open | Mode::AfterApply) {
+                            let changed = tagwise_database::synchronize_if_stale(
                                 &mut conn,
                                 &library,
                                 metadata,
                                 concurrency,
                                 cancelled,
                                 event,
-                            )? {
+                            )?;
+                            if has_preview && !changed {
                                 return Ok(None);
                             }
                         } else {
@@ -103,7 +117,7 @@ impl Scan {
                     if mode == Mode::Scan {
                         return Ok(None);
                     }
-                    if cancelled() && mode != Mode::Refresh {
+                    if cancelled() && !matches!(mode, Mode::Refresh | Mode::AfterApply) {
                         return Err(tagwise_database::DatabaseError::ScanCancelled);
                     }
                     let library =
@@ -113,7 +127,7 @@ impl Scan {
                             )
                         })?;
                     let overview = Overview::load(&conn, &library);
-                    if cancelled() && mode != Mode::Refresh {
+                    if cancelled() && !matches!(mode, Mode::Refresh | Mode::AfterApply) {
                         return Err(tagwise_database::DatabaseError::ScanCancelled);
                     }
                     Ok(Some(overview))
@@ -154,6 +168,14 @@ impl Scan {
                 Err(_) => Some("Scan worker stopped unexpectedly".into()),
             };
         }
+    }
+
+    pub fn take_preview(&self) -> Option<Overview> {
+        self.progress.lock().unwrap().preview.take()
+    }
+
+    pub fn opening(&self) -> bool {
+        self.mode == Mode::Open
     }
 
     pub fn take_overview(&mut self) -> Option<Overview> {
@@ -204,10 +226,18 @@ impl Scan {
                 theme,
             );
         }
+        if self.succeeded() && self.mode == Mode::AfterApply {
+            return progress(
+                "Scan complete",
+                Status::Success,
+                ["Library index is current".into()],
+                theme,
+            );
+        }
         let Some(count) = state.discovered else {
             let title = match self.mode {
                 Mode::Load => "Loading indexed files…",
-                Mode::Open => "Checking library index…",
+                Mode::Open | Mode::AfterApply => "Checking library index…",
                 Mode::Scan | Mode::Refresh => "Discovering audio files…",
             };
             return progress(title, Status::Working, [], theme);
@@ -247,5 +277,62 @@ mod tests {
             missing: 1,
         });
         assert_eq!(progress.summary, Some((2, 1, 1)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opening_shows_cached_index_before_refresh_can_write() {
+        use std::{
+            fs,
+            time::{Duration, Instant},
+        };
+        use tagwise_database::{LibraryService, open, synchronize};
+        use tagwise_metadata::LoftyMetadata;
+
+        let dir = tempfile::tempdir().unwrap();
+        let music = dir.path().join("music");
+        fs::create_dir(&music).unwrap();
+        let audio = include_bytes!("../../tagwise-metadata/tests/fixtures/silence.mp3");
+        fs::write(music.join("cached.mp3"), audio).unwrap();
+        let db = dir.path().join("tagwise.sqlite3");
+        let mut conn = open(&db).unwrap();
+        LibraryService::new(&mut conn)
+            .register("music", "Music", &music, "now")
+            .unwrap();
+        synchronize(&mut conn, "music", &LoftyMetadata, |_| {}).unwrap();
+        fs::write(music.join("new.mp3"), audio).unwrap();
+
+        // Readers can open the cached index in WAL mode while another writer
+        // prevents the background synchronization from starting.
+        let lock = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        let mut scan = Scan::start(db, "music".into(), Mode::Open);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let cached = loop {
+            scan.update();
+            if let Some(cached) = scan.take_preview() {
+                break cached;
+            }
+            assert!(
+                scan.running() && Instant::now() < deadline,
+                "cached index was not loaded"
+            );
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert!(scan.running());
+        let theme = crate::theme::Theme::default();
+        assert!(cached.view(10, &theme).to_string().contains("1 indexed"));
+
+        lock.rollback().unwrap();
+        let refreshed = scan
+            .worker
+            .take()
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap()
+            .expect("opening a stale library must load the refreshed index");
+        assert!(refreshed.view(10, &theme).to_string().contains("2 indexed"));
     }
 }

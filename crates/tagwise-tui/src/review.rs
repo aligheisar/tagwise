@@ -47,6 +47,26 @@ struct FileEditorRow {
     value: Option<String>,
 }
 
+#[derive(Default)]
+struct MoveCounts {
+    total: usize,
+    accepted: usize,
+}
+
+#[derive(Default)]
+struct ReviewSummary {
+    accepted: usize,
+    rejected: usize,
+    organizer: bool,
+    folder_moves: HashMap<PathBuf, MoveCounts>,
+    organizer_selected: usize,
+    organizer_reused: usize,
+    organizer_folders: HashSet<PathBuf>,
+    blocked: usize,
+    skipped: usize,
+    messages: usize,
+}
+
 pub struct Review {
     library: String,
     initial_review: InitialReview,
@@ -57,6 +77,7 @@ pub struct Review {
     generation: Option<JoinHandle<Result<String>>>,
     batches: Vec<String>,
     batch: Option<OperationBatch>,
+    summary: ReviewSummary,
     tags: HashMap<String, (ExpectedFileState, Tags)>,
     rows: Vec<(usize, Row)>,
     title_inputs: HashMap<usize, usize>,
@@ -85,6 +106,7 @@ impl Review {
             generation: None,
             batches: Vec::new(),
             batch: None,
+            summary: ReviewSummary::default(),
             tags: HashMap::new(),
             rows: Vec::new(),
             title_inputs: HashMap::new(),
@@ -248,9 +270,7 @@ impl Review {
     }
 
     pub fn apply_summary(&self) -> Option<String> {
-        let batch = self.batch.as_ref()?;
-        self.organizer_batch(batch)
-            .then(|| self.organizer_summary(batch))
+        (self.batch.is_some() && self.summary.organizer).then(|| self.organizer_summary())
     }
 
     pub fn shortcuts(&self) -> std::borrow::Cow<'static, str> {
@@ -736,10 +756,64 @@ impl Review {
     }
 
     fn rebuild_rows(&mut self) {
+        self.summary = self.summarize();
         self.title_inputs = self.batch.as_ref().map_or_else(HashMap::new, |batch| {
             renamer_title_inputs(&batch.operations)
         });
         self.rows = self.build_rows(false);
+    }
+
+    fn summarize(&self) -> ReviewSummary {
+        let mut summary = ReviewSummary::default();
+        let Some(batch) = &self.batch else {
+            return summary;
+        };
+        for notice in &self.diagnostics {
+            match notice {
+                BatchNotice::Placement(notice) if notice.destination.is_some() => {
+                    summary.blocked += 1;
+                }
+                BatchNotice::Placement(_) => summary.skipped += 1,
+                BatchNotice::Message(_) => summary.messages += 1,
+            }
+        }
+        summary.organizer = summary.blocked > 0 || summary.skipped > 0;
+        for op in &batch.operations {
+            let accepted = op.review == ReviewStatus::Accepted;
+            summary.accepted += usize::from(accepted);
+            summary.rejected += usize::from(op.review == ReviewStatus::Rejected);
+            let OperationKind::MoveFile { destination, .. } = &op.kind else {
+                continue;
+            };
+            let organizer = organizer_move(op);
+            summary.organizer |= organizer;
+            if organizer && accepted {
+                summary.organizer_selected += 1;
+                summary.organizer_reused += usize::from(self.reuses_missing_path(&op.kind));
+            }
+            for folder in Path::new(destination)
+                .ancestors()
+                .skip(1)
+                .take_while(|path| !path.as_os_str().is_empty())
+            {
+                if organizer && accepted && !summary.organizer_folders.contains(folder) {
+                    summary.organizer_folders.insert(folder.to_owned());
+                }
+                if let Some(counts) = summary.folder_moves.get_mut(folder) {
+                    counts.total += 1;
+                    counts.accepted += usize::from(accepted);
+                } else {
+                    summary.folder_moves.insert(
+                        folder.to_owned(),
+                        MoveCounts {
+                            total: 1,
+                            accepted: usize::from(accepted),
+                        },
+                    );
+                }
+            }
+        }
+        summary
     }
 
     fn build_rows(&self, expanded: bool) -> Vec<(usize, Row)> {
@@ -748,22 +822,20 @@ impl Review {
             return result;
         };
         let mut blocked = Vec::new();
-        let mut skipped = false;
-        let mut messages = false;
         for (index, notice) in self.diagnostics.iter().enumerate() {
-            match notice {
-                BatchNotice::Placement(notice) => match &notice.destination {
-                    Some(path) => blocked.push((index, path)),
-                    None => skipped = true,
-                },
-                BatchNotice::Message(_) => messages = true,
+            if let BatchNotice::Placement(notice) = notice
+                && let Some(path) = &notice.destination
+            {
+                blocked.push((index, path));
             }
         }
-        if messages && !self.organizer_batch(batch) {
+        let messages = self.summary.messages > 0;
+        let skipped = self.summary.skipped > 0;
+        if messages && !self.summary.organizer {
             result.push((0, Row::Diagnostics));
         }
         let trailing_rows = [
-            (messages && self.organizer_batch(batch)).then_some((0, Row::Diagnostics)),
+            (messages && self.summary.organizer).then_some((0, Row::Diagnostics)),
             skipped.then_some((0, Row::Skipped)),
         ];
         let mut tree = Tree::default();
@@ -1328,16 +1400,8 @@ impl Review {
             ));
             return Text::from(lines);
         };
-        let accepted = batch
-            .operations
-            .iter()
-            .filter(|op| op.review == ReviewStatus::Accepted)
-            .count();
-        let rejected = batch
-            .operations
-            .iter()
-            .filter(|op| op.review == ReviewStatus::Rejected)
-            .count();
+        let accepted = self.summary.accepted;
+        let rejected = self.summary.rejected;
         let position = self
             .batches
             .iter()
@@ -1353,9 +1417,9 @@ impl Review {
             ),
             theme.heading,
         ));
-        let organizer = self.organizer_batch(batch);
+        let organizer = self.summary.organizer;
         if organizer {
-            lines.push(Line::styled(self.organizer_summary(batch), theme.text));
+            lines.push(Line::styled(self.organizer_summary(), theme.text));
         } else {
             lines.push(Line::from(vec![
                 Span::styled(format!("{accepted} accepted"), theme.success),
@@ -1381,7 +1445,7 @@ impl Review {
                 Row::Folder(path) => vec![tree::folder_label(
                     tree::name(path),
                     !filtering && self.collapsed_folders.contains(path),
-                    &self.folder_summary(path, batch),
+                    &self.folder_summary(path),
                     theme,
                 )],
                 Row::File(path) => vec![
@@ -1395,22 +1459,11 @@ impl Review {
                     Span::styled(tree::name(path).escape_debug().to_string(), theme.file),
                 ],
                 Row::Diagnostics => vec![Span::styled(
-                    format!(
-                        "{} producer notices",
-                        self.diagnostics
-                            .iter()
-                            .filter(|notice| matches!(notice, BatchNotice::Message(_)))
-                            .count()
-                    ),
+                    format!("{} producer notices", self.summary.messages),
                     theme.warning,
                 )],
                 Row::Skipped => vec![Span::styled(
-                    format!(
-                        "Skipped · {}",
-                        self.placements()
-                            .filter(|notice| notice.destination.is_none())
-                            .count()
-                    ),
+                    format!("Skipped · {}", self.summary.skipped),
                     theme.warning,
                 )],
                 Row::Blocked(index) => {
@@ -1483,23 +1536,16 @@ impl Review {
         Text::from(lines)
     }
 
-    fn folder_summary(&self, path: &str, batch: &OperationBatch) -> String {
+    fn folder_summary(&self, path: &str) -> String {
         if path.is_empty() {
             return String::new();
         }
-        let mut moves = 0;
-        let mut accepted = 0;
-        for op in &batch.operations {
-            if matches!(op.kind, OperationKind::MoveFile { .. })
-                && Path::new(review_path(op))
-                    .parent()
-                    .is_some_and(|parent| parent.starts_with(path))
-            {
-                moves += 1;
-                accepted += usize::from(op.review == ReviewStatus::Accepted);
-            }
-        }
-        let organizer = self.organizer_batch(batch);
+        let (moves, accepted) = self
+            .summary
+            .folder_moves
+            .get(Path::new(path))
+            .map_or((0, 0), |counts| (counts.total, counts.accepted));
+        let organizer = self.summary.organizer;
         if moves == 0 && !organizer {
             return String::new();
         }
@@ -1534,10 +1580,6 @@ impl Review {
         })
     }
 
-    fn organizer_batch(&self, batch: &OperationBatch) -> bool {
-        batch.operations.iter().any(organizer_move) || self.placements().next().is_some()
-    }
-
     fn folder_is_new(&self, path: &Path) -> bool {
         self.root.as_ref().is_some_and(|root| {
             root.join(path)
@@ -1546,32 +1588,15 @@ impl Review {
         })
     }
 
-    fn organizer_summary(&self, batch: &OperationBatch) -> String {
-        let mut selected = 0;
-        let mut reused = 0;
-        let mut folders = HashSet::new();
-        for op in batch
-            .operations
+    fn organizer_summary(&self) -> String {
+        let selected = self.summary.organizer_selected;
+        let reused = self.summary.organizer_reused;
+        let blocked = self.summary.blocked;
+        let new_folders = self
+            .summary
+            .organizer_folders
             .iter()
-            .filter(|op| organizer_move(op) && op.review == ReviewStatus::Accepted)
-        {
-            selected += 1;
-            reused += usize::from(self.reuses_missing_path(&op.kind));
-            for folder in Path::new(review_path(op))
-                .ancestors()
-                .skip(1)
-                .filter(|path| !path.as_os_str().is_empty())
-            {
-                folders.insert(folder);
-            }
-        }
-        let new_folders = folders
-            .into_iter()
             .filter(|folder| self.folder_is_new(folder))
-            .count();
-        let blocked = self
-            .placements()
-            .filter(|notice| notice.destination.is_some())
             .count();
         format!(
             "Moves selected {selected} · Folders to create {new_folders} · Paths to reuse {reused} · Blocked {blocked}"
@@ -2710,7 +2735,7 @@ mod tests {
         review.key(KeyCode::Char(' '), &mut conn);
         let batch = review.batch_to_apply().unwrap();
         assert_eq!(
-            review.folder_summary("Artist", &batch),
+            review.folder_summary("Artist"),
             " · 1/2 moves selected · will be created"
         );
         assert_eq!(
@@ -2727,6 +2752,16 @@ mod tests {
             Some("Moves selected 1 · Folders to create 2 · Paths to reuse 0 · Blocked 1")
         );
         assert!(!music.join("Artist").exists());
+        review.key(KeyCode::Char('u'), &mut conn);
+        assert_eq!(
+            review.folder_summary("Artist"),
+            " · 0/2 moves selected · new folder"
+        );
+        std::fs::create_dir(music.join("Artist")).unwrap();
+        assert_eq!(
+            review.folder_summary("Artist"),
+            " · 0/2 moves selected · existing folder"
+        );
     }
 
     #[test]

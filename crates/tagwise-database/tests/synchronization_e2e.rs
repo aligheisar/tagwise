@@ -375,3 +375,57 @@ fn conditional_scan_reuses_the_index_and_restores_unchanged_returning_tracks() {
     assert_eq!(restored.id, original.id);
     assert!(!restored.missing);
 }
+
+#[test]
+fn rejects_content_changed_during_metadata_read_with_restored_mtime() {
+    use std::{fs, path::Path};
+    use tagwise_metadata::{ArtworkDetails, MetadataEdit, MetadataError, MetadataStore};
+
+    struct ChangeOnRead;
+    impl MetadataStore for ChangeOnRead {
+        fn read(&self, path: &Path) -> Result<tagwise_core::MetadataSnapshot, MetadataError> {
+            let snapshot = LoftyMetadata.read(path)?;
+            let modified = fs::metadata(path)?.modified()?;
+            let mut data = fs::read(path)?;
+            data[0] ^= 1;
+            fs::write(path, data)?;
+            fs::File::open(path)?.set_modified(modified)?;
+            Ok(snapshot)
+        }
+
+        fn read_artwork_details(&self, path: &Path) -> Result<Vec<ArtworkDetails>, MetadataError> {
+            LoftyMetadata.read_artwork_details(path)
+        }
+
+        fn write_copy(
+            &self,
+            source: &Path,
+            destination: &Path,
+            edit: &MetadataEdit,
+        ) -> Result<(), MetadataError> {
+            LoftyMetadata.write_copy(source, destination, edit)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let track = dir.path().join("track.mp3");
+    fs::write(
+        &track,
+        include_bytes!("../../tagwise-metadata/tests/fixtures/silence.mp3"),
+    )
+    .unwrap();
+    let mut conn = tagwise_database::open_in_memory().unwrap();
+    LibraryService::new(&mut conn)
+        .register("one", "One", dir.path(), "now")
+        .unwrap();
+    // Allow time to distinguish the creation and edit on filesystems with
+    // subsecond timestamps coarser than the system clock.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let error = synchronize(&mut conn, "one", &ChangeOnRead, |_| {}).unwrap_err();
+    assert!(error.to_string().contains("file changed during scan"));
+    assert!(
+        tagwise_database::indexed_files(&conn, "one")
+            .unwrap()
+            .is_empty()
+    );
+}
