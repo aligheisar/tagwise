@@ -65,6 +65,26 @@ impl Overview {
         overview
     }
 
+    pub fn has_indexed_files(&self) -> bool {
+        !self.files.is_empty()
+    }
+
+    pub fn retain_selection(&mut self, previous: &Self) {
+        self.collapsed.clone_from(&previous.collapsed);
+        self.rebuild();
+        if let Some((_, selected)) = previous.rows.get(previous.cursor) {
+            let position = self.rows.iter().position(|(_, row)| match (row, selected) {
+                (Row::Folder(path), Row::Folder(selected)) => path == selected,
+                (Row::File(index), Row::File(selected)) => {
+                    self.files[*index].0.id == previous.files[*selected].0.id
+                }
+                _ => false,
+            });
+            self.cursor =
+                position.unwrap_or_else(|| previous.cursor.min(self.rows.len().saturating_sub(1)));
+        }
+    }
+
     fn rebuild(&mut self) {
         self.rows = self.build_rows(&self.collapsed);
     }

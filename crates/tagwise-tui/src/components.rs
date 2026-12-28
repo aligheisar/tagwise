@@ -1,6 +1,6 @@
 use crossterm::event::KeyCode;
 use ratatui::{
-    style::Modifier,
+    style::{Color, Modifier},
     text::{Line, Span, Text},
 };
 
@@ -529,14 +529,45 @@ pub fn progress(
 }
 
 pub fn progress_meter(ratio: f64, theme: &Theme) -> ratatui::widgets::Gauge<'static> {
+    let background = match theme.background.bg {
+        Some(color) if color != Color::Reset => color,
+        _ => Color::Black,
+    };
+    // Gauge inverts these colors where its label overlaps the fill.
     ratatui::widgets::Gauge::default()
-        .gauge_style(theme.accent)
+        .gauge_style(theme.accent.bg(background))
         .ratio(ratio)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_label_inverts_colors_at_the_fill_boundary() {
+        use crate::theme::ThemeChoice;
+        use ratatui::{buffer::Buffer, layout::Rect, widgets::Widget};
+
+        let area = Rect::new(0, 0, 20, 1);
+        for choice in [
+            ThemeChoice::Classic,
+            ThemeChoice::Midnight,
+            ThemeChoice::Forest,
+            ThemeChoice::Paper,
+        ] {
+            let theme = Theme::new(choice);
+            let mut buffer = Buffer::empty(area);
+            progress_meter(0.5, &theme).render(area, &mut buffer);
+            let filled = &buffer[(8, 0)];
+            let unfilled = &buffer[(10, 0)];
+            assert_eq!(filled.symbol(), "5");
+            assert_eq!(unfilled.symbol(), "%");
+            assert_eq!(filled.fg, unfilled.bg);
+            assert_eq!(filled.bg, unfilled.fg);
+            assert_ne!(filled.fg, filled.bg);
+            assert_ne!(filled.fg, Color::Reset);
+        }
+    }
 
     #[test]
     fn inspector_scroll_reaches_the_end_of_a_wrapped_property() {

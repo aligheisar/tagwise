@@ -320,8 +320,7 @@ fn opens_indexed_library_browses_files_and_returns_to_picker() {
         None,
         &[
             ("\x1b[?25l", b"\r"),
-            ("complete", b"\r"),
-            ("overview", b"h"),
+            ("Scan complete", b"h"),
             ("▸", b"/"),
             (" Find / ", b"SECOND.MP3"),
             ("second.mp3", b"\r"),
@@ -330,7 +329,7 @@ fn opens_indexed_library_browses_files_and_returns_to_picker() {
     );
     let screen = String::from_utf8_lossy(&output);
     for expected in [
-        "1 indexed",
+        "Scan complete",
         "first.mp3",
         "second.mp3",
         "[missing]",
@@ -339,10 +338,18 @@ fn opens_indexed_library_browses_files_and_returns_to_picker() {
         assert!(screen.contains(expected), "missing {expected}: {screen}");
     }
     assert!(
-        screen.rfind("selection").unwrap() > screen.find("1 indexed").unwrap(),
+        screen.rfind("selection").unwrap() > screen.find("Scan complete").unwrap(),
         "{screen}"
     );
     assert_eq!(selected_name(data.path()), "Music");
+    let conn = tagwise_database::open(data.path().join("tagwise.sqlite3")).unwrap();
+    let files = tagwise_database::indexed_files(&conn, "music").unwrap();
+    assert_eq!(files.iter().filter(|file| !file.missing).count(), 1);
+    assert!(
+        files
+            .iter()
+            .any(|file| file.path == "Album/second.mp3" && file.missing)
+    );
 
     let output = run_terminal_steps(
         data.path(),
@@ -655,7 +662,13 @@ fn confirms_and_applies_only_accepted_operations_and_reports_conflict() {
     let root = data.path().join("Music");
     std::fs::create_dir(&root).unwrap();
     let audio = include_bytes!("../../tagwise-metadata/tests/fixtures/silence.mp3");
-    for name in ["apply.mp3", "conflict.mp3", "pending.mp3", "rejected.mp3"] {
+    for name in [
+        "apply.mp3",
+        "conflict.mp3",
+        "pending.mp3",
+        "rejected.mp3",
+        "tags.mp3",
+    ] {
         std::fs::write(root.join(name), audio).unwrap();
     }
     let database = data.path().join("tagwise.sqlite3");
@@ -677,6 +690,7 @@ fn confirms_and_applies_only_accepted_operations_and_reports_conflict() {
             ("occupied.mp3", ReviewStatus::Accepted),
             ("pending-new.mp3", ReviewStatus::Pending),
             ("rejected-new.mp3", ReviewStatus::Rejected),
+            ("tags.mp3", ReviewStatus::Accepted),
         ])
         .map(|(file, (destination, review))| {
             let mut op = tagwise_operations::propose_indexed_file(
@@ -685,8 +699,14 @@ fn confirms_and_applies_only_accepted_operations_and_reports_conflict() {
                 &file.id,
                 &file.path,
                 "test",
-                OperationKind::RenameFile {
-                    destination: destination.into(),
+                if file.path == "tags.mp3" {
+                    OperationKind::UpdateTags {
+                        tags: [("title".into(), vec!["Rescanned title".into()])].into(),
+                    }
+                } else {
+                    OperationKind::RenameFile {
+                        destination: destination.into(),
+                    }
                 },
             )
             .unwrap();
@@ -728,8 +748,8 @@ fn confirms_and_applies_only_accepted_operations_and_reports_conflict() {
         &[
             ("\x1b[?25l", b"\rv\r"),
             ("Confirm apply", b"\r"),
-            ("Partially applied", b"\r"),
-            ("5 indexed", b"H\rj"),
+            ("Scan complete", b"\r"),
+            ("Folder:", b"H\rj"),
             ("exists", b"q"),
         ],
     );
@@ -752,12 +772,17 @@ fn confirms_and_applies_only_accepted_operations_and_reports_conflict() {
             ExecutionStatus::Conflict,
             ExecutionStatus::Pending,
             ExecutionStatus::Pending,
+            ExecutionStatus::Applied,
         ]
     );
     assert_eq!(
         operation_store::history(&conn, "test-apply").unwrap().len(),
-        2
+        3
     );
+    let files = indexed_files(&conn, "music").unwrap();
+    assert_eq!(files.len(), 6);
+    let edited = files.iter().find(|file| file.path == "tags.mp3").unwrap();
+    assert_eq!(edited.metadata.tags["title"], ["Rescanned title"]);
     assert!(!root.join("apply.mp3").exists());
     assert_eq!(std::fs::read(root.join("applied.mp3")).unwrap(), audio);
     assert_eq!(std::fs::read(root.join("occupied.mp3")).unwrap(), audio);

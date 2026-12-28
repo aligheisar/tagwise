@@ -55,7 +55,29 @@ fn libraries_persist_and_removal_preserves_files() {
 #[test]
 fn upgrades_version_one_database() {
     let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-    conn.execute_batch("CREATE TABLE libraries(id TEXT PRIMARY KEY, name TEXT NOT NULL, root_path TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL); INSERT INTO libraries VALUES('x','X','/x','now'); CREATE TABLE operation_batches(id TEXT PRIMARY KEY, library_id TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL); PRAGMA user_version=1;").unwrap();
+    conn.execute_batch(
+        "CREATE TABLE libraries(id TEXT PRIMARY KEY, name TEXT NOT NULL, root_path TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL);
+         INSERT INTO libraries VALUES('x','X','/x','now');
+         CREATE TABLE operation_batches(id TEXT PRIMARY KEY, library_id TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL);
+         CREATE TABLE operations (
+             id TEXT PRIMARY KEY,
+             batch_id TEXT NOT NULL REFERENCES operation_batches(id) ON DELETE CASCADE,
+             file_id TEXT REFERENCES files(id),
+             producer_id TEXT REFERENCES producers(id),
+             operation_json TEXT NOT NULL,
+             review_status TEXT NOT NULL,
+             execution_status TEXT NOT NULL
+         );
+         CREATE TABLE operation_history (
+             id TEXT PRIMARY KEY,
+             operation_id TEXT NOT NULL REFERENCES operations(id),
+             event TEXT NOT NULL,
+             details_json TEXT NOT NULL,
+             created_at TEXT NOT NULL
+         );
+         PRAGMA user_version=1;",
+    )
+    .unwrap();
     tagwise_database::migrate(&mut conn).unwrap();
     let service = LibraryService::new(&mut conn);
     assert_eq!(service.list().unwrap()[0].id, "x");

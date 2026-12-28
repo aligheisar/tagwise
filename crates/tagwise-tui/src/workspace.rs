@@ -264,7 +264,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
     let live_query = search.and_then(Search::query);
     let active_apply = apply.filter(|screen| !screen.confirming());
     let activity_height = if active_apply.is_some() {
-        (workspace.height / 3).clamp(7, 12)
+        (workspace.height / 3).clamp(7, 12) + 2 * u16::from(scan.is_some())
     } else if scan.is_some() {
         5
     } else {
@@ -282,7 +282,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         let meter_height = u16::from(apply.running() && activity.height >= 5);
         let [details, meter] =
             Layout::vertical([Constraint::Min(1), Constraint::Length(meter_height)]).areas(inner);
-        let mut text = apply.view(theme);
+        let mut text = apply.view(scan, theme);
         if let Some(query) = &live_query {
             text = query.filter_text(text, details.height, theme);
         }
