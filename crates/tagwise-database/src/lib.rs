@@ -3,7 +3,9 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::path::Path;
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 18;
+pub mod review_store;
+
+const SCHEMA_VERSION: i64 = 20;
 const TAG_INDEX_FIELD_SET_VERSION: i64 = 2;
 
 #[derive(Debug, Error)]
@@ -267,6 +269,27 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
             "CREATE INDEX IF NOT EXISTS operation_undos_original_idx ON operation_undos(original_id);",
         )?;
         tx.pragma_update(None, "user_version", 18)?;
+        tx.commit()?;
+    }
+    if version < 19 {
+        let tx = conn.transaction()?;
+        review_store::migrate(&tx)?;
+        tx.pragma_update(None, "user_version", 19)?;
+        tx.commit()?;
+    }
+    if version < 20 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "ALTER TABLE review_positions RENAME TO old_review_positions;
+             CREATE TABLE review_positions (
+                 batch_id TEXT NOT NULL REFERENCES review_sessions(batch_id) ON DELETE CASCADE,
+                 revision INTEGER NOT NULL, generation INTEGER NOT NULL, turn INTEGER,
+                 PRIMARY KEY(batch_id,revision,generation)
+             );
+             INSERT INTO review_positions SELECT * FROM old_review_positions;
+             DROP TABLE old_review_positions;",
+        )?;
+        tx.pragma_update(None, "user_version", 20)?;
         tx.commit()?;
     }
     Ok(())
@@ -1483,7 +1506,7 @@ pub mod operation_store {
         created_at: &str,
         undo_links: &[(String, String)],
     ) -> Result<()> {
-        prepare_with_links_and_notices(conn, batch, created_at, undo_links, &[])
+        prepare_with_links_and_notices(conn, batch, created_at, undo_links, &[], false)
     }
 
     pub fn prepare_with_notices(
@@ -1492,7 +1515,25 @@ pub mod operation_store {
         created_at: &str,
         notices: &[tagwise_core::BatchNotice],
     ) -> Result<()> {
-        prepare_with_links_and_notices(conn, batch, created_at, &[], notices)
+        prepare_with_links_and_notices(conn, batch, created_at, &[], notices, false)
+    }
+
+    /// Prepare a manual batch with an empty baseline so the first edit is undoable.
+    pub fn prepare_manual(
+        conn: &mut Connection,
+        batch: &OperationBatch,
+        created_at: &str,
+    ) -> Result<()> {
+        if batch
+            .operations
+            .iter()
+            .any(|op| op.producer_id != MANUAL_REVIEW_PRODUCER)
+        {
+            return Err(DatabaseError::Invalid(
+                "manual batch contains a producer proposal".into(),
+            ));
+        }
+        prepare_with_links_and_notices(conn, batch, created_at, &[], &[], true)
     }
 
     pub fn notices(conn: &Connection, batch_id: &str) -> Result<Vec<tagwise_core::BatchNotice>> {
@@ -1518,6 +1559,7 @@ pub mod operation_store {
         created_at: &str,
         undo_links: &[(String, String)],
         notices: &[tagwise_core::BatchNotice],
+        manual_baseline: bool,
     ) -> Result<()> {
         batch
             .validate()
@@ -1590,7 +1632,7 @@ pub mod operation_store {
                 }
             }
             let producer_id =
-                (op.producer_id != MANUAL_REVIEW_PRODUCER).then_some(op.producer_id.as_str());
+                (!is_review_producer(&op.producer_id)).then_some(op.producer_id.as_str());
             tx.prepare_cached("INSERT INTO operations(id,batch_id,file_id,producer_id,operation_json,review_status,execution_status) VALUES (?1,?2,?3,?4,?5,?6,?7)")?.execute(params![op.id,batch.id,op.file_id,producer_id,json(op)?,status(&op.review)?,status(&op.execution)?])?;
         }
         for (inverse, original) in undo_links {
@@ -1622,6 +1664,24 @@ pub mod operation_store {
                 "INSERT INTO operation_batch_notices(batch_id,notices_json) VALUES (?1,?2)",
                 params![batch.id, json(&notices)?],
             )?;
+        }
+        if manual_baseline {
+            let baseline = OperationBatch {
+                id: batch.id.clone(),
+                library_id: batch.library_id.clone(),
+                status: BatchStatus::Prepared,
+                operations: Vec::new(),
+            };
+            super::review_store::initialize(&tx, &baseline, "Original proposals")?;
+            super::review_store::record_manual(
+                &tx,
+                &batch.id,
+                &[],
+                &batch.operations,
+                "Tag summary changes",
+            )?;
+        } else {
+            super::review_store::initialize(&tx, batch, "Original proposals")?;
         }
         tx.commit()?;
         Ok(())
@@ -1695,6 +1755,11 @@ pub mod operation_store {
     }
 
     pub const MANUAL_REVIEW_PRODUCER: &str = "manual-review";
+    pub const AI_REVIEW_PRODUCER: &str = "ai-review";
+
+    pub fn is_review_producer(id: &str) -> bool {
+        matches!(id, MANUAL_REVIEW_PRODUCER | AI_REVIEW_PRODUCER)
+    }
 
     /// Insert or remove a manual edit at a position in a prepared batch.
     pub fn set_manual_review(
@@ -1715,35 +1780,45 @@ pub mod operation_store {
         edits: &[(usize, Operation)],
         insert: bool,
     ) -> Result<()> {
-        ensure_current_root(conn, &batch.id)?;
-        if batch.status != BatchStatus::Prepared || load(conn, &batch.id)?.as_ref() != Some(batch) {
-            return Err(DatabaseError::Invalid(
-                "manual edit changed; reopen review".into(),
-            ));
-        }
-        let mut operations = batch.operations.clone();
-        for position in 0..edits.len() {
-            let (index, operation) = &edits[if insert {
-                position
-            } else {
-                edits.len() - 1 - position
-            }];
-            write_manual_review(
+        review_savepoint(conn, || {
+            ensure_current_root(conn, &batch.id)?;
+            if batch.status != BatchStatus::Prepared
+                || load(conn, &batch.id)?.as_ref() != Some(batch)
+            {
+                return Err(DatabaseError::Invalid(
+                    "manual edit changed; reopen review".into(),
+                ));
+            }
+            let mut operations = batch.operations.clone();
+            for position in 0..edits.len() {
+                let (index, operation) = &edits[if insert {
+                    position
+                } else {
+                    edits.len() - 1 - position
+                }];
+                write_manual_review(
+                    conn,
+                    &batch.id,
+                    &batch.library_id,
+                    &operations,
+                    operation,
+                    *index,
+                    insert,
+                )?;
+                if insert {
+                    operations.insert(*index, operation.clone());
+                } else {
+                    operations.remove(*index);
+                }
+            }
+            super::review_store::record_manual(
                 conn,
                 &batch.id,
-                &batch.library_id,
+                &batch.operations,
                 &operations,
-                operation,
-                *index,
-                insert,
-            )?;
-            if insert {
-                operations.insert(*index, operation.clone());
-            } else {
-                operations.remove(*index);
-            }
-        }
-        Ok(())
+                "Edit review proposals",
+            )
+        })
     }
 
     fn write_manual_review(
@@ -1810,6 +1885,40 @@ pub mod operation_store {
         kind: tagwise_core::OperationKind,
         review: tagwise_core::ReviewStatus,
     ) -> Result<Operation> {
+        review_savepoint(conn, || {
+            let updated = save_review_row(conn, batch_id, original, kind, review)?;
+            super::review_store::record_manual(
+                conn,
+                batch_id,
+                std::slice::from_ref(original),
+                std::slice::from_ref(&updated),
+                "Edit review proposal",
+            )?;
+            Ok(updated)
+        })
+    }
+
+    fn review_savepoint<T>(conn: &Connection, action: impl FnOnce() -> Result<T>) -> Result<T> {
+        conn.execute_batch("SAVEPOINT record_review")?;
+        match action() {
+            Ok(value) => {
+                conn.execute_batch("RELEASE record_review")?;
+                Ok(value)
+            }
+            Err(error) => {
+                conn.execute_batch("ROLLBACK TO record_review; RELEASE record_review")?;
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) fn save_review_row(
+        conn: &Connection,
+        batch_id: &str,
+        original: &Operation,
+        kind: tagwise_core::OperationKind,
+        review: tagwise_core::ReviewStatus,
+    ) -> Result<Operation> {
         if original.execution != ExecutionStatus::Pending {
             return Err(DatabaseError::Invalid(
                 "operation is no longer pending".into(),
@@ -1861,11 +1970,22 @@ pub mod operation_store {
             &batch.id,
             order.iter().map(|&index| &batch.operations[index]),
         )?;
+        let after: Vec<_> = order
+            .iter()
+            .map(|&index| batch.operations[index].clone())
+            .collect();
+        super::review_store::record_manual(
+            &tx,
+            &batch.id,
+            &batch.operations,
+            &after,
+            "Reorder proposals",
+        )?;
         tx.commit()?;
         Ok(())
     }
 
-    fn move_review_operations_to_end<'a>(
+    pub(crate) fn move_review_operations_to_end<'a>(
         conn: &Connection,
         batch_id: &str,
         operations: impl IntoIterator<Item = &'a Operation>,
@@ -1889,8 +2009,23 @@ pub mod operation_store {
     /// Freeze the reviewed batch before any operation starts. Review writers
     /// and competing executors cannot change the confirmed selection afterward.
     pub fn claim_prepared(conn: &mut Connection, batch: &OperationBatch) -> Result<()> {
+        claim_reviewed(conn, batch, None)
+    }
+
+    pub fn claim_reviewed(
+        conn: &mut Connection,
+        batch: &OperationBatch,
+        reviewed: Option<super::review_store::Version>,
+    ) -> Result<()> {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         ensure_current_root(&tx, &batch.id)?;
+        if let Some(reviewed) = reviewed
+            && super::review_store::version(&tx, &batch.id)? != reviewed
+        {
+            return Err(DatabaseError::Invalid(
+                "review revision changed after confirmation".into(),
+            ));
+        }
         if batch.status != BatchStatus::Prepared
             || !batch
                 .operations
@@ -1914,6 +2049,10 @@ pub mod operation_store {
         if changed != 1 {
             return Err(DatabaseError::Invalid("library is not registered".into()));
         }
+        tx.execute(
+            "UPDATE review_sessions SET applied_revision=active_revision WHERE batch_id=?1",
+            [&batch.id],
+        )?;
         tx.commit()?;
         Ok(())
     }

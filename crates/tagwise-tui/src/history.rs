@@ -202,13 +202,28 @@ impl History {
         false
     }
 
+    pub fn archived_review(&mut self, conn: &Connection) -> Option<crate::review::Review> {
+        let id = self
+            .detail
+            .as_ref()
+            .map(|detail| detail.batch.id.as_str())
+            .or_else(|| self.selected_batch().map(|batch| batch.0.as_str()))?;
+        match crate::review::Review::open_archived(conn, self.library.clone(), id) {
+            Ok(review) => Some(review),
+            Err(error) => {
+                self.message = Some(error.to_string());
+                None
+            }
+        }
+    }
+
     pub fn shortcuts(&self) -> &'static str {
         if self.running() {
             "Rolling back…"
         } else if self.confirming() {
             "y OK  ·  n No"
         } else if self.detail.is_some() {
-            "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  u Undo operation  ·  U Undo batch  ·  PgUp/PgDn Details  ·  r Select source  ·  Esc/b Back  ·  q Quit"
+            "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  u Undo operation  ·  U Undo batch  ·  PgUp/PgDn Details  ·  r Select source  ·  F2 Review revisions  ·  Esc/b Back  ·  q Quit"
         } else {
             "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  Enter Open batch  ·  r Select source  ·  PgUp/PgDn Details  ·  Esc/b Overview  ·  q Quit"
         }

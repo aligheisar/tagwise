@@ -1,5 +1,7 @@
 //! Discovery, compilation, and execution of local Rust producers.
+mod ai;
 mod process;
+pub const AI_INSTRUCTIONS_ID: &str = ai::ID;
 mod registry;
 mod scaffold;
 pub use tagwise_plugin_protocol::ProducerMetadata;
@@ -47,10 +49,29 @@ pub enum Error {
     },
 }
 
+pub use ai::{PRESETS as AI_INSTRUCTION_PRESETS, estimate_folder_requests};
+
+type ProducerResponse = (ProducerOutput, String, Vec<String>);
+
 pub struct ProducerRun {
     pub batch: OperationBatch,
     pub diagnostics: Vec<Diagnostic>,
     pub stderr: String,
+    pub evidence: Vec<tagwise_core::ProposalEvidence>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct RunOptions<'a> {
+    cancel: Option<&'a tagwise_llm::Cancel>,
+    progress: Option<&'a dyn Fn(String)>,
+}
+
+impl RunOptions<'_> {
+    fn report(self, message: impl Into<String>) {
+        if let Some(progress) = self.progress {
+            progress(message.into());
+        }
+    }
 }
 
 enum Backend {
@@ -59,6 +80,7 @@ enum Backend {
         timeout: Duration,
     },
     Builtin(tagwise_builtins::Builtin),
+    Ai(ai::Instructions),
 }
 
 pub struct ProducerRunner {
@@ -113,19 +135,31 @@ impl ProducerRunner {
         &self,
         library: LibrarySnapshot,
         arguments: Arguments,
-    ) -> Result<(ProducerOutput, String), Error> {
+        options: RunOptions<'_>,
+    ) -> Result<ProducerResponse, Error> {
         let (executable, timeout) = match &self.backend {
             Backend::Process {
                 executable,
                 timeout,
             } => (executable, *timeout),
+            Backend::Ai(producer) => {
+                return producer
+                    .run_cancellable(
+                        library,
+                        arguments,
+                        options.cancel.cloned().unwrap_or_default(),
+                        |message| options.report(message),
+                    )
+                    .map(|result| (result.output, String::new(), result.reasons))
+                    .map_err(|error| Error::Producer(format!("{error:#}")));
+            }
             Backend::Builtin(builtin) => {
                 use tagwise_sdk::Producer;
                 let started = std::time::Instant::now();
                 let result = builtin.run(library, arguments);
                 tracing::info!(target: "tagwise::producer", producer = %self.metadata.id, duration_ms = started.elapsed().as_secs_f64() * 1000.0, success = result.is_ok(), "built-in producer finished");
                 return result
-                    .map(|output| (output, String::new()))
+                    .map(|output| (output, String::new(), Vec::new()))
                     .map_err(Error::Producer);
             }
         };
@@ -136,7 +170,7 @@ impl ProducerRunner {
         tracing::info!(target: "tagwise::producer", producer = %self.metadata.id, duration_ms = started.elapsed().as_secs_f64() * 1000.0, success = result.is_ok(), "producer process finished");
         let (response, stderr) = result?;
         match response {
-            Response::Output { output } => Ok((output, stderr)),
+            Response::Output { output } => Ok((output, stderr, Vec::new())),
             _ => Err(Error::UnexpectedResponse("metadata")),
         }
     }
@@ -207,6 +241,7 @@ impl ProducerRunner {
             batch_id,
             arguments,
             ProposalPreflight::VerifyContent,
+            RunOptions::default(),
         )
     }
 
@@ -217,6 +252,7 @@ impl ProducerRunner {
         batch_id: &str,
         arguments: Arguments,
         preflight: ProposalPreflight,
+        options: RunOptions<'_>,
     ) -> Result<ProducerRun, Error> {
         if batch_id.trim().is_empty() {
             return Err(Error::Proposal("batch ID is empty".into()));
@@ -238,7 +274,9 @@ impl ProducerRunner {
             .collect();
         let root = library.root.clone();
         let snapshot = snapshot(library, files.values().copied());
-        let (mut output, stderr) = self.request(snapshot, arguments)?;
+        options.report(format!("Running {}", self.metadata.title));
+        let (mut output, stderr, reasons) = self.request(snapshot, arguments, options)?;
+        options.report(format!("Validating {} proposals", output.proposals.len()));
         self.filter_organizer_conflicts(&root, &mut output, |id| {
             files.get(id).map(|file| file.path.as_str())
         });
@@ -319,8 +357,18 @@ impl ProducerRunner {
         batch
             .validate()
             .map_err(|error| Error::Proposal(error.into()))?;
+        let evidence = batch
+            .operations
+            .iter()
+            .zip(reasons)
+            .map(|(op, reason)| tagwise_core::ProposalEvidence {
+                operation_id: op.id.clone(),
+                reason,
+            })
+            .collect();
         Ok(ProducerRun {
             batch,
+            evidence,
             diagnostics: output.diagnostics,
             stderr,
         })

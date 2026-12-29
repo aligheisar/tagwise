@@ -48,6 +48,15 @@ fn run_terminal_steps(
     folder: Option<&std::path::Path>,
     steps: &[(&str, &[u8])],
 ) -> Vec<u8> {
+    run_terminal_steps_with_timeout(data, folder, steps, Duration::from_secs(10))
+}
+
+fn run_terminal_steps_with_timeout(
+    data: &std::path::Path,
+    folder: Option<&std::path::Path>,
+    steps: &[(&str, &[u8])],
+    timeout: Duration,
+) -> Vec<u8> {
     let mut master = -1;
     let mut slave = -1;
     let size = libc::winsize {
@@ -87,7 +96,7 @@ fn run_terminal_steps(
         .env("TAGWISE_BUILTIN_PLUGIN_DIRS", builtins)
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + timeout;
     let mut output = Vec::new();
     let mut stage_start = 0;
     for &(marker, key) in steps {
@@ -118,7 +127,7 @@ fn run_terminal_steps(
             }
             if let Some(status) = child.try_wait().unwrap() {
                 panic!(
-                    "application exited before drawing: {status}; {:?}",
+                    "application exited before drawing {marker:?}: {status}; {:?}",
                     String::from_utf8_lossy(&output)
                 );
             }
@@ -627,7 +636,10 @@ fn main() {{
         run_from_overview(
             data.path(),
             &root,
-            &[("\x1b[?25l", b"\r,"), ("Default batch item state", b"G\rq")],
+            &[
+                ("\x1b[?25l", b"\r,"),
+                ("Default batch item state", b"Gk\rq"),
+            ],
         );
         run_from_overview(
             data.path(),
@@ -1013,4 +1025,202 @@ fn renames_and_deletes_custom_producer_templates() {
         )
         .unwrap();
     assert_eq!(count, 0);
+}
+
+#[test]
+#[ignore = "requires a running local Ollama daemon and an installed chat model"]
+fn local_ai_produces_reviews_branches_and_applies() {
+    use tagwise_core::{BatchStatus, ReviewStatus};
+    use tagwise_database::{
+        LibraryService, indexed_files_for_tags, operation_store, review_store, synchronize,
+    };
+    let model = std::env::var("TAGWISE_OLLAMA_MODEL").expect("set TAGWISE_OLLAMA_MODEL");
+    let endpoint = std::env::var("TAGWISE_OLLAMA_ENDPOINT")
+        .unwrap_or_else(|_| tagwise_llm::Config::default().endpoint);
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path().join("Music");
+    std::fs::create_dir(&root).unwrap();
+    let audio = include_bytes!("../../tagwise-metadata/tests/fixtures/silence.mp3");
+    let file = root.join("first.mp3");
+    std::fs::write(&file, audio).unwrap();
+    let db = data.path().join("tagwise.sqlite3");
+    let mut conn = tagwise_database::open(&db).unwrap();
+    LibraryService::new(&mut conn)
+        .register("music", "Music", &root, "now")
+        .unwrap();
+    LibraryService::new(&mut conn).select("music").unwrap();
+    synchronize(&mut conn, "music", &tagwise_metadata::LoftyMetadata, |_| {}).unwrap();
+    tagwise_review::save_config(
+        &conn,
+        &tagwise_llm::Config {
+            enabled: true,
+            endpoint,
+            model,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO producers(id,name,version) VALUES('ai-instructions','AI Instructions','1')",
+        [],
+    )
+    .unwrap();
+    conn.execute("INSERT INTO producer_arguments(producer_id,name,value_json) VALUES('ai-instructions','instruction',?1)",
+        [serde_json::json!({"type":"string","value":"Use files mode. For every supplied file propose setting its title tag to Local Review Test. This requested title is authoritative. Do not propose any other changes."}).to_string()]).unwrap();
+    drop(conn);
+    let run = Command::new(env!("CARGO_BIN_EXE_tagwise"))
+        .args(["run-producer", "ai-instructions", "music", "live"])
+        .env("TAGWISE_DATA_DIR", data.path())
+        .env("TAGWISE_CONFIG_DIR", data.path().join("config"))
+        .env("TAGWISE_PLUGIN_DIR", data.path().join("plugins"))
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let conn = tagwise_database::open(&db).unwrap();
+    let batch = operation_store::load(&conn, "live").unwrap().unwrap();
+    assert_eq!(batch.operations.len(), 1, "{batch:?}");
+    assert_eq!(batch.operations[0].review, ReviewStatus::Pending);
+    assert_eq!(std::fs::read(&file).unwrap(), audio);
+    eprintln!("Live producer generated one pending proposal without writing the fixture");
+    drop(conn);
+
+    run_terminal_steps_with_timeout(
+        data.path(),
+        None,
+        &[
+            ("\x1b[?25l", b"3"),
+            ("ai-instructions", b"\x1bOR"),
+            (
+                "PgUp/PgDn Conversation",
+                b"Accept the only pending title proposal using the review tool, then summarize.\r",
+            ),
+            ("changed proposals", b"\tq"),
+        ],
+        Duration::from_secs(195),
+    );
+
+    let conn = tagwise_database::open(&db).unwrap();
+    let batch = operation_store::load(&conn, "live").unwrap().unwrap();
+    assert_eq!(batch.operations[0].review, ReviewStatus::Accepted);
+    let version = review_store::version(&conn, "live").unwrap();
+    assert_eq!(version.revision, 1);
+    assert!(version.turn.is_some());
+    eprintln!("Live assistant accepted the proposal and persisted revision 1");
+    assert_eq!(std::fs::read(&file).unwrap(), audio);
+    drop(conn);
+
+    run_terminal_steps(
+        data.path(),
+        None,
+        &[
+            ("\x1b[?25l", b"3"),
+            ("ai-instructions", b"\x1bOQ"),
+            ("Original proposals", b"\x1b[H\r"),
+            ("Pending", b"\r\x1bOR"),
+            ("Accepted", b"\x1bOQ"),
+            ("Original proposals", b"\x1b[Hc"),
+            ("Pending", b"A\r"),
+            ("Confirm apply", b"\r"),
+            ("Scan complete", b"q"),
+        ],
+    );
+
+    let conn = tagwise_database::open(&db).unwrap();
+    let batch = operation_store::load(&conn, "live").unwrap().unwrap();
+    assert_eq!(batch.status, BatchStatus::Applied);
+    assert_eq!(review_store::version(&conn, "live").unwrap().revision, 2);
+    assert_eq!(
+        review_store::revisions(&conn, "live").unwrap()[2].parent,
+        Some(0)
+    );
+    let files = indexed_files_for_tags(&conn, "music").unwrap();
+    assert_eq!(files[0].metadata.tags["title"], ["Local Review Test"]);
+    assert_ne!(std::fs::read(&file).unwrap(), audio);
+}
+
+fn ai_settings_fixture(data: &std::path::Path) -> rusqlite::Connection {
+    let root = data.join("Music");
+    std::fs::create_dir(&root).unwrap();
+    let mut conn = tagwise_database::open(data.join("tagwise.sqlite3")).unwrap();
+    tagwise_database::LibraryService::new(&mut conn)
+        .register("music", "Music", &root, "now")
+        .unwrap();
+    conn
+}
+
+#[test]
+fn edits_local_ai_settings_without_a_daemon() {
+    let data = tempfile::tempdir().unwrap();
+    drop(ai_settings_fixture(data.path()));
+    let output = run_terminal_steps(
+        data.path(),
+        None,
+        &[
+            ("\x1b[?25l", b","),
+            ("AI", b"G\r"),
+            ("Enable AI", b"\rjj\r\x1b[3~http://127.0.0.1:11435\r"),
+            ("11435", b"q"),
+        ],
+    );
+    let screen = String::from_utf8_lossy(&output);
+    assert!(screen.contains("Ollama address"), "{screen}");
+    let conn = tagwise_database::open(data.path().join("tagwise.sqlite3")).unwrap();
+    let config = tagwise_review::load_config(&conn).unwrap();
+    assert!(config.enabled);
+    assert_eq!(config.endpoint, "http://127.0.0.1:11435");
+    assert_eq!(
+        config.generation_tokens,
+        tagwise_llm::Config::default().generation_tokens
+    );
+}
+
+#[test]
+#[ignore = "requires a running local Ollama daemon and an installed model"]
+fn selects_an_installed_ollama_model_in_settings() {
+    let data = tempfile::tempdir().unwrap();
+    let model = std::env::var("TAGWISE_OLLAMA_MODEL").expect("set TAGWISE_OLLAMA_MODEL");
+    let endpoint = std::env::var("TAGWISE_OLLAMA_ENDPOINT")
+        .unwrap_or_else(|_| tagwise_llm::Config::default().endpoint);
+    use tagwise_llm::Provider;
+    let provider = tagwise_llm::Ollama::new(&endpoint).unwrap();
+    let mut models = provider
+        .models(&tagwise_llm::Config::default().control(Default::default()))
+        .unwrap();
+    models.sort_by(|a, b| a.name.cmp(&b.name));
+    models.dedup_by(|a, b| a.name == b.name);
+    let cursor = models
+        .iter()
+        .position(|item| item.name == model)
+        .expect("installed model");
+    let mut keys = vec![b'j'; cursor];
+    keys.push(b'\r');
+    let conn = ai_settings_fixture(data.path());
+    tagwise_review::save_config(
+        &conn,
+        &tagwise_llm::Config {
+            endpoint,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    drop(conn);
+    run_terminal_steps(
+        data.path(),
+        None,
+        &[
+            ("\x1b[?25l", b","),
+            ("AI", b"G\r"),
+            ("Enable AI", b"\rjjj\r"),
+            (&model, &keys),
+            ("Test connection", b"q"),
+        ],
+    );
+    let conn = tagwise_database::open(data.path().join("tagwise.sqlite3")).unwrap();
+    let config = tagwise_review::load_config(&conn).unwrap();
+    assert!(config.enabled);
+    assert_eq!(config.model, model);
 }

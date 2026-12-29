@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+tagwise-llm = { path = "../tagwise-llm" }
 tagwise-builtins = { path = "../tagwise-builtins" }
 tagwise-sdk = { path = "../tagwise-sdk" }
 rayon.workspace = true

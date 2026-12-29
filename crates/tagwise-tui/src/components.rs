@@ -368,6 +368,33 @@ impl<T: Clone + PartialEq> MultiSelect<T> {
         }
     }
 
+    pub fn single(choices: &[T], selected: Option<&T>) -> Self {
+        Self {
+            cursor: choices
+                .iter()
+                .position(|choice| Some(choice) == selected)
+                .unwrap_or_default(),
+            selected: selected.cloned().into_iter().collect(),
+        }
+    }
+
+    pub fn single_key(&mut self, key: KeyCode, choices: &[T]) -> Edit<T> {
+        if let Some(cursor) = list::navigate(self.cursor, key, choices.len()) {
+            self.cursor = cursor;
+        } else {
+            match key {
+                KeyCode::Esc => return Edit::Cancel,
+                KeyCode::Enter | KeyCode::Char(' ') => {
+                    if let Some(choice) = choices.get(self.cursor) {
+                        return Edit::Confirm(choice.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        Edit::Pending
+    }
+
     pub fn key(&mut self, key: KeyCode, choices: &[T]) -> Edit<&[T]> {
         if let Some(cursor) = list::navigate(self.cursor, key, choices.len()) {
             self.cursor = cursor;

@@ -199,3 +199,17 @@ The SDK depends on two TagWise crates. Package and verify them together with
 `cargo publish --locked --dry-run -p tagwise-core -p tagwise-plugin-protocol -p tagwise-sdk`.
 The [release workflow](releasing.md) publishes the three crates before the
 matching Tagwise binary becomes available on GitHub.
+
+
+## AI providers in Rust producers
+
+Custom producers can use the workspace's [tagwise-llm](../crates/tagwise-llm)
+crate as a Cargo path dependency. Implement the existing `Producer` trait,
+and configure either `tagwise_llm::Ollama` with a loopback address or
+`tagwise_llm::OpenAi` with an OpenAI-compatible base URL and its API key, if
+required. Select a model and use a bounded `Request`. The chosen provider
+receives the context included in that request. Validate the structured
+response and return existing `ProducerOutput` proposals. The host still
+validates those proposals and the user still controls application. Custom
+executables supply their own model configuration and must fit within the
+host's invocation deadline.

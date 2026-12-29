@@ -7,7 +7,7 @@ use std::{
 use anyhow::Result;
 use ratatui::text::{Line, Text};
 use tagwise_core::{BatchStatus, ExecutionStatus, OperationBatch, ReviewStatus};
-use tagwise_operations::{ApplyEvent, execute_prepared_batch_tuned};
+use tagwise_operations::{ApplyEvent, execute_reviewed_batch};
 
 #[derive(Default)]
 struct Progress {
@@ -50,6 +50,7 @@ impl Progress {
 
 pub struct Apply {
     batch: Option<OperationBatch>,
+    reviewed: Option<tagwise_database::review_store::Version>,
     batch_id: String,
     library: String,
     summary: Option<String>,
@@ -61,7 +62,11 @@ pub struct Apply {
 }
 
 impl Apply {
-    pub fn new(batch: OperationBatch, summary: Option<String>) -> Self {
+    pub fn new(
+        batch: OperationBatch,
+        summary: Option<String>,
+        reviewed: Option<tagwise_database::review_store::Version>,
+    ) -> Self {
         Self {
             batch_id: batch.id.clone(),
             library: batch.library_id.clone(),
@@ -72,6 +77,7 @@ impl Apply {
                 .filter(|op| op.review == ReviewStatus::Accepted)
                 .count(),
             batch: Some(batch),
+            reviewed,
             progress: Arc::default(),
             worker: None,
             result: None,
@@ -91,6 +97,7 @@ impl Apply {
             return;
         };
         let progress = Arc::clone(&self.progress);
+        let reviewed = self.reviewed;
         match thread::Builder::new()
             .name("tagwise-apply".into())
             .spawn(move || {
@@ -105,12 +112,13 @@ impl Apply {
                     let concurrency =
                         crate::settings::read_limit("TAGWISE_TAG_WRITE_CONCURRENCY", 8, 256)?;
                     tracing::info!(batch = %batch.id, batch_size, concurrency, "apply started");
-                    execute_prepared_batch_tuned(
+                    execute_reviewed_batch(
                         &mut conn,
                         &mut batch,
                         &timestamp,
                         batch_size,
                         concurrency,
+                        reviewed,
                         |event| {
                             progress.lock().unwrap().record(event);
                         },

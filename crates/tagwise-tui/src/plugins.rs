@@ -109,6 +109,7 @@ pub(crate) fn producer_notices(
             Some(placement) => BatchNotice::Placement(placement.clone()),
             None => BatchNotice::Message(diagnostic.message.clone()),
         })
+        .chain(run.evidence.iter().cloned().map(BatchNotice::Evidence))
         .chain((!run.stderr.is_empty()).then(|| BatchNotice::Message(run.stderr.clone())))
         .collect()
 }

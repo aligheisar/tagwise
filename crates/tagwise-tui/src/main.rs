@@ -1,4 +1,5 @@
 mod apply;
+mod assistant;
 mod components;
 mod history;
 mod list;
@@ -118,6 +119,9 @@ fn run() -> Result<()> {
             if let Some(review) = &mut review {
                 review.update(&plugins.conn);
             }
+            if let Some(screen) = &mut settings {
+                screen.update();
+            }
             if let Some(producers) = &mut producers {
                 producers.update(&plugins);
             }
@@ -198,11 +202,21 @@ fn run() -> Result<()> {
             let key = match event::read()? {
                 Event::Key(key) => key,
                 // Without mouse capture, terminals can emit several arrow keys per wheel tick.
-                Event::Mouse(MouseEvent {
-                    kind: kind @ (MouseEventKind::ScrollUp | MouseEventKind::ScrollDown),
-                    modifiers,
-                    ..
-                }) => {
+                Event::Mouse(
+                    mouse @ MouseEvent {
+                        kind: kind @ (MouseEventKind::ScrollUp | MouseEventKind::ScrollDown),
+                        modifiers,
+                        ..
+                    },
+                ) => {
+                    if help.is_none()
+                        && search.is_none()
+                        && let Some(chat) =
+                            review.as_ref().and_then(review::Review::assistant_panel)
+                        && chat.mouse_scroll(mouse)
+                    {
+                        continue;
+                    }
                     let code = if kind == MouseEventKind::ScrollUp {
                         KeyCode::Up
                     } else {
@@ -236,7 +250,18 @@ fn run() -> Result<()> {
                 }
                 continue;
             }
-            let (typing, remove) = if settings.is_some() || history.is_some() || apply.is_some() {
+            if settings.is_none()
+                && apply.is_none()
+                && history.is_none()
+                && let Some(screen) = &mut review
+                && screen.question_panel().is_some()
+            {
+                screen.assistant_key(key, &mut plugins.conn, &plugins.database);
+                continue;
+            }
+            let (typing, remove) = if let Some(screen) = &settings {
+                (screen.typing(), false)
+            } else if history.is_some() || apply.is_some() {
                 (false, false)
             } else if let Some(screen) = &review {
                 (screen.typing(), screen.can_remove_row())
@@ -283,7 +308,19 @@ fn run() -> Result<()> {
                     }
                 } else if let Some(screen) = producers.as_mut().filter(|screen| screen.confirming())
                 {
-                    screen.edit(code, &mut plugins);
+                    if screen.has_run_preview() {
+                        if let Some(run) = screen.resolve_run_preview(code == KeyCode::Enter) {
+                            review = Some(review::Review::generate(
+                                plugins.database.clone(),
+                                run.library,
+                                run.registry,
+                                run.steps,
+                                preferences.initial_review,
+                            ));
+                        }
+                    } else {
+                        screen.edit(code, &mut plugins);
+                    }
                 } else {
                     welcome.key(code, &mut plugins.conn);
                 }
@@ -351,7 +388,8 @@ fn run() -> Result<()> {
             };
             let key = crossterm::event::KeyEvent { code, ..key };
             // Global navigation is available while browsing.
-            let can_navigate = !welcome.editing()
+            let can_navigate = !typing
+                && !welcome.editing()
                 && !review.as_ref().is_some_and(|s| s.editing() || s.running())
                 && !producers
                     .as_ref()
@@ -423,6 +461,15 @@ fn run() -> Result<()> {
                 continue;
             }
             if let Some(screen) = &mut settings {
+                if screen.ai_key(key, &plugins.conn) {
+                    if screen.take_ai_changed() {
+                        cached_producers = None;
+                        if let Some(producers) = &mut producers {
+                            producers.refresh(&plugins);
+                        }
+                    }
+                    continue;
+                }
                 match key.code {
                     KeyCode::Char('q') => break,
                     KeyCode::Esc => settings = None,
@@ -445,6 +492,13 @@ fn run() -> Result<()> {
             } else if let Some(screen) = &mut history {
                 if key.code == KeyCode::Char('q') && !screen.running() {
                     break;
+                }
+                if key.code == KeyCode::F(2) && !screen.running() {
+                    if let Some(archived) = screen.archived_review(&plugins.conn) {
+                        review = Some(archived);
+                        history = None;
+                    }
+                    continue;
                 }
                 if screen.key(key.code, &plugins.conn, &plugins.database) {
                     history = None;
@@ -483,7 +537,13 @@ fn run() -> Result<()> {
                     }
                 }
             } else if let Some(screen) = &mut review {
+                if screen.running() && key.code == KeyCode::F(4) {
+                    screen.cancel_generation();
+                }
                 if !screen.running() {
+                    if screen.assistant_key(key, &mut plugins.conn, &plugins.database) {
+                        continue;
+                    }
                     match key.code {
                         KeyCode::Char('q') if !screen.typing() => break,
                         KeyCode::Enter
@@ -492,11 +552,22 @@ fn run() -> Result<()> {
                             components::Autocomplete::navigation_key(key, screen.typing()),
                             &mut plugins.conn,
                         ),
-                        KeyCode::Esc | KeyCode::Char('b') => review = None,
+                        KeyCode::Esc | KeyCode::Char('b') => {
+                            if screen.archived() {
+                                history = welcome.active_library().map(|library| {
+                                    history::History::open(
+                                        &plugins.conn,
+                                        library.id.clone(),
+                                        preferences.history_layout,
+                                    )
+                                });
+                            }
+                            review = None;
+                        }
                         KeyCode::Enter if key.kind == KeyEventKind::Press => {
-                            apply = screen
-                                .batch_to_apply()
-                                .map(|batch| apply::Apply::new(batch, screen.apply_summary()));
+                            apply = screen.batch_to_apply().map(|batch| {
+                                apply::Apply::new(batch, screen.apply_summary(), screen.version())
+                            });
                         }
                         _ => screen.key(key.code, &mut plugins.conn),
                     }
@@ -511,13 +582,24 @@ fn run() -> Result<()> {
                         KeyCode::Delete => screen.remove_step(),
                         KeyCode::Char('x' | 'X') => {
                             if let Some(library) = welcome.active_library() {
-                                match screen.proposal_source(key.code == KeyCode::Char('X')) {
-                                    Ok(Some((registry, steps))) => {
-                                        review = Some(review::Review::generate(
-                                            plugins.database.clone(),
-                                            library.id.clone(),
+                                let source = screen
+                                    .proposal_source(key.code == KeyCode::Char('X'))
+                                    .and_then(|proposal| match proposal {
+                                        Some((registry, steps)) => screen.preview_run(
+                                            &plugins.conn,
+                                            &library.id,
                                             registry,
                                             steps,
+                                        ),
+                                        None => Ok(None),
+                                    });
+                                match source {
+                                    Ok(Some(run)) => {
+                                        review = Some(review::Review::generate(
+                                            plugins.database.clone(),
+                                            run.library,
+                                            run.registry,
+                                            run.steps,
                                             preferences.initial_review,
                                         ));
                                     }
