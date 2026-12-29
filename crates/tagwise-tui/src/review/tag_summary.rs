@@ -908,27 +908,26 @@ impl TagSummary {
                     row.get(0)
                 })?;
             let mut batches = operation_store::prepared_batches(conn, &review.library)?;
-            operation_store::prepare(conn, &batch, &created_at)?;
+            operation_store::prepare_manual(conn, &batch, &created_at)?;
             batches.insert(0, batch.id.clone());
             review.batches = batches;
             review.batch = Some(batch);
+            review.refresh_version(conn)?;
         } else if let Some(batch) = existing {
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            operation_store::set_manual_review_many(&tx, batch, &edits, true)?;
-            tx.commit()?;
-            review
-                .batch
-                .as_mut()
-                .unwrap()
-                .operations
-                .extend(edits.iter().map(|(_, op)| op.clone()));
+            let mut after = batch.clone();
+            after.operations.extend(edits.into_iter().map(|(_, op)| op));
+            review.version = Some(tagwise_database::review_store::commit(
+                conn,
+                batch,
+                review
+                    .version
+                    .ok_or_else(|| anyhow!("review is unavailable"))?,
+                &after,
+                "Tag summary changes",
+                None,
+            )?);
+            review.batch = Some(after);
         }
-        let batch = review.batch.as_ref().unwrap();
-        review
-            .undo
-            .entry(batch.id.clone())
-            .or_default()
-            .record(Vec::new(), edits);
         review.refresh_rows();
         Ok(())
     }

@@ -446,6 +446,13 @@ impl MetadataStore for LoftyMetadata {
     }
 }
 
+/// Check individual tag values. Callers handle field removal separately.
+pub fn valid_tag_values(values: &[String]) -> bool {
+    values
+        .iter()
+        .all(|value| !value.is_empty() && !value.contains('\0'))
+}
+
 impl LoftyMetadata {
     pub fn write_copy_restoring_footer(
         &self,
@@ -459,8 +466,7 @@ impl LoftyMetadata {
         for operation in &edit.tags {
             let name = match operation {
                 TagEdit::Set { field, values } => {
-                    if values.is_empty() || values.iter().any(|v| v.is_empty() || v.contains('\0'))
-                    {
+                    if values.is_empty() || !valid_tag_values(values) {
                         return Err(MetadataError::InvalidEdit(format!(
                             "{field}: values must be nonempty and contain no NUL"
                         )));

@@ -137,6 +137,70 @@ and is saved for your next session. Press `d` to restore defaults or `Esc` to go
 The Rust TUI writes its log to
 `${XDG_CACHE_HOME:-~/.cache}/tagwise/logs/tagwise.log`.
 
+## AI and review revisions
+
+Review saves an immutable starting revision and records subsequent edits and
+decisions. Press `F2` in Review to browse revisions. Use `Enter` to inspect one,
+`c` to continue from it, or `s` to resume it with its saved conversation.
+Continuing from an earlier revision preserves later revisions. Use `u` and
+`R` to move to the parent or redo a change. The revision picker opens when
+there is more than one redo choice. In History, `F2` opens saved review
+revisions for an applied batch in read-only mode.
+
+AI is off by default. Open Settings with `,`, select **AI**, and turn on
+**Enable AI**. Choose a **Provider**:
+
+- **Ollama** connects to an Ollama server on the same machine. Start Ollama
+  with a chat model installed. The default **Ollama address** is
+  `http://127.0.0.1:11434`.
+- **OpenAI-compatible** connects to a hosted or self-hosted service that
+  supports Chat Completions with JSON mode. Enter the **API base URL** (for
+  example `https://api.openai.com/v1`), then the **API key** if the service
+  requires one. Changing the URL clears the saved key. Remote endpoints use
+  HTTPS, and loopback endpoints can use HTTP.
+
+Use **Test connection** or press `t` to check the server. Select a model in
+the **Model** row, use `/` to search the list, or press `m` to enter a model
+ID directly. Context tokens, generation tokens, timeout, and the maximum
+number of model calls are configurable in the same section.
+
+The configured provider receives prompts and the review or library context
+needed for each request. When you select a hosted endpoint, that data is sent
+to the service. The API key is masked in Settings and saved in the local
+SQLite database.
+
+In Review, press `F3` to open the assistant, `Enter` to send an
+instruction, `Tab` to return focus to Review, and `F4` to cancel an active
+turn while the assistant has focus. Each successful turn commits its review
+changes together. If the review changes during the turn, reopen or resubmit
+against the current state. Applying the batch still uses the normal review
+confirmation. Conversation text is stored in the local TagWise database.
+
+When the assistant needs clarification, the open chat displays a question
+dialog. Choose an option or type an answer. Yes/no questions accept `y` or
+`n`. Press `Esc` to dismiss a question and use `/question` to reopen it.
+
+You can ask the assistant to group artist or album edits, compare related
+tracks, preview a bulk decision, inspect a folder split, or explain a saved
+revision. Ask it to flag proposals that need a decision. It focuses the first
+flagged proposal in Review, and `/next` cycles through the current queue.
+
+The **AI Instructions** producer appears in Producers when AI is enabled.
+Add the step and enter an instruction or choose a preset to fill in editable
+starting text. Press `x` to run the pipeline or `X` to run the selected step.
+The AI run preview shows indexed scope, provider, possible evidence, and a
+track-page request estimate before model requests begin. The planner can
+choose grouped exact-value mappings, related-track pages, or, when allowed,
+directory summaries. Enable `whole_directories` and run the step individually
+with `X` for whole-directory proposals.
+
+The proposal inspector shows producer evidence when available. Producer
+notices summarize explicitly skipped ambiguous items and pages outside the
+request budget. Proposals start in the configured **Default batch item state**.
+
+
+The [AI integration design](docs/ai-integration-design.md) describes the architecture.
+
 ## Configuration
 
 | Variable | Default | Description |
@@ -157,6 +221,15 @@ to build the Rust index.
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
+```
+
+With Ollama running, you can also run the terminal end-to-end test against an
+installed chat model. It generates proposals, reviews them, branches from
+the baseline, and applies an approved change to a temporary audio fixture.
+
+```bash
+TAGWISE_OLLAMA_MODEL=ornith:9b cargo test --locked -p tagwise-tui \
+  --test terminal_e2e local_ai_produces_reviews_branches_and_applies -- --ignored
 ```
 
 See the [metadata documentation](docs/metadata.md) for supported formats

@@ -244,6 +244,7 @@ impl Registry {
                 batch_id,
                 config.arguments,
                 preflight,
+                crate::RunOptions::default(),
             )?);
         }
         Ok(self
@@ -258,6 +259,58 @@ impl Registry {
         library_id: &str,
         batch_id: &str,
     ) -> Result<ProducerRun> {
+        self.run_steps_cancellable(conn, steps, library_id, batch_id, None)
+    }
+
+    pub fn run_steps_cancellable(
+        &self,
+        conn: &mut Connection,
+        steps: &[ProducerStep],
+        library_id: &str,
+        batch_id: &str,
+        cancel: Option<&tagwise_llm::Cancel>,
+    ) -> Result<ProducerRun> {
+        self.run_steps_with_options(
+            conn,
+            steps,
+            library_id,
+            batch_id,
+            crate::RunOptions {
+                cancel,
+                progress: None,
+            },
+        )
+    }
+
+    pub fn run_steps_with_progress(
+        &self,
+        conn: &mut Connection,
+        steps: &[ProducerStep],
+        library_id: &str,
+        batch_id: &str,
+        cancel: &tagwise_llm::Cancel,
+        progress: impl Fn(String),
+    ) -> Result<ProducerRun> {
+        self.run_steps_with_options(
+            conn,
+            steps,
+            library_id,
+            batch_id,
+            crate::RunOptions {
+                cancel: Some(cancel),
+                progress: Some(&progress),
+            },
+        )
+    }
+
+    fn run_steps_with_options(
+        &self,
+        conn: &mut Connection,
+        steps: &[ProducerStep],
+        library_id: &str,
+        batch_id: &str,
+        options: crate::RunOptions<'_>,
+    ) -> Result<ProducerRun> {
         let preflight = ProposalPreflight::CheckFileAttributes;
         if let [step] = steps {
             return Ok(self.get(&step.producer_id)?.run_with_preflight(
@@ -266,6 +319,7 @@ impl Registry {
                 batch_id,
                 step.arguments.clone(),
                 preflight,
+                options,
             )?);
         }
         let producers = steps
@@ -279,7 +333,14 @@ impl Registry {
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(self
-            .project(conn, producers, library_id, Some(batch_id), preflight)?
+            .project(
+                conn,
+                producers,
+                library_id,
+                Some(batch_id),
+                preflight,
+                options,
+            )?
             .1)
     }
 
@@ -313,7 +374,14 @@ impl Registry {
                 Ok((producer, args))
             })
             .collect::<Result<Vec<_>>>()?;
-        self.project(conn, producers, library_id, batch_id, preflight)
+        self.project(
+            conn,
+            producers,
+            library_id,
+            batch_id,
+            preflight,
+            crate::RunOptions::default(),
+        )
     }
 
     fn project(
@@ -323,6 +391,7 @@ impl Registry {
         library_id: &str,
         batch_id: Option<&str>,
         preflight: ProposalPreflight,
+        options: crate::RunOptions<'_>,
     ) -> Result<(LibrarySnapshot, ProducerRun)> {
         let library = tagwise_database::LibraryService::new(conn)
             .get(library_id)?
@@ -356,12 +425,31 @@ impl Registry {
             },
             diagnostics: Vec::new(),
             stderr: String::new(),
+            evidence: Vec::new(),
         };
         for (producer, args) in producers {
+            anyhow::ensure!(
+                !options.cancel.is_some_and(tagwise_llm::Cancel::cancelled),
+                "proposal generation cancelled"
+            );
             let metadata = producer.metadata();
-            let (mut output, stderr) = producer
-                .request(projection.clone(), args)
+            anyhow::ensure!(
+                metadata.id != crate::ai::ID
+                    || !matches!(
+                        args.get("whole_directories"),
+                        Some(tagwise_core::ArgumentValue::Boolean(true))
+                    ),
+                "Run AI Instructions with whole directories individually using X"
+            );
+            options.report(format!("Running {}", metadata.title));
+            let (mut output, stderr, reasons) = producer
+                .request(projection.clone(), args, options)
                 .map_err(|error| anyhow!("{}: {error}", metadata.title))?;
+            options.report(format!(
+                "Validating {} proposals from {}",
+                output.proposals.len(),
+                metadata.title
+            ));
             producer.filter_organizer_conflicts(&root, &mut output, |id| {
                 positions
                     .get(id)
@@ -374,7 +462,7 @@ impl Registry {
             }
             let mut input_tags = HashMap::new();
             let mut validations = Vec::new();
-            for proposal in output.proposals {
+            for (proposal_index, proposal) in output.proposals.into_iter().enumerate() {
                 let ProposalTarget::File { id } = proposal.target else {
                     return Err(anyhow!(
                         "{}: run directory proposals individually with X",
@@ -480,6 +568,12 @@ impl Registry {
                         "{batch_id}:{}",
                         run.batch.operations.len() + validations.len()
                     );
+                    if let Some(reason) = reasons.get(proposal_index) {
+                        run.evidence.push(tagwise_core::ProposalEvidence {
+                            operation_id: operation_id.clone(),
+                            reason: reason.clone(),
+                        });
+                    }
                     validations.push((indexed[id.as_str()], operation_id, kind.clone(), vacated));
                 }
                 let file = &mut projection.files[index];
@@ -606,6 +700,12 @@ impl ProducerManager {
             }
         }
         if bundled {
+            if let Err(error) = register_ai(conn, &mut registry) {
+                registry.diagnostics.push(PluginDiagnostic {
+                    path: PathBuf::from(crate::ai::ID),
+                    message: error.to_string(),
+                });
+            }
             use tagwise_builtins::Builtin::*;
             for builtin in [
                 SplitArtistTags,
@@ -762,6 +862,37 @@ struct CargoPackage {
 struct CargoTarget {
     name: String,
     kind: Vec<String>,
+}
+
+fn register_ai(conn: &Connection, registry: &mut Registry) -> Result<()> {
+    use rusqlite::OptionalExtension;
+    use tagwise_sdk::Producer;
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM settings WHERE key=?1",
+            [tagwise_llm::SETTINGS_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(value) = value else {
+        return Ok(());
+    };
+    let config: tagwise_llm::Config = serde_json::from_str(&value)?;
+    if config.enabled && !registry.producers.contains_key(crate::ai::ID) {
+        config.validate()?;
+        let provider = config.build_provider()?;
+        let instructions = crate::ai::Instructions { config, provider };
+        register(
+            conn,
+            registry,
+            ProducerRunner {
+                metadata: instructions.metadata(),
+                backend: crate::Backend::Ai(instructions),
+            },
+            None,
+        )?;
+    }
+    Ok(())
 }
 
 fn register(

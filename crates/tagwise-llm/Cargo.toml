@@ -1,0 +1,13 @@
+[package]
+name = "tagwise-llm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Bounded LLM client for TagWise and its Rust producers"
+
+[dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+tokio = { version = "1", features = ["rt", "net", "time", "macros"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror.workspace = true

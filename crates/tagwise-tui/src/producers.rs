@@ -21,8 +21,17 @@ use crate::{
     undo::{Direction, Undo},
 };
 
+pub struct PendingRun {
+    pub library: String,
+    pub registry: Arc<Registry>,
+    pub steps: Vec<ProducerStep>,
+    detail: String,
+    estimated_scope: String,
+}
+
 pub struct Producers {
     config: Option<Config>,
+    pending_run: Option<PendingRun>,
     removing: Option<String>,
     creation: Option<Config>,
     creating: Option<JoinHandle<Result<()>>>,
@@ -62,6 +71,7 @@ impl Producers {
         };
         Self {
             config: None,
+            pending_run: None,
             removing: None,
             creation: None,
             creating: None,
@@ -81,7 +91,8 @@ impl Producers {
     }
 
     pub fn editing(&self) -> bool {
-        self.config.is_some()
+        self.pending_run.is_some()
+            || self.config.is_some()
             || self.creation.is_some()
             || self.removing.is_some()
             || self.picker.is_some()
@@ -89,7 +100,7 @@ impl Producers {
     }
 
     pub fn confirming(&self) -> bool {
-        self.removing.is_some() || self.deleting_template
+        self.pending_run.is_some() || self.removing.is_some() || self.deleting_template
     }
 
     pub fn typing(&self) -> bool {
@@ -319,12 +330,16 @@ impl Producers {
         if metadata.arguments.is_empty() {
             return;
         }
-        self.config = Some(Config::new(
+        let mut config = Config::new(
             step.instance_id.clone(),
             metadata.title.clone(),
             metadata.arguments.clone(),
             step.arguments.clone(),
-        ));
+        );
+        if step.producer_id == tagwise_producer_manager::AI_INSTRUCTIONS_ID {
+            config.instruction_presets = Some(&tagwise_producer_manager::AI_INSTRUCTION_PRESETS);
+        }
+        self.config = Some(config);
     }
 
     fn add_step(&mut self, conn: &Connection, producer_id: String) -> Result<()> {
@@ -550,6 +565,81 @@ impl Producers {
         Ok(Some((Arc::clone(&self.registry), steps.to_vec())))
     }
 
+    pub fn preview_run(
+        &mut self,
+        conn: &Connection,
+        library: &str,
+        registry: Arc<Registry>,
+        steps: Vec<ProducerStep>,
+    ) -> Result<Option<PendingRun>> {
+        let ai_steps = steps
+            .iter()
+            .filter(|step| step.producer_id == tagwise_producer_manager::AI_INSTRUCTIONS_ID)
+            .count();
+        let mut run = PendingRun {
+            library: library.into(),
+            registry,
+            steps,
+            detail: String::new(),
+            estimated_scope: String::new(),
+        };
+        if ai_steps == 0 {
+            return Ok(Some(run));
+        }
+
+        let config = tagwise_review::load_config(conn)?;
+        let files = tagwise_database::indexed_files_for_tags(conn, library)?;
+        let mut folders = std::collections::BTreeMap::new();
+        let mut tracks = 0;
+        for file in files.iter().filter(|file| !file.missing) {
+            tracks += 1;
+            let path = std::path::Path::new(&file.path);
+            *folders.entry(path.parent().unwrap_or(path)).or_insert(0) += 1;
+        }
+        let whole_directories = run.steps.iter().any(|step| {
+            step.producer_id == tagwise_producer_manager::AI_INSTRUCTIONS_ID
+                && matches!(
+                    step.arguments.get("whole_directories"),
+                    Some(ArgumentValue::Boolean(true))
+                )
+        });
+        anyhow::ensure!(
+            !whole_directories || run.steps.len() == 1,
+            "Run AI Instructions with whole directories individually using X"
+        );
+        let budget = config.max_calls.saturating_mul(ai_steps);
+        let provider = config.provider.label();
+        let model = config.model.escape_debug();
+        run.detail = format!(
+            "{tracks} indexed tracks in {} folders · {provider} · {model}",
+            folders.len()
+        );
+        let evidence = if whole_directories {
+            "filenames, selected tags, grouped values, or folder summaries"
+        } else {
+            "filenames and selected tags in related-track pages or grouped values"
+        };
+        let estimate = tagwise_producer_manager::estimate_folder_requests(
+            folders.into_values(),
+            ai_steps,
+            config.max_calls,
+        );
+        let budget = if tracks == 0 { 0 } else { budget };
+        run.estimated_scope = format!(
+            "Track-page estimate {estimate} model requests · Maximum {budget}. The planner may choose another mode. Evidence may include {evidence}."
+        );
+        self.pending_run = Some(run);
+        Ok(None)
+    }
+
+    pub fn has_run_preview(&self) -> bool {
+        self.pending_run.is_some()
+    }
+
+    pub fn resolve_run_preview(&mut self, confirmed: bool) -> Option<PendingRun> {
+        self.pending_run.take().filter(|_| confirmed)
+    }
+
     pub fn show_message(&mut self, message: &str) {
         self.message = Some(message.into());
     }
@@ -690,6 +780,15 @@ impl Producers {
     }
 
     pub fn confirmation(&self, theme: &crate::theme::Theme) -> Option<Text<'static>> {
+        if let Some(run) = &self.pending_run {
+            return Some(Text::from(vec![
+                Line::styled("Run AI Instructions on the current library?", theme.warning),
+                Line::default(),
+                Line::styled(run.detail.clone(), theme.text),
+                Line::styled(run.estimated_scope.clone(), theme.text),
+            ]));
+        }
+
         if self.deleting_template
             && let Some((templates, cursor)) = &self.templates
         {

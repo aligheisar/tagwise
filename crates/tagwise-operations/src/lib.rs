@@ -810,6 +810,26 @@ pub fn execute_prepared_batch_tuned(
     created_at: &str,
     batch_size: usize,
     concurrency: usize,
+    progress: impl FnMut(ApplyEvent<'_>),
+) -> Result<(), ExecuteError> {
+    execute_reviewed_batch(
+        conn,
+        batch,
+        created_at,
+        batch_size,
+        concurrency,
+        None,
+        progress,
+    )
+}
+
+pub fn execute_reviewed_batch(
+    conn: &mut rusqlite::Connection,
+    batch: &mut tagwise_core::OperationBatch,
+    created_at: &str,
+    batch_size: usize,
+    concurrency: usize,
+    reviewed: Option<tagwise_database::review_store::Version>,
     mut progress: impl FnMut(ApplyEvent<'_>),
 ) -> Result<(), ExecuteError> {
     use tagwise_core::{BatchStatus, ExecutionStatus};
@@ -832,7 +852,7 @@ pub fn execute_prepared_batch_tuned(
     };
     let stage_journal = std::sync::Mutex::new(());
     let rollback_originals = store::rollback_originals(conn, &batch.id)?;
-    store::claim_prepared(conn, batch)?;
+    store::claim_reviewed(conn, batch, reviewed)?;
     batch.status = BatchStatus::Applying;
     let mut blocked_paths = Vec::<PathBuf>::new();
     let mut blocked_files = std::collections::HashSet::new();

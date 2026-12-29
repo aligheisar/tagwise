@@ -340,10 +340,18 @@ pub struct PlacementNotice {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProposalEvidence {
+    pub operation_id: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum BatchNotice {
     Message(String),
     Placement(PlacementNotice),
+    Evidence(ProposalEvidence),
 }
 
 #[cfg(test)]

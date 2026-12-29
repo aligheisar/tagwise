@@ -1,5 +1,7 @@
+mod ai;
+
 use anyhow::Result;
-use crossterm::event::KeyCode;
+use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::text::{Line, Text};
 
 use crate::theme::{Theme, ThemeChoice};
@@ -95,12 +97,13 @@ impl InitialReview {
     }
 }
 
-const SETTINGS: [&str; 5] = [
+const SETTINGS: [&str; 6] = [
     "Inspector",
     "History layout",
     "Review diff layout",
     "Theme",
     "Default batch item state",
+    "AI",
 ];
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Debug)]
@@ -156,6 +159,8 @@ pub struct Settings {
     cursor: usize,
     undo: crate::undo::Undo<Preferences>,
     message: Option<String>,
+    ai: Option<ai::AiSettings>,
+    ai_changed: bool,
 }
 
 impl Settings {
@@ -165,7 +170,63 @@ impl Settings {
             cursor: 0,
             undo: crate::undo::Undo::default(),
             message,
+            ai: None,
+            ai_changed: false,
         }
+    }
+
+    pub fn typing(&self) -> bool {
+        self.ai.as_ref().is_some_and(ai::AiSettings::typing)
+    }
+
+    pub fn searchable(&self) -> bool {
+        self.ai.is_none()
+    }
+
+    pub fn shortcuts(&self) -> &'static str {
+        self.ai.as_ref().map_or(
+            "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  Enter/Space/←/→ Change  ·  d Defaults  ·  u/R Undo/redo  ·  Esc Back",
+            ai::AiSettings::shortcuts,
+        )
+    }
+
+    pub fn update(&mut self) {
+        if let Some(ai) = &mut self.ai {
+            ai.update();
+        }
+    }
+
+    pub fn take_ai_changed(&mut self) -> bool {
+        std::mem::take(&mut self.ai_changed)
+    }
+
+    pub fn ai_key(&mut self, event: KeyEvent, conn: &Connection) -> bool {
+        let key = event.code;
+        if let Some(ai) = &mut self.ai {
+            let key = ai.navigation_key(event);
+            if ai.close_requested(key) {
+                self.ai = None;
+            } else if key == KeyCode::Char('q') && !ai.typing() {
+                return false;
+            } else {
+                self.ai_changed |= ai.key(key, conn);
+            }
+            return true;
+        }
+        let open = key == KeyCode::Char('i')
+            || self.cursor == SETTINGS.len() - 1
+                && matches!(key, KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Right);
+        if open {
+            match ai::AiSettings::open(conn) {
+                Ok(ai) => {
+                    self.cursor = SETTINGS.len() - 1;
+                    self.ai = Some(ai);
+                    self.message = None;
+                }
+                Err(error) => self.message = Some(error.to_string()),
+            }
+        }
+        open
     }
 
     pub fn find(&mut self, query: &crate::components::SearchQuery) -> bool {
@@ -198,7 +259,8 @@ impl Settings {
                         };
                     }
                     3 => next.theme = next.theme.cycle(key == KeyCode::Left),
-                    _ => next.initial_review = next.initial_review.cycle(key == KeyCode::Left),
+                    4 => next.initial_review = next.initial_review.cycle(key == KeyCode::Left),
+                    _ => return,
                 }
             }
             KeyCode::Char('d') => next = Preferences::default(),
@@ -226,7 +288,10 @@ impl Settings {
         }
     }
 
-    pub fn view(&self, theme: &Theme) -> Text<'static> {
+    pub fn view(&self, height: u16, theme: &Theme) -> Text<'static> {
+        if let Some(ai) = &self.ai {
+            return ai.view(height, theme);
+        }
         let inspector = if self.current.show_inspector {
             "On"
         } else {
@@ -260,6 +325,7 @@ impl Settings {
                 self.cursor == 4,
                 theme.key_value(SETTINGS[4], self.current.initial_review.label()),
             ),
+            theme.list_row(0, self.cursor == 5, theme.key_value(SETTINGS[5], "›")),
             Line::default(),
             Line::styled(
                 match self.cursor {
@@ -267,7 +333,8 @@ impl Settings {
                     1 => "Grouped places rollbacks below their source. Tree also indents them.",
                     2 => "Stack before and after values or highlight edits in place.",
                     3 => "Use ←/→ to switch themes. Changes take effect immediately.",
-                    _ => "Choose the starting review state of new batch items.",
+                    4 => "Choose the starting review state of new batch items.",
+                    _ => "Configure Ollama and choose a model.",
                 },
                 theme.muted,
             ),
@@ -284,6 +351,47 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ai_instructions_follows_all_initial_review_states() {
+        use tagwise_core::{
+            BatchStatus, ExecutionStatus, ExpectedFileState, Operation, OperationKind,
+        };
+
+        let mut batch = OperationBatch {
+            id: "batch".into(),
+            library_id: "music".into(),
+            status: BatchStatus::Prepared,
+            operations: vec![Operation {
+                id: "proposal".into(),
+                library_id: "music".into(),
+                target: "track.mp3".into(),
+                file_id: Some("track".into()),
+                producer_id: tagwise_producer_manager::AI_INSTRUCTIONS_ID.into(),
+                kind: OperationKind::RemoveTags {
+                    fields: vec!["comment".into()],
+                },
+                expected: ExpectedFileState {
+                    size: 1,
+                    modified_unix_nanos: 0,
+                    content_hash: None,
+                },
+                review: ReviewStatus::Pending,
+                execution: ExecutionStatus::Pending,
+                previous_tags: None,
+                backup_reference: None,
+                conflict: None,
+            }],
+        };
+        for (setting, expected) in [
+            (InitialReview::Accepted, ReviewStatus::Accepted),
+            (InitialReview::Rejected, ReviewStatus::Rejected),
+            (InitialReview::Pending, ReviewStatus::Pending),
+        ] {
+            setting.initialize(&mut batch);
+            assert_eq!(batch.operations[0].review, expected);
+        }
+    }
 
     #[test]
     fn history_layout_defaults_to_flat_for_existing_preferences_and_persists_changes() {
@@ -329,6 +437,7 @@ mod tests {
         let mut preferences = Preferences::load(&conn).unwrap();
         let mut screen = Settings::new(preferences, None);
         screen.key(KeyCode::End, &conn, &mut preferences);
+        screen.key(KeyCode::Up, &conn, &mut preferences);
 
         for (key, expected) in [
             (KeyCode::Right, InitialReview::Rejected),
@@ -350,6 +459,7 @@ mod tests {
         assert_eq!(preferences.theme, ThemeChoice::Classic);
         let mut screen = Settings::new(preferences, None);
         screen.key(KeyCode::End, &conn, &mut preferences);
+        screen.key(KeyCode::Up, &conn, &mut preferences);
         screen.key(KeyCode::Up, &conn, &mut preferences);
 
         for (key, expected) in [

@@ -16,13 +16,13 @@ use rusqlite::Connection;
 use tagwise_core::{
     BatchNotice, ExpectedFileState, Operation, OperationBatch, OperationKind, ReviewStatus, Tags,
 };
-use tagwise_database::{indexed_files_for_tags, operation_store};
+use tagwise_database::{indexed_files_for_tags, operation_store, review_store};
 use tagwise_producer_manager::{ProducerStep, Registry};
 
 use crate::{
     theme::Theme,
     tree::{self, Entry, Tree},
-    undo::{Direction, Undo},
+    undo::Direction,
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -39,8 +39,6 @@ enum TreeItem {
     Group(usize),
     Blocked(usize),
 }
-
-type ReviewChanges = Vec<(usize, Operation)>;
 
 struct FileEditorRow {
     operation: usize,
@@ -77,6 +75,9 @@ pub struct Review {
     missing_paths: HashSet<String>,
     album_counts: HashMap<(String, String), usize>,
     generation: Option<JoinHandle<Result<String>>>,
+    generation_cancel: Option<tagwise_llm::Cancel>,
+    generation_events: Option<std::sync::mpsc::Receiver<String>>,
+    generation_stages: std::collections::VecDeque<String>,
     batches: Vec<String>,
     batch: Option<OperationBatch>,
     summary: ReviewSummary,
@@ -94,7 +95,15 @@ pub struct Review {
     metadata_editor: Option<crate::metadata_editor::MetadataEditor>,
     file_editor_cursor: Option<usize>,
     adding_manual: bool,
-    undo: HashMap<String, Undo<ReviewChanges>>,
+    version: Option<review_store::Version>,
+    revisions: Vec<review_store::Revision>,
+    revision_menu: Option<usize>,
+    historical: bool,
+    legacy_ai_proposals: HashSet<String>,
+    archived: bool,
+    historical_revision: Option<i64>,
+    ai_enabled: bool,
+    assistant: crate::assistant::Panel,
     message: Option<String>,
 }
 
@@ -108,6 +117,9 @@ impl Review {
             missing_paths: HashSet::new(),
             album_counts: HashMap::new(),
             generation: None,
+            generation_cancel: None,
+            generation_events: None,
+            generation_stages: Default::default(),
             batches: Vec::new(),
             batch: None,
             summary: ReviewSummary::default(),
@@ -125,7 +137,15 @@ impl Review {
             metadata_editor: None,
             file_editor_cursor: None,
             adding_manual: false,
-            undo: HashMap::new(),
+            version: None,
+            revisions: Vec::new(),
+            revision_menu: None,
+            historical: false,
+            legacy_ai_proposals: HashSet::new(),
+            archived: false,
+            historical_revision: None,
+            ai_enabled: false,
+            assistant: Default::default(),
             message: None,
         }
     }
@@ -153,6 +173,31 @@ impl Review {
         screen
     }
 
+    pub fn open_archived(conn: &Connection, library: String, batch_id: &str) -> Result<Self> {
+        let version = review_store::version(conn, batch_id)?;
+        let mut screen = Self::new(library);
+        screen.archived = true;
+        screen.historical = true;
+        screen.historical_revision = Some(version.revision);
+        screen.version = Some(version);
+        screen.legacy_ai_proposals = review_store::legacy_ai_proposals(conn, batch_id)?;
+        screen.batch = Some(review_store::at(conn, batch_id, version.revision)?);
+        screen.diagnostics = operation_store::notices(conn, batch_id)?;
+        if let Ok(files) = indexed_files_for_tags(conn, &screen.library) {
+            screen.tags = files
+                .into_iter()
+                .map(|file| (file.id, (file.state, file.metadata.tags)))
+                .collect();
+        }
+        screen.assistant.load(conn, batch_id, version);
+        screen.rebuild_rows();
+        Ok(screen)
+    }
+
+    pub fn archived(&self) -> bool {
+        self.archived
+    }
+
     pub fn generate(
         database: PathBuf,
         library: String,
@@ -162,6 +207,13 @@ impl Review {
     ) -> Self {
         let mut screen = Self::new(library.clone());
         screen.initial_review = initial_review;
+        let cancel = tagwise_llm::Cancel::default();
+        screen.generation_cancel = Some(cancel.clone());
+        screen
+            .generation_stages
+            .push_back("Loading indexed library".into());
+        let (send, receive) = std::sync::mpsc::channel();
+        screen.generation_events = Some(receive);
         let spawn = thread::Builder::new()
             .name("tagwise-proposals".into())
             .spawn(move || {
@@ -172,12 +224,22 @@ impl Review {
                         [],
                         |row| Ok((row.get(0)?, row.get(1)?)),
                     )?;
+                    let progress = |message| {
+                        let _ = send.send(message);
+                    };
                     let mut run =
                         crate::logging::timed("run producers and preflight proposals", || {
-                            registry.run_steps_for_review(&mut conn, &steps, &library, &batch_id)
+                            registry.run_steps_with_progress(
+                                &mut conn, &steps, &library, &batch_id, &cancel, progress,
+                            )
                         })?;
+                    anyhow::ensure!(!cancel.cancelled(), "Proposal generation cancelled");
                     let notices = crate::plugins::producer_notices(&run);
                     initial_review.initialize(&mut run.batch);
+                    progress(format!(
+                        "Saving {} proposals for review",
+                        run.batch.operations.len()
+                    ));
                     crate::logging::timed("save operation batch", || {
                         operation_store::prepare_with_notices(
                             &mut conn, &run.batch, &timestamp, &notices,
@@ -197,19 +259,36 @@ impl Review {
         self.initial_review = initial_review;
     }
 
+    pub fn cancel_generation(&self) {
+        if let Some(cancel) = &self.generation_cancel {
+            cancel.cancel();
+        }
+    }
+
+    pub fn version(&self) -> Option<review_store::Version> {
+        self.version
+    }
+
     pub fn running(&self) -> bool {
         self.generation.is_some()
     }
     pub fn editing(&self) -> bool {
         self.tag_summary.is_some()
-            || self.metadata_editor.is_some()
-            || self.file_editor_cursor.is_some()
+            || self.editing_proposal()
+            || self.revision_menu.is_some()
+            || self.assistant.focused
+    }
+
+    pub fn editing_proposal(&self) -> bool {
+        self.metadata_editor.is_some() || self.file_editor_cursor.is_some()
     }
 
     pub fn typing(&self) -> bool {
-        self.tag_summary
-            .as_ref()
-            .is_some_and(tag_summary::TagSummary::typing)
+        self.assistant.focused
+            || self
+                .tag_summary
+                .as_ref()
+                .is_some_and(tag_summary::TagSummary::typing)
             || self
                 .metadata_editor
                 .as_ref()
@@ -239,15 +318,32 @@ impl Review {
             || (self.file_editor_cursor.is_some()
                 && self
                     .editor_index()
-                    .is_some_and(|index| self.is_manual(index)))
+                    .is_some_and(|index| self.is_review_addition(index)))
     }
 
     pub fn update(&mut self, conn: &Connection) {
+        if let Some(events) = &self.generation_events {
+            for message in events.try_iter() {
+                if self.generation_stages.len() == 16 {
+                    self.generation_stages.pop_front();
+                }
+                self.generation_stages.push_back(message);
+            }
+        }
+
+        self.ai_enabled = tagwise_review::load_config(conn).is_ok_and(|config| config.enabled);
+        if self.assistant.poll() && !self.historical {
+            self.reload_active(conn);
+            self.focus_assistant_proposal();
+        }
+
         if self
             .generation
             .as_ref()
             .is_some_and(|worker| worker.is_finished())
         {
+            self.generation_cancel = None;
+            self.generation_events = None;
             match self.generation.take().unwrap().join() {
                 Ok(Ok(id)) => self.load(conn, Some(&id)),
                 Ok(Err(error)) => {
@@ -261,6 +357,10 @@ impl Review {
 
     fn load(&mut self, conn: &Connection, id: Option<&str>) {
         let result = crate::logging::timed("load review batch", || -> Result<()> {
+            self.historical = false;
+            self.revision_menu = None;
+            self.version = None;
+            self.legacy_ai_proposals.clear();
             self.batches = operation_store::prepared_batches(conn, &self.library)?;
             if let Some(id) = id.or_else(|| self.batches.first().map(String::as_str)) {
                 let batch = operation_store::load(conn, id)?
@@ -271,6 +371,10 @@ impl Review {
                     return Err(anyhow!("batch is no longer available for review"));
                 }
                 self.diagnostics = operation_store::notices(conn, &batch.id)?;
+                let version = review_store::version(conn, &batch.id)?;
+                self.assistant.load(conn, &batch.id, version);
+                self.version = Some(version);
+                self.legacy_ai_proposals = review_store::legacy_ai_proposals(conn, &batch.id)?;
                 self.batch = Some(batch);
             }
             self.load_library(conn)?;
@@ -311,6 +415,12 @@ impl Review {
     }
 
     pub fn batch_to_apply(&mut self) -> Option<OperationBatch> {
+        if self.historical || self.assistant.running() {
+            self.message = Some(
+                "Return to current review and finish the assistant turn before applying".into(),
+            );
+            return None;
+        }
         let batch = self.batch.as_ref().filter(|batch| {
             batch
                 .operations
@@ -330,18 +440,51 @@ impl Review {
     pub fn footer_shortcuts(&self) -> Option<&'static str> {
         if let Some(summary) = &self.tag_summary {
             summary.footer_shortcuts()
-        } else if self.running() || self.metadata_editor.is_some() {
+        } else if self.running()
+            || self.metadata_editor.is_some()
+            || self.assistant.focused
+            || self.revision_menu.is_some()
+            || self.historical
+        {
             None
         } else if self.file_editor_cursor.is_some() {
             Some("Enter Edit  ·  n Add field  ·  Esc Close")
         } else {
-            Some("a/r Accept/reject  ·  e Edit  ·  T Tag summary  ·  Enter Apply")
+            if self.ai_enabled {
+                Some(
+                    "a/r Accept/reject  ·  e Edit  ·  T Tag summary  ·  F2 Revisions  ·  F3 Assistant  ·  Enter Apply",
+                )
+            } else {
+                Some(
+                    "a/r Accept/reject  ·  e Edit  ·  T Tag summary  ·  F2 Revisions  ·  Enter Apply",
+                )
+            }
         }
     }
 
     pub fn shortcuts(&self) -> std::borrow::Cow<'static, str> {
-        let shortcuts = if self.running() {
-            "Generating proposals…"
+        let shortcuts = if self.assistant.focused && self.assistant.suggesting_commands() {
+            "↑↓/Ctrl+N/P Select  ·  Tab/Enter Complete  ·  Esc Dismiss"
+        } else if self.assistant.focused {
+            "Enter Send  ·  Tab Review  ·  Esc Hide  ·  F4 Cancel  ·  PgUp/PgDn Conversation"
+        } else if self.revision_menu.is_some() && self.archived {
+            "↑↓ Select  ·  Enter Inspect  ·  Esc Close"
+        } else if self.revision_menu.is_some() {
+            "↑↓ Select  ·  Enter Inspect  ·  c Continue here  ·  s Resume chat  ·  Esc Close"
+        } else if self.archived {
+            return format!(
+                "Archived revision {}  ·  F2 Revisions  ·  F3 Conversation  ·  Esc History",
+                self.historical_revision.unwrap_or_default()
+            )
+            .into();
+        } else if self.historical {
+            return format!(
+                "Inspecting revision {}  ·  F2 Revisions  ·  F3 Back to current",
+                self.historical_revision.unwrap_or_default()
+            )
+            .into();
+        } else if self.running() {
+            "Generating proposals…  ·  F4 Cancel"
         } else if let Some(summary) = &self.tag_summary {
             summary.shortcuts()
         } else if let Some(editor) = &self.metadata_editor {
@@ -355,7 +498,7 @@ impl Review {
         } else {
             return format!(
                 "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  -/+ Collapse/expand  ·  {}  ·  a/r Accept/reject  ·  A/D Accept/reject all  ·  u/R Undo/redo  ·  e Edit  ·  T Tag summary  ·  Enter Apply  ·  [/] Switch batch  ·  v All proposals/effects  ·  PgUp/PgDn Details  ·  Esc/b Back  ·  q Quit",
-                self.space_shortcut()
+                format_args!("{}  ·  F2 Revisions{}",self.space_shortcut(),if self.ai_enabled {"  ·  F3 Assistant"} else {""})
             )
             .into();
         };
@@ -372,13 +515,44 @@ impl Review {
 
     pub fn key(&mut self, key: KeyCode, conn: &mut Connection) {
         if let Some(mut summary) = self.tag_summary.take() {
-            if summary.key(key, self, conn) {
+            if summary.key(key, self, conn) && self.revision_menu.is_none() {
                 self.tag_summary = Some(summary);
             }
             return;
         }
-        if key == KeyCode::Char('T') && !self.editing() {
-            self.tag_summary = Some(tag_summary::TagSummary::new(self));
+        if key == KeyCode::Char('T') && !self.historical && !self.editing() {
+            if self.assistant.running() {
+                self.message = Some("Finish the assistant turn before opening Tag Summary".into());
+            } else {
+                self.tag_summary = Some(tag_summary::TagSummary::new(self));
+            }
+            return;
+        }
+        if self.revision_menu.is_some() || (key == KeyCode::F(2) && !self.editing()) {
+            self.message = self
+                .revision_key(key, conn)
+                .err()
+                .map(|error| error.to_string());
+            return;
+        }
+        if self.historical && !self.archived && key == KeyCode::F(3) {
+            self.reload_active(conn);
+            return;
+        }
+        if self.historical
+            && !matches!(
+                key,
+                KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::Up
+                    | KeyCode::Down
+                    | KeyCode::Home
+                    | KeyCode::End
+                    | KeyCode::PageUp
+                    | KeyCode::PageDown
+                    | KeyCode::Char('v' | 'j' | 'k')
+            )
+        {
             return;
         }
         if !self.typing()
@@ -497,6 +671,7 @@ impl Review {
                 };
                 let id = self.batches[next].clone();
                 self.batch = None;
+                self.assistant = Default::default();
                 self.collapsed_folders.clear();
                 self.collapsed_files.clear();
                 self.load(conn, Some(&id));
@@ -650,7 +825,7 @@ impl Review {
         let mut source_order = HashMap::new();
         for index in self.scope(false) {
             let op = &batch.operations[index];
-            let source = review_editor_source(op);
+            let source = self.proposal_source(op);
             let next_group = source_order.len();
             source_order.entry(source).or_insert(next_group);
             let mut push = |field: String, value: Option<String>| {
@@ -695,8 +870,7 @@ impl Review {
             .editor_index()
             .ok_or_else(|| anyhow!("no file selected"))?;
         let batch = self.batch.as_mut().unwrap();
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let id = tx.query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?;
+        let id = conn.query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?;
         let op = Operation {
             id,
             producer_id: operation_store::MANUAL_REVIEW_PRODUCER.into(),
@@ -705,20 +879,34 @@ impl Review {
             ..batch.operations[source].clone()
         };
         let index = batch.operations.len();
-        operation_store::set_manual_review(&tx, batch, &op, index, true)?;
-        tx.commit()?;
-        batch.operations.push(op.clone());
-        self.undo
-            .entry(batch.id.clone())
-            .or_default()
-            .record(Vec::new(), vec![(index, op)]);
+        let mut after = batch.clone();
+        after.operations.push(op);
+        self.version = Some(review_store::commit(
+            conn,
+            batch,
+            self.version
+                .ok_or_else(|| anyhow!("review is unavailable"))?,
+            &after,
+            "Add text proposal",
+            None,
+        )?);
+        *batch = after;
         self.refresh_rows();
         Ok(index)
     }
 
-    fn is_manual(&self, index: usize) -> bool {
-        self.batch.as_ref().unwrap().operations[index].producer_id
-            == operation_store::MANUAL_REVIEW_PRODUCER
+    fn proposal_source<'a>(&self, op: &'a Operation) -> &'a str {
+        if self.legacy_ai_proposals.contains(&op.id) {
+            "AI Assistant"
+        } else {
+            review_editor_source(op)
+        }
+    }
+
+    fn is_review_addition(&self, index: usize) -> bool {
+        operation_store::is_review_producer(
+            &self.batch.as_ref().unwrap().operations[index].producer_id,
+        )
     }
 
     fn remove_manual_row(
@@ -731,7 +919,7 @@ impl Review {
             return Ok(());
         };
         let index = row.operation;
-        if !self.is_manual(index) {
+        if !self.is_review_addition(index) {
             return Ok(());
         }
         let related = rows.iter().filter(|row| row.operation == index).count();
@@ -749,14 +937,18 @@ impl Review {
                 self.edit_proposal(conn, index, kind)?;
             }
         } else {
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            operation_store::set_manual_review(&tx, batch, op, index, false)?;
-            tx.commit()?;
-            let removed = batch.operations.remove(index);
-            self.undo
-                .entry(batch.id.clone())
-                .or_default()
-                .record(vec![(index, removed)], Vec::new());
+            let mut after = batch.clone();
+            after.operations.remove(index);
+            self.version = Some(review_store::commit(
+                conn,
+                batch,
+                self.version
+                    .ok_or_else(|| anyhow!("review is unavailable"))?,
+                &after,
+                "Remove text proposal",
+                None,
+            )?);
+            *batch = after;
             self.refresh_rows();
             self.clamp_file_editor_cursor();
         }
@@ -797,13 +989,19 @@ impl Review {
             .batch
             .as_mut()
             .ok_or_else(|| anyhow!("no prepared batch"))?;
-        let op = &mut batch.operations[index];
-        let updated = operation_store::save_review(conn, &batch.id, op, kind, status)?;
-        let before = std::mem::replace(op, updated.clone());
-        self.undo
-            .entry(batch.id.clone())
-            .or_default()
-            .record(vec![(index, before)], vec![(index, updated)]);
+        let mut after = batch.clone();
+        after.operations[index].kind = kind;
+        after.operations[index].review = status;
+        self.version = Some(review_store::commit(
+            conn,
+            batch,
+            self.version
+                .ok_or_else(|| anyhow!("review is unavailable"))?,
+            &after,
+            "Edit proposal",
+            None,
+        )?);
+        *batch = after;
         self.refresh_rows();
         if let Some(cursor) = self.file_editor_cursor {
             self.select_file_editor_operation(index, cursor);
@@ -853,6 +1051,7 @@ impl Review {
                 }
                 BatchNotice::Placement(_) => summary.skipped += 1,
                 BatchNotice::Message(_) => summary.messages += 1,
+                BatchNotice::Evidence(_) => {}
             }
         }
         summary.organizer = summary.blocked > 0 || summary.skipped > 0;
@@ -1059,7 +1258,7 @@ impl Review {
                     &op.target,
                     destination(&op.kind).unwrap_or_default(),
                     label(&op.kind),
-                    &op.producer_id,
+                    self.proposal_source(op),
                     &format!("{:?}", op.review),
                 ])
             }
@@ -1069,7 +1268,7 @@ impl Review {
                     notice.destination.as_deref().unwrap_or_default(),
                     &notice.reason,
                 ]),
-                BatchNotice::Message(_) => false,
+                BatchNotice::Message(_) | BatchNotice::Evidence(_) => false,
             },
             Row::Diagnostics => query.matches(&["Diagnostics"]),
             Row::Skipped => query.matches(&["Skipped"]),
@@ -1266,117 +1465,316 @@ impl Review {
         let Some(batch) = &mut self.batch else {
             return Ok(());
         };
-        let tx = conn.transaction()?;
-        let mut updated = Vec::new();
+        let mut after = batch.clone();
         for &index in indices {
-            let op = &batch.operations[index];
-            if op.review == status {
-                continue;
-            }
-            updated.push((
-                index,
-                operation_store::save_review(&tx, &batch.id, op, op.kind.clone(), status.clone())?,
-            ));
+            after.operations[index].review.clone_from(&status);
         }
-        tx.commit()?;
-        let before = updated
-            .iter()
-            .map(|(index, _)| (*index, batch.operations[*index].clone()))
-            .collect();
-        for (index, op) in &updated {
-            batch.operations[*index] = op.clone();
-        }
-        self.undo
-            .entry(batch.id.clone())
-            .or_default()
-            .record(before, updated);
+        self.version = Some(review_store::commit(
+            conn,
+            batch,
+            self.version
+                .ok_or_else(|| anyhow!("review is unavailable"))?,
+            &after,
+            "Review decisions",
+            None,
+        )?);
+        *batch = after;
         Ok(())
     }
 
     fn restore_review(&mut self, conn: &mut Connection, direction: Direction) -> Result<()> {
-        let selection = self.editor_index();
-        let Some(batch) = &mut self.batch else {
+        let Some(batch) = &self.batch else {
             return Ok(());
         };
-        let Some(history) = self.undo.get_mut(&batch.id) else {
-            return Ok(());
-        };
-        let Some((expected, target)) = history.change(direction) else {
-            return Ok(());
-        };
-        if expected.is_empty() || target.is_empty() {
-            let insert = expected.is_empty();
-            let edits = if insert { target } else { expected };
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            operation_store::set_manual_review_many(&tx, batch, edits, insert)?;
-            tx.commit()?;
-            if insert {
-                for (index, op) in edits {
-                    batch.operations.insert(*index, op.clone());
+        let version = self
+            .version
+            .ok_or_else(|| anyhow!("review is unavailable"))?;
+        let revisions = review_store::revisions(conn, &batch.id)?;
+        let target = match direction {
+            Direction::Undo => revisions
+                .iter()
+                .find(|rev| rev.id == version.revision)
+                .and_then(|rev| rev.parent),
+            Direction::Redo => {
+                let mut children = revisions
+                    .iter()
+                    .filter(|rev| rev.parent == Some(version.revision));
+                let first = children.next().map(|rev| rev.id);
+                if children.next().is_some() {
+                    self.revision_menu = Some(
+                        revisions
+                            .iter()
+                            .position(|rev| Some(rev.id) == first)
+                            .unwrap_or(0),
+                    );
+                    self.revisions = revisions;
+                    return Ok(());
                 }
-            } else {
-                for (index, _) in edits.iter().rev() {
-                    batch.operations.remove(*index);
-                }
+                first
             }
-            history.complete(direction);
-            self.refresh_rows();
-            self.clamp_file_editor_cursor();
-            self.metadata_editor = None;
-            self.adding_manual = false;
+        };
+        let Some(target) = target else {
             return Ok(());
-        }
-        let tx = conn.transaction()?;
-        anyhow::ensure!(
-            operation_store::load(&tx, &batch.id)?.as_ref() == Some(batch),
-            "Batch changed; reopen review"
-        );
-        for ((index, original), (_, restored)) in expected.iter().zip(target) {
-            anyhow::ensure!(
-                batch.operations.get(*index) == Some(original),
-                "Proposal changed since this action"
-            );
-            operation_store::save_review(
-                &tx,
-                &batch.id,
-                original,
-                restored.kind.clone(),
-                restored.review.clone(),
-            )?;
-        }
-        tx.commit()?;
-        let edited_selection = expected
-            .iter()
-            .zip(target)
-            .any(|((index, before), (_, after))| {
-                selection == Some(*index) && before.kind != after.kind
-            });
-        for (index, op) in target {
-            batch.operations[*index] = op.clone();
-        }
-        history.complete(direction);
+        };
+        let selection = self
+            .editor_index()
+            .and_then(|i| batch.operations.get(i))
+            .map(|op| op.id.clone());
+        let editor = self.metadata_editor.take();
+        self.batch = Some(review_store::activate(
+            conn, &batch.id, version, target, true,
+        )?);
+        self.refresh_version(conn)?;
         self.refresh_rows();
-        if let (Some(cursor), Some(index)) = (self.file_editor_cursor, selection) {
-            self.select_file_editor_operation(index, cursor);
+        self.clamp_file_editor_cursor();
+        if let Some(index) = self.batch.as_ref().and_then(|batch| {
+            batch
+                .operations
+                .iter()
+                .position(|op| Some(&op.id) == selection.as_ref())
+        }) {
+            if let Some(cursor) = self.file_editor_cursor {
+                self.select_file_editor_operation(index, cursor);
+            }
+            if self.editor_index() == Some(index) {
+                self.metadata_editor = editor.and_then(|editor| {
+                    editor.refreshed(&self.batch.as_ref().unwrap().operations[index].kind)
+                });
+            }
         }
-        if let Some(editor) = self.metadata_editor.take()
-            && self.editor_index() == selection
-        {
-            self.metadata_editor = if edited_selection {
-                selection
-                    .and_then(|index| self.batch.as_ref()?.operations.get(index))
-                    .and_then(|op| editor.refreshed(&op.kind))
-            } else {
-                Some(editor)
-            };
+        self.adding_manual = false;
+        Ok(())
+    }
+
+    fn refresh_version(&mut self, conn: &Connection) -> Result<()> {
+        if let Some(batch) = &self.batch {
+            let version = review_store::version(conn, &batch.id)?;
+            self.version = Some(version);
+            self.assistant.load(conn, &batch.id, version);
         }
         Ok(())
     }
 
+    fn reload_active(&mut self, conn: &Connection) {
+        let Some(id) = self.batch.as_ref().map(|batch| batch.id.clone()) else {
+            return;
+        };
+        let selected = self.selected().map(|op| op.id.clone());
+        self.load(conn, Some(&id));
+        if let Some(selected) = selected
+            && let Some(index) = self.rows.iter().position(|(_,row)| matches!(row,Row::Operation(i) if self.batch.as_ref().unwrap().operations[*i].id == selected))
+        { self.cursor = index; }
+        self.metadata_editor = None;
+        self.file_editor_cursor = None;
+    }
+
+    fn revision_key(&mut self, key: KeyCode, conn: &mut Connection) -> Result<()> {
+        let Some(batch) = &self.batch else {
+            return Ok(());
+        };
+        let version = self
+            .version
+            .ok_or_else(|| anyhow!("review is unavailable"))?;
+        let Some(cursor) = self.revision_menu else {
+            self.revisions = review_store::revisions(conn, &batch.id)?;
+            self.revision_menu = Some(
+                self.revisions
+                    .iter()
+                    .position(|rev| rev.id == version.revision)
+                    .unwrap_or(0),
+            );
+            return Ok(());
+        };
+        if let Some(next) = crate::list::navigate(cursor, key, self.revisions.len()) {
+            self.revision_menu = Some(next);
+        } else {
+            match key {
+                KeyCode::Esc | KeyCode::F(2) => self.revision_menu = None,
+                KeyCode::Char('c' | 's') if self.archived => {}
+                KeyCode::Enter | KeyCode::Char('c' | 's') => {
+                    let revision_id = self.revisions[cursor].id;
+                    let turn = self.revisions[cursor].turn;
+                    let id = batch.id.clone();
+                    if key == KeyCode::Enter {
+                        if revision_id == version.revision && !self.archived {
+                            self.reload_active(conn);
+                        } else {
+                            self.batch = Some(review_store::at(conn, &id, revision_id)?);
+                            self.historical = true;
+                            self.assistant.load(
+                                conn,
+                                &id,
+                                review_store::Version { turn, ..version },
+                            );
+                            self.refresh_rows();
+                            self.historical_revision = Some(revision_id);
+                        }
+                    } else {
+                        self.batch = Some(review_store::activate(
+                            conn,
+                            &id,
+                            version,
+                            revision_id,
+                            key == KeyCode::Char('s'),
+                        )?);
+                        self.historical = false;
+                        self.refresh_version(conn)?;
+                        self.refresh_rows();
+                    }
+                    self.revision_menu = None;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn focus_assistant_proposal(&mut self) {
+        if let Some(id) = self.assistant.focus_proposal.take()
+            && let Some(index) = self
+                .batch
+                .as_ref()
+                .and_then(|batch| batch.operations.iter().position(|op| op.id == id))
+        {
+            self.collapsed_files.clear();
+            self.collapsed_folders.clear();
+            self.show_all_changes = true;
+            self.refresh_rows();
+            if let Some(cursor) = self
+                .rows
+                .iter()
+                .position(|(_, row)| *row == Row::Operation(index))
+            {
+                self.cursor = cursor;
+            }
+        }
+    }
+
+    pub fn assistant_key(
+        &mut self,
+        event: crossterm::event::KeyEvent,
+        conn: &mut Connection,
+        database: &Path,
+    ) -> bool {
+        let key = self.assistant.navigation_key(event);
+        if self.archived {
+            if key == KeyCode::F(3) && !self.editing() {
+                self.assistant.visible = !self.assistant.visible;
+                return true;
+            }
+            return false;
+        }
+        if self.historical {
+            return false;
+        }
+        if self.assistant.focused || self.assistant.question_open() {
+            if let (Some(batch), Some(mut version)) = (&self.batch, self.version) {
+                let focus = self.selected().map(|op| op.id.clone());
+                self.message = self
+                    .assistant
+                    .key(
+                        key,
+                        conn,
+                        database.to_path_buf(),
+                        batch.id.clone(),
+                        &mut version,
+                        focus,
+                    )
+                    .err()
+                    .map(|error| error.to_string());
+                self.version = Some(version);
+                self.focus_assistant_proposal();
+            }
+            return true;
+        }
+        if key == KeyCode::F(3)
+            && self.ai_enabled
+            && !self.historical
+            && !self.editing()
+            && self.batch.is_some()
+        {
+            self.assistant.visible = true;
+            self.assistant.focused = true;
+            self.assistant.sync_question();
+            return true;
+        }
+        false
+    }
+
+    pub fn question_panel(&self) -> Option<&crate::assistant::Panel> {
+        (!self.archived && !self.historical)
+            .then(|| self.assistant_panel())
+            .flatten()
+            .filter(|panel| panel.question_open())
+    }
+
+    pub fn assistant_panel(&self) -> Option<&crate::assistant::Panel> {
+        (self.assistant.visible && self.tag_summary.is_none()).then_some(&self.assistant)
+    }
+
     pub fn view(&self, height: u16, theme: &Theme) -> Text<'static> {
+        if self.running() {
+            let title = if self
+                .generation_cancel
+                .as_ref()
+                .is_some_and(tagwise_llm::Cancel::cancelled)
+            {
+                "Cancelling proposal generation…"
+            } else {
+                "Generating proposals"
+            };
+            let mut lines = vec![Line::styled(title, theme.heading)];
+            let skip = self
+                .generation_stages
+                .len()
+                .saturating_sub(usize::from(height.saturating_sub(1)));
+            lines.extend(self.generation_stages.iter().enumerate().skip(skip).map(
+                |(index, stage)| {
+                    let latest = index + 1 == self.generation_stages.len();
+                    Line::styled(
+                        stage.clone(),
+                        if latest { theme.accent } else { theme.muted },
+                    )
+                },
+            ));
+            return Text::from(lines);
+        }
+
         if let Some(summary) = &self.tag_summary {
             return summary.view(height, theme);
         }
+        if let Some(cursor) = self.revision_menu {
+            let start = cursor.saturating_sub(usize::from(height.saturating_sub(2)));
+            return Text::from(
+                self.revisions
+                    .iter()
+                    .enumerate()
+                    .skip(start)
+                    .take(usize::from(height))
+                    .map(|(i, rev)| {
+                        theme.list_row(
+                            0,
+                            i == cursor,
+                            Line::from(format!(
+                                "{}R{}  {}  {}",
+                                if self
+                                    .version
+                                    .is_some_and(|version| version.revision == rev.id)
+                                {
+                                    "• "
+                                } else {
+                                    "  "
+                                },
+                                rev.id,
+                                rev.source,
+                                rev.description.escape_debug()
+                            )),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            );
+        }
+
         self.render(height, theme, &self.rows, None)
     }
 
@@ -1403,7 +1801,7 @@ impl Review {
         query: Option<&crate::components::SearchQuery>,
     ) -> Text<'static> {
         let filtering = query.is_some();
-        if self.editing() {
+        if self.editing_proposal() {
             let mut lines = Vec::new();
             let title = if let Some((_, Row::File(path))) = self.rows.get(self.cursor) {
                 format!("Editing {}", path.escape_debug())
@@ -1604,7 +2002,11 @@ impl Review {
                     let mut spans = vec![
                         Span::styled(format!("  {status}"), style),
                         Span::styled(
-                            format!(" · {} · {}", label(&op.kind), op.producer_id.escape_debug()),
+                            format!(
+                                " · {} · {}",
+                                label(&op.kind),
+                                self.proposal_source(op).escape_debug()
+                            ),
                             theme.muted,
                         ),
                     ];
@@ -1687,7 +2089,7 @@ impl Review {
     fn placements(&self) -> impl Iterator<Item = &tagwise_core::PlacementNotice> {
         self.diagnostics.iter().filter_map(|notice| match notice {
             BatchNotice::Placement(notice) => Some(notice),
-            BatchNotice::Message(_) => None,
+            BatchNotice::Message(_) | BatchNotice::Evidence(_) => None,
         })
     }
 
@@ -1857,7 +2259,7 @@ impl Review {
             }
             lines.push(Line::from(vec![
                 Span::styled(
-                    op.producer_id.escape_debug().to_string(),
+                    self.proposal_source(op).escape_debug().to_string(),
                     theme.file.add_modifier(ratatui::style::Modifier::BOLD),
                 ),
                 Span::styled(" · ", theme.muted),
@@ -1946,16 +2348,16 @@ impl Review {
     fn detail_lines(&self, theme: &Theme, layout: ReviewDiffLayout) -> Vec<Line<'static>> {
         match self.rows.get(self.cursor).map(|(_, row)| row) {
             Some(Row::Diagnostics) => {
-                return self
-                    .diagnostics
-                    .iter()
-                    .filter_map(|notice| match notice {
-                        BatchNotice::Message(message) => {
-                            Some(Line::raw(message.escape_debug().to_string()))
+                let mut lines = Vec::new();
+                for notice in &self.diagnostics {
+                    if let BatchNotice::Message(message) = notice {
+                        if !lines.is_empty() {
+                            lines.push(Line::default());
                         }
-                        BatchNotice::Placement(_) => None,
-                    })
-                    .collect();
+                        lines.extend(crate::assistant::markdown::render(message, theme));
+                    }
+                }
+                return lines;
             }
             Some(Row::Skipped) => {
                 return self
@@ -2019,8 +2421,18 @@ impl Review {
         }
         let mut lines = vec![
             Line::raw(op.target.escape_debug().to_string()),
-            Line::from_iter(theme.key_value("Producer", op.producer_id.escape_debug().to_string())),
+            Line::from_iter(theme.key_value(
+                "Producer",
+                self.proposal_source(op).escape_debug().to_string(),
+            )),
         ];
+        if let Some(evidence) = self.diagnostics.iter().find_map(|notice| match notice {
+            BatchNotice::Evidence(evidence) if evidence.operation_id == op.id => Some(evidence),
+            _ => None,
+        }) {
+            lines.push(Line::styled("Producer evidence", theme.heading));
+            lines.extend(crate::assistant::markdown::render(&evidence.reason, theme));
+        }
         if let (Some(batch), Some(index)) = (&self.batch, self.selected_index()) {
             if let Some(title_index) = self.title_inputs.get(&index) {
                 let title = &batch.operations[*title_index];
@@ -2028,7 +2440,7 @@ impl Review {
                 lines.push(Line::from(vec![
                     Span::raw(format!(
                         "Proposed title ({}, ",
-                        title.producer_id.escape_debug()
+                        self.proposal_source(title).escape_debug()
                     )),
                     apply_status(title, theme),
                     Span::styled(") → Rename (", theme.muted),
@@ -2121,7 +2533,7 @@ fn title_read(input: &Operation, theme: &Theme) -> Line<'static> {
         format!(
             "{} · from {}",
             title.escape_debug(),
-            input.producer_id.escape_debug()
+            review_editor_source(input).escape_debug()
         ),
     ))
 }
@@ -2306,10 +2718,10 @@ fn display_tag_values(values: &[String]) -> String {
 }
 
 fn review_editor_source(op: &Operation) -> &str {
-    if op.producer_id == operation_store::MANUAL_REVIEW_PRODUCER {
-        "Manual"
-    } else {
-        &op.producer_id
+    match op.producer_id.as_str() {
+        operation_store::MANUAL_REVIEW_PRODUCER => "Manual",
+        operation_store::AI_REVIEW_PRODUCER => "AI Assistant",
+        _ => &op.producer_id,
     }
 }
 

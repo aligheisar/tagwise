@@ -22,6 +22,7 @@ pub struct Config {
     input: Option<TextInput>,
     choices: Option<MultiSelect<String>>,
     pub error: Option<String>,
+    pub instruction_presets: Option<&'static [(&'static str, &'static str)]>,
 }
 
 impl Config {
@@ -42,6 +43,7 @@ impl Config {
             input: None,
             choices: None,
             error: None,
+            instruction_presets: None,
         }
     }
 
@@ -67,7 +69,11 @@ impl Config {
     }
 
     pub fn shortcuts(&self) -> &'static str {
-        if self.choices.is_some() {
+        if self.choices.is_some()
+            && matches!(self.fields[self.cursor].kind, ArgumentKind::String { .. })
+        {
+            "↑↓ j/k Move  ·  Enter/Space Choose  ·  Esc Cancel edit"
+        } else if self.choices.is_some() {
             "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  Space Toggle  ·  Enter Confirm  ·  Esc Cancel edit"
         } else if self.editing() {
             "Enter Set value  ·  Ctrl+Backspace/Ctrl+W Delete word  ·  Delete Clear text  ·  Esc Cancel edit"
@@ -78,9 +84,7 @@ impl Config {
 
     pub fn find(&mut self, query: &crate::components::SearchQuery) -> bool {
         if let Some(editor) = &mut self.choices {
-            let ArgumentKind::MultiSelect { choices } = &self.fields[self.cursor].kind else {
-                unreachable!()
-            };
+            let choices = choices_for(&self.fields[self.cursor].kind);
             return editor.find(query, choices, String::as_str);
         }
         let found = query.find(self.cursor, self.fields.len(), |index| {
@@ -118,15 +122,25 @@ impl Config {
     fn edit_key(&mut self, key: KeyCode) {
         if let Some(editor) = &mut self.choices {
             let field = &self.fields[self.cursor];
-            let ArgumentKind::MultiSelect { choices } = &field.kind else {
-                unreachable!()
+            let choices = choices_for(&field.kind);
+            let edit = if matches!(field.kind, ArgumentKind::MultiSelect { .. }) {
+                match editor.key(key, choices) {
+                    Edit::Confirm(values) => {
+                        Edit::Confirm(ArgumentValue::MultiSelect(values.to_vec()))
+                    }
+                    Edit::Cancel => Edit::Cancel,
+                    Edit::Pending => Edit::Pending,
+                }
+            } else {
+                match editor.single_key(key, choices) {
+                    Edit::Confirm(value) => Edit::Confirm(ArgumentValue::String(value)),
+                    Edit::Cancel => Edit::Cancel,
+                    Edit::Pending => Edit::Pending,
+                }
             };
-            match editor.key(key, choices) {
-                Edit::Confirm(values) => {
-                    self.values.insert(
-                        field.name.clone(),
-                        ArgumentValue::MultiSelect(values.to_vec()),
-                    );
+            match edit {
+                Edit::Confirm(value) => {
+                    self.set_choice(value);
                     self.choices = None;
                     self.error = None;
                 }
@@ -186,6 +200,14 @@ impl Config {
                             Some(ArgumentValue::String(value)) => Some(value),
                             _ => None,
                         };
+                        if field.name == "preset"
+                            && self.instruction_presets.is_some()
+                            && matches!(key, KeyCode::Enter | KeyCode::Char(' '))
+                        {
+                            self.choices = Some(MultiSelect::single(choices, current));
+                            self.error = None;
+                            return;
+                        }
                         let Some(value) = cycle_choice(choices, current, key == KeyCode::Left)
                         else {
                             return;
@@ -219,11 +241,26 @@ impl Config {
                         return;
                     }
                 };
-                self.values.insert(field.name.clone(), value);
+                self.set_choice(value);
                 self.error = None;
             }
             _ => {}
         }
+    }
+
+    fn set_choice(&mut self, value: ArgumentValue) {
+        let field = &self.fields[self.cursor];
+        if field.name == "preset"
+            && let (Some(presets), ArgumentValue::String(selected)) =
+                (self.instruction_presets, &value)
+            && let Some((_, instruction)) = presets.iter().find(|(name, _)| name == selected)
+        {
+            self.values.insert(
+                "instruction".into(),
+                ArgumentValue::String((*instruction).into()),
+            );
+        }
+        self.values.insert(field.name.clone(), value);
     }
 
     pub fn view(&self, height: u16, theme: &Theme) -> Text<'static> {
@@ -237,9 +274,7 @@ impl Config {
         let count = usize::from(height).saturating_sub(lines.len());
         if let Some(editor) = &self.choices {
             let field = &self.fields[self.cursor];
-            let ArgumentKind::MultiSelect { choices } = &field.kind else {
-                unreachable!()
-            };
+            let choices = choices_for(&field.kind);
             lines.extend(editor.view(choices, count, theme, |choice| {
                 choice.escape_debug().to_string()
             }));
@@ -262,11 +297,15 @@ impl Config {
                 }
                 let selected = index == self.cursor;
                 let value = self.value(field);
-                let mut row = match field.kind {
-                    ArgumentKind::String { choices: None }
-                    | ArgumentKind::Integer { .. }
-                    | ArgumentKind::Number
-                    | ArgumentKind::MultiSelect { .. } => {
+                let mut row = match &field.kind {
+                    kind if matches!(
+                        kind,
+                        ArgumentKind::String { choices: None }
+                            | ArgumentKind::Integer { .. }
+                            | ArgumentKind::Number
+                            | ArgumentKind::MultiSelect { .. }
+                    ) || (field.name == "preset" && self.instruction_presets.is_some()) =>
+                    {
                         let display = value.map(display_value);
                         let mut row = field_row(
                             &label,
@@ -340,6 +379,16 @@ impl Config {
     }
 }
 
+fn choices_for(kind: &ArgumentKind) -> &[String] {
+    match kind {
+        ArgumentKind::MultiSelect { choices }
+        | ArgumentKind::String {
+            choices: Some(choices),
+        } => choices,
+        _ => unreachable!(),
+    }
+}
+
 pub fn display_value(value: &ArgumentValue) -> String {
     match value {
         ArgumentValue::Boolean(value) => value.to_string(),
@@ -369,6 +418,43 @@ fn parse(field: &ProducerArgument, input: &str) -> Result<ArgumentValue> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ai_preset_copies_editable_text_and_undo_restores_both_fields() {
+        let preset = ProducerArgument {
+            name: "preset".into(),
+            description: String::new(),
+            required: false,
+            kind: ArgumentKind::String {
+                choices: Some(vec!["Custom".into(), "Filename to title".into()]),
+            },
+            value: Some(ArgumentValue::String("Custom".into())),
+        };
+        let instruction = ProducerArgument {
+            name: "instruction".into(),
+            description: String::new(),
+            required: true,
+            kind: ArgumentKind::String { choices: None },
+            value: None,
+        };
+        let mut config = Config::new(
+            "ai".into(),
+            "AI Instructions".into(),
+            vec![preset, instruction],
+            BTreeMap::new(),
+        );
+        config.instruction_presets = Some(&tagwise_producer_manager::AI_INSTRUCTION_PRESETS);
+        config.key(KeyCode::Enter);
+        config.key(KeyCode::Down);
+        config.key(KeyCode::Enter);
+        assert!(display_value(&config.values["instruction"]).starts_with("Fill missing titles"));
+        config.key(KeyCode::Char('u'));
+        assert!(config.values.is_empty());
+        config.key(KeyCode::Char('R'));
+        config.key(KeyCode::Down);
+        config.key(KeyCode::Enter);
+        assert!(config.typing());
+    }
 
     #[test]
     fn separator_picker_preserves_literal_values_and_committed_edits() {

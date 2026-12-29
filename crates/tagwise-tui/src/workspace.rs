@@ -55,8 +55,8 @@ impl Workspace<'_> {
     }
 
     pub fn searchable(&self) -> bool {
-        if self.settings.is_some() {
-            true
+        if let Some(settings) = self.settings {
+            settings.searchable()
         } else if let Some(screen) = self.history {
             !screen.running() && !screen.confirming()
         } else if let Some(screen) = self.apply {
@@ -91,6 +91,9 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         last_find,
     } = workspace;
     let area = frame.area();
+    if let Some(chat) = review.and_then(Review::assistant_panel) {
+        chat.clear_area();
+    }
     frame.buffer_mut().set_style(area, theme.background);
     let section = if settings.is_some() {
         "Settings"
@@ -115,8 +118,8 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
     let review_shortcuts = review.map(Review::shortcuts);
     let shortcuts = if search.is_some() {
         "Enter Jump to match  ·  Esc Cancel search"
-    } else if settings.is_some() {
-        "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  Enter/Space/←/→ Change  ·  d Defaults  ·  u/R Undo/redo  ·  Esc Back"
+    } else if let Some(settings) = settings {
+        settings.shortcuts()
     } else if let Some(history) = history {
         history.shortcuts()
     } else if let Some(apply) = apply {
@@ -328,7 +331,9 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         " Preferences "
     } else if history.is_some() {
         " Operation history "
-    } else if review.is_some_and(Review::editing) {
+    } else if review.is_some_and(Review::in_tag_summary) {
+        " Tag Summary "
+    } else if review.is_some_and(Review::editing_proposal) {
         " Edit proposal "
     } else if review.is_some() {
         " Operation review "
@@ -396,7 +401,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
     .areas(content_area);
     let view = |height| {
         if let Some(settings) = settings {
-            settings.view(theme)
+            settings.view(height, theme)
         } else if let Some(history) = history {
             history.view(height, theme)
         } else if let Some(review) = review {
@@ -409,6 +414,26 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
             welcome.view(height, theme)
         }
     };
+    let mut content_area = content_area;
+    if settings.is_none()
+        && apply.is_none()
+        && let Some(chat) = review.and_then(Review::assistant_panel)
+    {
+        let height = content_area.height;
+        let panel_height = if chat.focused {
+            (height - height / 3).max(5)
+        } else {
+            (height / 3).clamp(5, 10)
+        }
+        .min(height);
+        if panel_height >= 4 {
+            let [list, panel] =
+                Layout::vertical([Constraint::Min(0), Constraint::Length(panel_height)])
+                    .areas(content_area);
+            chat.draw(frame, panel, theme);
+            content_area = list;
+        }
+    }
     let height = content_area.height;
     let mut text = if let Some(query) = live_query.as_ref().filter(|_| apply.is_none()) {
         if settings.is_none() && history.is_none() && apply.is_none() {
@@ -486,7 +511,9 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         .or_else(|| {
             producers.and_then(|screen| {
                 screen.confirmation(theme).map(|text| {
-                    let title = if screen.templates_open() {
+                    let title = if screen.has_run_preview() {
+                        " AI run preview "
+                    } else if screen.templates_open() {
                         " Delete template "
                     } else {
                         " Remove producer "
@@ -504,7 +531,12 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         let [overlay] = Layout::horizontal([Constraint::Length(64.min(area.width))])
             .flex(Flex::Center)
             .areas(area);
-        let [overlay] = Layout::vertical([Constraint::Length(9.min(area.height))])
+        let height = if producers.is_some_and(Producers::has_run_preview) {
+            13
+        } else {
+            9
+        };
+        let [overlay] = Layout::vertical([Constraint::Length(height.min(area.height))])
             .flex(Flex::Center)
             .areas(overlay);
         let panel = theme.panel(title);
@@ -518,6 +550,14 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
             Paragraph::new(Line::styled("[y] OK    [n] No", theme.accent)).centered(),
             buttons,
         );
+    }
+    if settings.is_none()
+        && apply.is_none()
+        && history.is_none()
+        && help.is_none()
+        && let Some(chat) = review.and_then(Review::question_panel)
+    {
+        chat.draw_question(frame, theme);
     }
     if let Some(scroll) = help {
         let [overlay] = Layout::horizontal([Constraint::Length(body.width.min(76))])

@@ -1,0 +1,20 @@
+[package]
+name = "tagwise-review"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+rusqlite.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tagwise-core = { path = "../tagwise-core" }
+tagwise-database = { path = "../tagwise-database" }
+tagwise-operations = { path = "../tagwise-operations" }
+tagwise-metadata = { path = "../tagwise-metadata" }
+tagwise-llm = { path = "../tagwise-llm" }
+
+[dev-dependencies]
+tempfile = "3"
