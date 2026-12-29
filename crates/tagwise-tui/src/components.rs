@@ -581,6 +581,7 @@ mod tests {
             ThemeChoice::Midnight,
             ThemeChoice::Forest,
             ThemeChoice::Paper,
+            ThemeChoice::RetroVinyl,
         ] {
             let theme = Theme::new(choice);
             let mut buffer = Buffer::empty(area);
