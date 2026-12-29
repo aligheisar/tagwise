@@ -131,8 +131,9 @@ batch. Rollback checks for conflicts before changing files.
 
 Press `,` while browsing Libraries, Overview, Review, History, or Producers to
 open Settings. Select **Theme** and use the left or right arrow to switch
-between Classic, Midnight, Forest, and Paper. The theme updates immediately
-and is saved for your next session. Press `d` to restore defaults or `Esc` to go back.
+between Classic, Midnight, Forest, Paper, and Retro Vinyl. The theme updates
+immediately and is saved for your next session. Press `d` to restore defaults
+or `Esc` to go back.
 
 The Rust TUI writes its log to
 `${XDG_CACHE_HOME:-~/.cache}/tagwise/logs/tagwise.log`.

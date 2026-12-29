@@ -28,6 +28,7 @@ pub enum ThemeChoice {
     Midnight,
     Forest,
     Paper,
+    RetroVinyl,
     #[default]
     #[serde(other)]
     Classic,
@@ -40,6 +41,7 @@ impl ThemeChoice {
             Self::Midnight => "Midnight",
             Self::Forest => "Forest",
             Self::Paper => "Paper",
+            Self::RetroVinyl => "Retro Vinyl",
         }
     }
 
@@ -47,8 +49,9 @@ impl ThemeChoice {
         match (self, backwards) {
             (Self::Classic, false) | (Self::Forest, true) => Self::Midnight,
             (Self::Midnight, false) | (Self::Paper, true) => Self::Forest,
-            (Self::Forest, false) | (Self::Classic, true) => Self::Paper,
-            (Self::Paper, false) | (Self::Midnight, true) => Self::Classic,
+            (Self::Forest, false) | (Self::RetroVinyl, true) => Self::Paper,
+            (Self::Paper, false) | (Self::Classic, true) => Self::RetroVinyl,
+            (Self::RetroVinyl, false) | (Self::Midnight, true) => Self::Classic,
         }
     }
 
@@ -113,6 +116,21 @@ impl ThemeChoice {
                 border: rgb(0x8b7060),
                 selection: rgb(0xe6dccb),
                 selected_text: rgb(0x282018),
+            },
+            Self::RetroVinyl => Palette {
+                background: rgb(0x192f28),
+                text: rgb(0xf6e2b9),
+                muted: rgb(0xc8b48d),
+                accent: rgb(0xffa06b),
+                heading: rgb(0xffd18a),
+                folder: rgb(0xe8cda2),
+                success: rgb(0xb7d396),
+                warning: rgb(0xffbd58),
+                danger: rgb(0xff9d91),
+                search: rgb(0x514020),
+                border: rgb(0x9b8052),
+                selection: rgb(0x592c25),
+                selected_text: rgb(0xffedcd),
             },
         }
     }

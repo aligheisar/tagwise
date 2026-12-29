@@ -466,9 +466,11 @@ mod tests {
             (KeyCode::Right, ThemeChoice::Midnight),
             (KeyCode::Right, ThemeChoice::Forest),
             (KeyCode::Right, ThemeChoice::Paper),
+            (KeyCode::Right, ThemeChoice::RetroVinyl),
             (KeyCode::Right, ThemeChoice::Classic),
+            (KeyCode::Left, ThemeChoice::RetroVinyl),
             (KeyCode::Left, ThemeChoice::Paper),
-            (KeyCode::Char('u'), ThemeChoice::Classic),
+            (KeyCode::Char('u'), ThemeChoice::RetroVinyl),
         ] {
             screen.key(key, &conn, &mut preferences);
             assert_eq!(preferences.theme, expected);
