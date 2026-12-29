@@ -341,6 +341,16 @@ pub fn validate(
     validate_with_vacancy(root, library_id, operation, None)
 }
 
+/// Check a proposal against the indexed file attributes without reading its contents.
+/// Execution still verifies the full content hash.
+pub fn validate_indexed_attributes(
+    root: &Path,
+    library_id: &str,
+    operation: &Operation,
+) -> Result<ValidatedOperation, ValidationError> {
+    validate_operation(root, library_id, operation, None, false)
+}
+
 fn validate_with_vacancy(
     root: &Path,
     library_id: &str,

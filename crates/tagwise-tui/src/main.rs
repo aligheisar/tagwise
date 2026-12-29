@@ -222,6 +222,16 @@ fn run() -> Result<()> {
                     }
                     KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
                     KeyCode::Down | KeyCode::Char('j') => *scroll = scroll.saturating_add(1),
+                    KeyCode::PageUp => {
+                        *scroll =
+                            scroll.saturating_sub(terminal.size()?.height.saturating_sub(8).max(1))
+                    }
+                    KeyCode::PageDown => {
+                        *scroll =
+                            scroll.saturating_add(terminal.size()?.height.saturating_sub(8).max(1))
+                    }
+                    KeyCode::Home => *scroll = 0,
+                    KeyCode::End => *scroll = u16::MAX,
                     _ => {}
                 }
                 continue;
@@ -349,9 +359,10 @@ fn run() -> Result<()> {
                 && !history.as_ref().is_some_and(history::History::running)
                 && apply.is_none()
                 && !scan_running;
-            if can_navigate && matches!(key.code, KeyCode::Char('1'..='5')) {
+            if can_navigate && matches!(key.code, KeyCode::Char('1'..='6')) {
                 let target = key.code;
-                if matches!(target, KeyCode::Char('2'..='4')) && welcome.active_library().is_none()
+                if matches!(target, KeyCode::Char('2'..='4' | '6'))
+                    && welcome.active_library().is_none()
                 {
                     continue;
                 }
@@ -387,6 +398,15 @@ fn run() -> Result<()> {
                                 &plugins.conn,
                                 library.id.clone(),
                                 preferences.history_layout,
+                            )
+                        });
+                    }
+                    KeyCode::Char('6') => {
+                        review = welcome.active_library().map(|library| {
+                            review::Review::open_tag_summary(
+                                &plugins.conn,
+                                library.id.clone(),
+                                preferences.initial_review,
                             )
                         });
                     }
@@ -466,6 +486,8 @@ fn run() -> Result<()> {
                 if !screen.running() {
                     match key.code {
                         KeyCode::Char('q') if !screen.typing() => break,
+                        KeyCode::Enter
+                            if screen.in_tag_summary() && key.kind != KeyEventKind::Press => {}
                         _ if screen.editing() => screen.key(
                             components::Autocomplete::navigation_key(key, screen.typing()),
                             &mut plugins.conn,

@@ -1,7 +1,7 @@
 use ratatui::{
     Frame,
     layout::{Constraint, Flex, Layout},
-    text::Line,
+    text::{Line, Span},
     widgets::{Clear, Paragraph, Wrap},
 };
 
@@ -62,7 +62,7 @@ impl Workspace<'_> {
         } else if let Some(screen) = self.apply {
             !screen.running() && !screen.confirming()
         } else if let Some(screen) = self.review {
-            !screen.running() && !screen.typing()
+            screen.searchable()
         } else if self.scan.is_some_and(Scan::running) {
             false
         } else if let Some(screen) = self.producers {
@@ -96,6 +96,8 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         "Settings"
     } else if history.is_some() {
         "History"
+    } else if review.is_some_and(Review::in_tag_summary) {
+        "Tag Summary"
     } else if review.is_some() {
         "Review"
     } else if producers.is_some() {
@@ -140,7 +142,15 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
     } else {
         welcome.shortcuts()
     };
-    let hints = shortcuts
+    let footer_shortcuts =
+        if search.is_none() && settings.is_none() && history.is_none() && apply.is_none() {
+            review
+                .and_then(Review::footer_shortcuts)
+                .unwrap_or(shortcuts)
+        } else {
+            shortcuts
+        };
+    let hints = footer_shortcuts
         .split("  ·  ")
         .filter(|hint| {
             !matches!(
@@ -236,6 +246,14 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
             Line::styled(
                 " 5 Producers",
                 if section == "Producers" {
+                    theme.accent
+                } else {
+                    theme.muted
+                },
+            ),
+            Line::styled(
+                " 6 Tag Summary",
+                if section == "Tag Summary" {
                     theme.accent
                 } else {
                     theme.muted
@@ -502,34 +520,80 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         );
     }
     if let Some(scroll) = help {
-        let [overlay] = Layout::horizontal([Constraint::Length(body.width.min(72))])
+        let [overlay] = Layout::horizontal([Constraint::Length(body.width.min(76))])
             .flex(Flex::Center)
             .areas(body);
-        let [_, overlay, _] = Layout::vertical([
-            Constraint::Percentage(14),
-            Constraint::Percentage(72),
-            Constraint::Percentage(14),
-        ])
-        .areas(overlay);
-        let text = format!(
-            "↑↓ j/k Scroll help  ·  Esc/? Close help\n\n{shortcuts}\n\n\
-             Navigation while browsing\n\
-             See the Navigate sidebar for page shortcuts.\n\
-             Overview, Review and History require an active library.\n\
-             q Quit when available  ·  ↑↓ j/k Move in lists  ·  Home/gg and End/G First/last where supported\n\n\
-             Tree navigation\n\
-             ←/h Collapse or move to parent  ·  →/l Expand\n\n\
-             Search on supported screens\n\
-             / Find  ·  n/N Next/previous match  ·  Esc Clear active match\n\n\
-             Text editing\n\
-             ←/→ Move cursor  ·  Home/End Start/end  ·  Ctrl+←/→ Move by word\n\
-             Backspace Delete character  ·  Delete Clear text  ·  Ctrl+Backspace/Ctrl+W (Ctrl+H in some terminals) Delete previous word\n\n\
-             Confirmations\n\
-             y/Y/Enter Confirm  ·  n/N/Esc Cancel"
-        );
+        let [overlay] = Layout::vertical([Constraint::Length(body.height.saturating_sub(2))])
+            .flex(Flex::Center)
+            .areas(overlay);
         let panel = theme.panel(" Keyboard shortcuts ");
-        let inner = panel.inner(overlay);
-        let paragraph = Paragraph::new(text)
+        let [inner, controls] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)])
+            .areas(panel.inner(overlay));
+        let mut lines = vec![Line::styled(section.to_owned(), theme.heading)];
+        lines.extend(shortcuts.split("  ·  ").map(|hint| {
+            if let Some((keys, action)) = hint.split_once(' ').filter(|_| !hint.ends_with('…')) {
+                help_row(keys, action, theme)
+            } else {
+                Line::raw(hint)
+            }
+        }));
+        for (heading, bindings) in [
+            (
+                "Switch screens",
+                &[
+                    ("1", "Libraries"),
+                    ("2", "Overview"),
+                    ("3", "Review"),
+                    ("4", "History"),
+                    ("5", "Producers"),
+                    ("6", "Tag Summary"),
+                    (",", "Settings"),
+                    ("q", "Quit"),
+                ][..],
+            ),
+            (
+                "Lists and trees",
+                &[
+                    ("↑↓ / j/k", "Move through rows"),
+                    ("Home / gg", "First row"),
+                    ("End / G", "Last row"),
+                    ("← / h", "Collapse or move to parent"),
+                    ("→ / l", "Expand"),
+                ][..],
+            ),
+            (
+                "Search",
+                &[
+                    ("/", "Find on supported screens"),
+                    ("n / N", "Next or previous match"),
+                    ("Esc", "Clear the active match"),
+                ][..],
+            ),
+            (
+                "Text editing",
+                &[
+                    ("← / →", "Move the cursor"),
+                    ("Home / End", "Start or end of text"),
+                    ("Ctrl+← / →", "Move by word"),
+                    ("Backspace", "Delete previous character"),
+                    ("Delete", "Clear text"),
+                    ("Ctrl+W", "Delete previous word"),
+                ][..],
+            ),
+            (
+                "Confirmations",
+                &[("y / Enter", "Confirm"), ("n / Esc", "Cancel")][..],
+            ),
+        ] {
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(heading, theme.heading));
+            lines.extend(
+                bindings
+                    .iter()
+                    .map(|(keys, action)| help_row(keys, action, theme)),
+            );
+        }
+        let paragraph = Paragraph::new(lines)
             .style(theme.text)
             .wrap(Wrap { trim: true });
         let max_scroll = paragraph
@@ -540,5 +604,20 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         frame.buffer_mut().set_style(overlay, theme.background);
         frame.render_widget(panel, overlay);
         frame.render_widget(paragraph.scroll((*scroll, 0)), inner);
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                "↑↓ Scroll  ·  PgUp/PgDn  ·  Esc/? Close",
+                theme.muted,
+            )),
+            controls,
+        );
     }
+}
+
+fn help_row(keys: &str, action: &str, theme: &Theme) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(format!("{keys:<15}"), theme.accent),
+        Span::raw("  "),
+        Span::raw(action.to_owned()),
+    ])
 }
