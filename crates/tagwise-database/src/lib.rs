@@ -1589,9 +1589,8 @@ pub mod operation_store {
                     inverse_paths.insert(file_id, destination);
                 }
             }
-            let producer_id = (!(linked.contains(op.id.as_str())
-                && op.producer_id == MANUAL_REVIEW_PRODUCER))
-                .then_some(op.producer_id.as_str());
+            let producer_id =
+                (op.producer_id != MANUAL_REVIEW_PRODUCER).then_some(op.producer_id.as_str());
             tx.prepare_cached("INSERT INTO operations(id,batch_id,file_id,producer_id,operation_json,review_status,execution_status) VALUES (?1,?2,?3,?4,?5,?6,?7)")?.execute(params![op.id,batch.id,op.file_id,producer_id,json(op)?,status(&op.review)?,status(&op.execution)?])?;
         }
         for (inverse, original) in undo_links {
@@ -1705,16 +1704,65 @@ pub mod operation_store {
         index: usize,
         insert: bool,
     ) -> Result<()> {
+        set_manual_review_many(conn, batch, &[(index, operation.clone())], insert)
+    }
+
+    /// Insert manual edits in ascending order, or remove them in reverse order.
+    /// The caller must supply a transaction.
+    pub fn set_manual_review_many(
+        conn: &Connection,
+        batch: &OperationBatch,
+        edits: &[(usize, Operation)],
+        insert: bool,
+    ) -> Result<()> {
         ensure_current_root(conn, &batch.id)?;
-        if batch.status != BatchStatus::Prepared
-            || load(conn, &batch.id)?.as_ref() != Some(batch)
-            || (insert && index > batch.operations.len())
-            || (!insert && batch.operations.get(index) != Some(operation))
-            || operation.library_id != batch.library_id
+        if batch.status != BatchStatus::Prepared || load(conn, &batch.id)?.as_ref() != Some(batch) {
+            return Err(DatabaseError::Invalid(
+                "manual edit changed; reopen review".into(),
+            ));
+        }
+        let mut operations = batch.operations.clone();
+        for position in 0..edits.len() {
+            let (index, operation) = &edits[if insert {
+                position
+            } else {
+                edits.len() - 1 - position
+            }];
+            write_manual_review(
+                conn,
+                &batch.id,
+                &batch.library_id,
+                &operations,
+                operation,
+                *index,
+                insert,
+            )?;
+            if insert {
+                operations.insert(*index, operation.clone());
+            } else {
+                operations.remove(*index);
+            }
+        }
+        Ok(())
+    }
+
+    fn write_manual_review(
+        conn: &Connection,
+        batch_id: &str,
+        library_id: &str,
+        operations: &[Operation],
+        operation: &Operation,
+        index: usize,
+        insert: bool,
+    ) -> Result<()> {
+        if (insert && index > operations.len())
+            || (!insert && operations.get(index) != Some(operation))
+            || operation.library_id != library_id
             || operation.producer_id != MANUAL_REVIEW_PRODUCER
             || !matches!(
                 operation.kind,
                 tagwise_core::OperationKind::UpdateTags { .. }
+                    | tagwise_core::OperationKind::MoveFile { .. }
             )
             || operation.execution != ExecutionStatus::Pending
         {
@@ -1732,23 +1780,23 @@ pub mod operation_store {
                  JOIN libraries l ON l.id=b.library_id AND l.active=1
                  JOIN files f ON f.id=?2 AND f.library_id=b.library_id
                  WHERE b.id=?5 AND b.state='prepared' AND f.path=?6",
-                params![operation.id, operation.file_id, json(operation)?, status(&operation.review)?, batch.id, operation.target],
+                params![operation.id, operation.file_id, json(operation)?, status(&operation.review)?, batch_id, operation.target],
             )?
         } else {
             conn.execute(
                 "DELETE FROM operations WHERE id=?1 AND batch_id=?2 AND producer_id IS NULL
                  AND json(operation_json)=json(?3)",
-                params![operation.id, batch.id, json(operation)?],
+                params![operation.id, batch_id, json(operation)?],
             )?
         };
         if changed != 1 {
             return Err(DatabaseError::Invalid("could not save manual edit".into()));
         }
-        if insert && index < batch.operations.len() {
+        if insert && index < operations.len() {
             move_review_operations_to_end(
                 conn,
-                &batch.id,
-                std::iter::once(operation).chain(&batch.operations[index..]),
+                batch_id,
+                std::iter::once(operation).chain(&operations[index..]),
             )?;
         }
         Ok(())

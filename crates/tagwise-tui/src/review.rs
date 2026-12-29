@@ -1,3 +1,5 @@
+mod tag_summary;
+
 use crate::settings::InitialReview;
 use crate::settings::ReviewDiffLayout;
 use std::{
@@ -79,6 +81,8 @@ pub struct Review {
     batch: Option<OperationBatch>,
     summary: ReviewSummary,
     tags: HashMap<String, (ExpectedFileState, Tags)>,
+    tag_summary: Option<tag_summary::TagSummary>,
+    track_paths: HashMap<String, String>,
     rows: Vec<(usize, Row)>,
     title_inputs: HashMap<usize, usize>,
     show_all_changes: bool,
@@ -108,6 +112,8 @@ impl Review {
             batch: None,
             summary: ReviewSummary::default(),
             tags: HashMap::new(),
+            tag_summary: None,
+            track_paths: HashMap::new(),
             rows: Vec::new(),
             title_inputs: HashMap::new(),
             show_all_changes: false,
@@ -128,6 +134,22 @@ impl Review {
         let mut screen = Self::new(library);
         screen.initial_review = initial_review;
         screen.load(conn, None);
+        screen
+    }
+
+    pub fn open_tag_summary(
+        conn: &Connection,
+        library: String,
+        initial_review: InitialReview,
+    ) -> Self {
+        let mut screen = Self::new(library);
+        screen.initial_review = initial_review;
+        if let Err(error) = screen.load_library(conn) {
+            screen.message = Some(error.to_string());
+        }
+        let mut summary = tag_summary::TagSummary::new(&screen);
+        summary.set_message(screen.message.take());
+        screen.tag_summary = Some(summary);
         screen
     }
 
@@ -179,16 +201,38 @@ impl Review {
         self.generation.is_some()
     }
     pub fn editing(&self) -> bool {
-        self.metadata_editor.is_some() || self.file_editor_cursor.is_some()
+        self.tag_summary.is_some()
+            || self.metadata_editor.is_some()
+            || self.file_editor_cursor.is_some()
     }
 
     pub fn typing(&self) -> bool {
-        self.metadata_editor
+        self.tag_summary
             .as_ref()
-            .is_some_and(crate::metadata_editor::MetadataEditor::typing)
+            .is_some_and(tag_summary::TagSummary::typing)
+            || self
+                .metadata_editor
+                .as_ref()
+                .is_some_and(crate::metadata_editor::MetadataEditor::typing)
+    }
+
+    pub fn in_tag_summary(&self) -> bool {
+        self.tag_summary.is_some()
+    }
+
+    pub fn searchable(&self) -> bool {
+        !self.running()
+            && !self.typing()
+            && self
+                .tag_summary
+                .as_ref()
+                .is_none_or(tag_summary::TagSummary::searchable)
     }
 
     pub fn can_remove_row(&self) -> bool {
+        if let Some(summary) = &self.tag_summary {
+            return summary.can_remove_group();
+        }
         self.metadata_editor
             .as_ref()
             .is_some_and(|editor| !editor.is_destination())
@@ -217,8 +261,6 @@ impl Review {
 
     fn load(&mut self, conn: &Connection, id: Option<&str>) {
         let result = crate::logging::timed("load review batch", || -> Result<()> {
-            self.root = tagwise_database::active_library(conn, &self.library)?
-                .map(|library| PathBuf::from(library.root));
             self.batches = operation_store::prepared_batches(conn, &self.library)?;
             if let Some(id) = id.or_else(|| self.batches.first().map(String::as_str)) {
                 let batch = operation_store::load(conn, id)?
@@ -229,31 +271,43 @@ impl Review {
                     return Err(anyhow!("batch is no longer available for review"));
                 }
                 self.diagnostics = operation_store::notices(conn, &batch.id)?;
-                self.missing_paths = tagwise_database::missing_file_paths(conn, &self.library)?;
                 self.batch = Some(batch);
-                let files = indexed_files_for_tags(conn, &self.library)?;
-                self.album_counts.clear();
-                for file in files.iter().filter(|file| !file.missing) {
-                    if let Some((_, artist, Some(album), _)) =
-                        tagwise_builtins::organization_tags(&file.metadata.tags)
-                    {
-                        *self
-                            .album_counts
-                            .entry((artist.into(), album.into()))
-                            .or_default() += 1;
-                    }
-                }
-                self.tags = files
-                    .into_iter()
-                    .map(|file| (file.id, (file.state, file.metadata.tags)))
-                    .collect();
             }
+            self.load_library(conn)?;
             Ok(())
         });
         self.rebuild_rows();
         self.cursor = 0;
         self.details_scroll.set(0);
         self.message = result.err().map(|error| error.to_string());
+    }
+
+    fn load_library(&mut self, conn: &Connection) -> Result<()> {
+        self.root = tagwise_database::active_library(conn, &self.library)?
+            .map(|library| PathBuf::from(library.root));
+        self.missing_paths = tagwise_database::missing_file_paths(conn, &self.library)?;
+        let files = indexed_files_for_tags(conn, &self.library)?;
+        self.album_counts.clear();
+        for file in files.iter().filter(|file| !file.missing) {
+            if let Some((_, artist, Some(album), _)) =
+                tagwise_builtins::organization_tags(&file.metadata.tags)
+            {
+                *self
+                    .album_counts
+                    .entry((artist.into(), album.into()))
+                    .or_default() += 1;
+            }
+        }
+        self.track_paths = files
+            .iter()
+            .filter(|file| !file.missing)
+            .map(|file| (file.id.clone(), file.path.clone()))
+            .collect();
+        self.tags = files
+            .into_iter()
+            .map(|file| (file.id, (file.state, file.metadata.tags)))
+            .collect();
+        Ok(())
     }
 
     pub fn batch_to_apply(&mut self) -> Option<OperationBatch> {
@@ -273,9 +327,23 @@ impl Review {
         (self.batch.is_some() && self.summary.organizer).then(|| self.organizer_summary())
     }
 
+    pub fn footer_shortcuts(&self) -> Option<&'static str> {
+        if let Some(summary) = &self.tag_summary {
+            summary.footer_shortcuts()
+        } else if self.running() || self.metadata_editor.is_some() {
+            None
+        } else if self.file_editor_cursor.is_some() {
+            Some("Enter Edit  ·  n Add field  ·  Esc Close")
+        } else {
+            Some("a/r Accept/reject  ·  e Edit  ·  T Tag summary  ·  Enter Apply")
+        }
+    }
+
     pub fn shortcuts(&self) -> std::borrow::Cow<'static, str> {
         let shortcuts = if self.running() {
             "Generating proposals…"
+        } else if let Some(summary) = &self.tag_summary {
+            summary.shortcuts()
         } else if let Some(editor) = &self.metadata_editor {
             if self.file_editor_cursor.is_some() && editor.typing_value() {
                 "Enter Save  ·  Tab Save and edit next  ·  Esc Cancel"
@@ -286,7 +354,7 @@ impl Review {
             "↑↓ j/k Move  ·  Enter Edit change  ·  + Add value  ·  n Add manual field  ·  dd/Delete Remove manual change  ·  u/R Undo/redo  ·  Esc Close"
         } else {
             return format!(
-                "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  -/+ Collapse/expand  ·  {}  ·  a/r Accept/reject  ·  A/D Accept/reject all  ·  u/R Undo/redo  ·  e Edit  ·  Enter Apply  ·  [/] Switch batch  ·  v All proposals/effects  ·  PgUp/PgDn Details  ·  Esc/b Back  ·  q Quit",
+                "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  -/+ Collapse/expand  ·  {}  ·  a/r Accept/reject  ·  A/D Accept/reject all  ·  u/R Undo/redo  ·  e Edit  ·  T Tag summary  ·  Enter Apply  ·  [/] Switch batch  ·  v All proposals/effects  ·  PgUp/PgDn Details  ·  Esc/b Back  ·  q Quit",
                 self.space_shortcut()
             )
             .into();
@@ -303,6 +371,16 @@ impl Review {
     }
 
     pub fn key(&mut self, key: KeyCode, conn: &mut Connection) {
+        if let Some(mut summary) = self.tag_summary.take() {
+            if summary.key(key, self, conn) {
+                self.tag_summary = Some(summary);
+            }
+            return;
+        }
+        if key == KeyCode::Char('T') && !self.editing() {
+            self.tag_summary = Some(tag_summary::TagSummary::new(self));
+            return;
+        }
         if !self.typing()
             && let Some(direction) = Direction::from_key(key)
         {
@@ -841,8 +919,11 @@ impl Review {
         let mut tree = Tree::default();
         let mut groups = Vec::<(&str, Vec<usize>)>::new();
         let mut file_indices = HashMap::new();
+        let manual_destinations = manual_move_destinations(batch);
         for (index, op) in batch.operations.iter().enumerate() {
-            if let OperationKind::MoveFile { destination, .. } = &op.kind {
+            if let OperationKind::MoveFile { destination, .. } = &op.kind
+                && manual_move_destination(op).is_none()
+            {
                 let group = groups.len();
                 groups.push((&op.target, vec![index]));
                 tree.push(destination, TreeItem::Group(group));
@@ -851,7 +932,11 @@ impl Review {
             let file_index = *file_indices.entry(op.target.as_str()).or_insert_with(|| {
                 let index = groups.len();
                 groups.push((&op.target, Vec::new()));
-                tree.push(&op.target, TreeItem::Group(index));
+                let path = manual_destinations
+                    .get(op.target.as_str())
+                    .copied()
+                    .unwrap_or(&op.target);
+                tree.push(path, TreeItem::Group(index));
                 index
             });
             groups[file_index].1.push(index);
@@ -904,6 +989,9 @@ impl Review {
     }
 
     pub fn find(&mut self, query: &crate::components::SearchQuery) -> bool {
+        if let Some(summary) = &mut self.tag_summary {
+            return summary.find(query);
+        }
         if let Some(editor) = &mut self.metadata_editor {
             return editor.find(query);
         }
@@ -1130,6 +1218,12 @@ impl Review {
         let Some(batch) = &self.batch else {
             return Vec::new();
         };
+        let selected = self.rows.get(self.cursor).map(|(_, row)| row);
+        let destinations = if !all && matches!(selected, Some(Row::Folder(_))) {
+            manual_move_destinations(batch)
+        } else {
+            HashMap::new()
+        };
         batch
             .operations
             .iter()
@@ -1138,12 +1232,22 @@ impl Review {
                 if all {
                     return Some(index);
                 }
-                let matches = match self.rows.get(self.cursor).map(|(_, row)| row) {
+                let matches = match selected {
                     Some(Row::Folder(directory)) => {
-                        Path::new(review_path(op)).starts_with(directory)
+                        let path = if matches!(op.kind, OperationKind::MoveFile { .. }) {
+                            review_path(op)
+                        } else {
+                            destinations
+                                .get(op.target.as_str())
+                                .copied()
+                                .unwrap_or(&op.target)
+                        };
+                        Path::new(path).starts_with(directory)
                     }
                     Some(Row::File(target)) => {
-                        &op.target == target && !matches!(op.kind, OperationKind::MoveFile { .. })
+                        &op.target == target
+                            && (!matches!(op.kind, OperationKind::MoveFile { .. })
+                                || manual_move_destination(op).is_some())
                     }
                     Some(Row::Operation(selected)) => index == *selected,
                     Some(Row::Diagnostics | Row::Skipped | Row::Blocked(_)) | None => false,
@@ -1202,14 +1306,18 @@ impl Review {
         };
         if expected.is_empty() || target.is_empty() {
             let insert = expected.is_empty();
-            let (index, op) = &if insert { target } else { expected }[0];
+            let edits = if insert { target } else { expected };
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            operation_store::set_manual_review(&tx, batch, op, *index, insert)?;
+            operation_store::set_manual_review_many(&tx, batch, edits, insert)?;
             tx.commit()?;
             if insert {
-                batch.operations.insert(*index, op.clone());
+                for (index, op) in edits {
+                    batch.operations.insert(*index, op.clone());
+                }
             } else {
-                batch.operations.remove(*index);
+                for (index, _) in edits.iter().rev() {
+                    batch.operations.remove(*index);
+                }
             }
             history.complete(direction);
             self.refresh_rows();
@@ -1266,6 +1374,9 @@ impl Review {
     }
 
     pub fn view(&self, height: u16, theme: &Theme) -> Text<'static> {
+        if let Some(summary) = &self.tag_summary {
+            return summary.view(height, theme);
+        }
         self.render(height, theme, &self.rows, None)
     }
 
@@ -1670,7 +1781,10 @@ impl Review {
         layout: ReviewDiffLayout,
     ) -> ratatui::widgets::Paragraph<'static> {
         crate::components::scrollable_inspector(
-            Text::from(self.detail_lines(theme, layout)),
+            Text::from(self.tag_summary.as_ref().map_or_else(
+                || self.detail_lines(theme, layout),
+                |summary| summary.details(theme),
+            )),
             theme,
             area,
             &self.details_scroll,
@@ -2210,6 +2324,25 @@ fn label(kind: &OperationKind) -> &'static str {
 
 fn organizer_move(op: &Operation) -> bool {
     op.producer_id == "organize-by-artist" && matches!(op.kind, OperationKind::MoveFile { .. })
+}
+
+fn manual_move_destination(op: &Operation) -> Option<&str> {
+    if op.producer_id == operation_store::MANUAL_REVIEW_PRODUCER
+        && op.review != ReviewStatus::Rejected
+        && let OperationKind::MoveFile { destination, .. } = &op.kind
+    {
+        Some(destination)
+    } else {
+        None
+    }
+}
+
+fn manual_move_destinations(batch: &OperationBatch) -> HashMap<&str, &str> {
+    batch
+        .operations
+        .iter()
+        .filter_map(|op| Some((op.target.as_str(), manual_move_destination(op)?)))
+        .collect()
 }
 
 fn review_path(op: &Operation) -> &str {

@@ -305,6 +305,20 @@ fn folder_component(value: &str) -> Option<String> {
     (!name.is_empty() && !reserved(name) && !name.starts_with(".tagwise-")).then(|| name.to_owned())
 }
 
+/// Build a relative artist folder and optional album subfolder using organizer rules.
+pub fn artist_folder(
+    artist: &str,
+    album: Option<&str>,
+) -> Result<std::path::PathBuf, &'static str> {
+    let mut folder = std::path::PathBuf::from(
+        folder_component(artist).ok_or("artist cannot form a safe folder name")?,
+    );
+    if let Some(album) = album {
+        folder.push(folder_component(album).ok_or("album cannot form a safe folder name")?);
+    }
+    Ok(folder)
+}
+
 fn organize(
     files: &[FileSnapshot],
     skip_single_track_albums: bool,
@@ -327,16 +341,9 @@ fn organize(
             let destination = (|| {
                 let (_, artist_tag, album, _) =
                     organization_tags(&file.tags).ok_or("missing artist tag")?;
-                let artist =
-                    folder_component(artist_tag).ok_or("artist cannot form a safe folder name")?;
-                let mut destination = Path::new(&artist).to_path_buf();
-                if let Some(album) = album
-                    && album_counts.get(&(artist_tag, album)) != Some(&1)
-                {
-                    destination.push(
-                        folder_component(album).ok_or("album cannot form a safe folder name")?,
-                    );
-                }
+                let album =
+                    album.filter(|album| album_counts.get(&(artist_tag, *album)) != Some(&1));
+                let mut destination = artist_folder(artist_tag, album)?;
                 destination.push(path.file_name().ok_or("missing filename")?);
                 destination
                     .into_os_string()
