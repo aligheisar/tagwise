@@ -449,6 +449,32 @@ fn adds_duplicate_producer_steps_from_an_empty_selection() {
     assert!(!screen.contains("Producer configuration"));
 }
 
+#[test]
+fn switches_from_tag_summary_to_producers_and_edits_steps() {
+    let data = tempfile::tempdir().unwrap();
+    let library = data.path().join("music");
+    std::fs::create_dir(&library).unwrap();
+    for (id, title) in [("alpha", "Alpha Producer"), ("beta", "Beta Producer")] {
+        producer_project(data.path(), id, title, serde_json::json!([]));
+    }
+    run_from_overview(
+        data.path(),
+        &library,
+        &[
+            ("overview", b"6"),
+            ("Space Select", b"5"),
+            ("Press a to add a producer", b"a"),
+            ("Alpha Producer", b"\r"),
+            ("1. Alpha Producer", b"cc"),
+            ("r Replace", b"G\r"),
+            ("1. Beta Producer", b"u"),
+            ("Alpha", b"R"),
+            ("Beta", b"dd"),
+            ("Press a to add a producer", b"q"),
+        ],
+    );
+}
+
 fn producer_project(data: &std::path::Path, id: &str, title: &str, arguments: serde_json::Value) {
     let project = data.join("plugins").join(id);
     std::fs::create_dir_all(project.join("src")).unwrap();

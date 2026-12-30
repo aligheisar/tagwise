@@ -38,6 +38,7 @@ pub struct Producers {
     steps: Vec<ProducerStep>,
     undo: Undo<Vec<ProducerStep>>,
     picker: Option<usize>,
+    replacing_step: bool,
     templates: Option<(Vec<Template>, usize)>,
     template_name: Option<TextInput>,
     deleting_template: bool,
@@ -73,6 +74,7 @@ impl Producers {
             steps: Vec::new(),
             undo: Undo::default(),
             picker: None,
+            replacing_step: false,
             templates: None,
             template_name: None,
             deleting_template: false,
@@ -137,7 +139,12 @@ impl Producers {
         ));
     }
 
-    pub fn begin_picker(&mut self) {
+    pub fn begin_picker(&mut self, replace: bool) {
+        if replace && self.steps.is_empty() {
+            self.show_message("Add a producer before replacing a step");
+            return;
+        }
+        self.replacing_step = replace;
         self.details_scroll.set(0);
         self.message = None;
         self.picker = Some(0);
@@ -298,12 +305,16 @@ impl Producers {
         self.config = Some(config);
     }
 
-    fn add_step(&mut self, app: &App, producer_id: String) -> Result<()> {
+    fn choose_producer(&mut self, app: &App, producer_id: String) -> Result<()> {
         let step = app.new_producer_step(&self.catalog, producer_id)?;
         let before = self.steps.clone();
-        self.steps.push(step);
+        if std::mem::take(&mut self.replacing_step) {
+            self.steps[self.cursor] = step;
+        } else {
+            self.steps.push(step);
+            self.cursor = self.steps.len() - 1;
+        }
         self.undo.record(before, self.steps.clone());
-        self.cursor = self.steps.len() - 1;
         self.picker = None;
         self.begin_arguments();
         Ok(())
@@ -338,6 +349,9 @@ impl Producers {
             };
         }
         if self.picker.is_some() {
+            if self.replacing_step {
+                return "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  PgUp/PgDn Scroll details  ·  Enter Replace  ·  n Create  ·  dd/Delete Remove  ·  Esc Back";
+            }
             return "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  PgUp/PgDn Scroll details  ·  Enter Add  ·  n Create  ·  dd/Delete Remove  ·  Esc Back";
         }
         self.config.as_ref().map_or("", Config::shortcuts)
@@ -439,11 +453,12 @@ impl Producers {
             match key {
                 KeyCode::Esc => {
                     self.picker = None;
+                    self.replacing_step = false;
                     self.message = None;
                 }
                 KeyCode::Enter => {
                     if let Some(id) = self.ids.get(cursor).cloned()
-                        && let Err(error) = self.add_step(app, id)
+                        && let Err(error) = self.choose_producer(app, id)
                     {
                         self.show_message(&error.to_string());
                     }
@@ -548,6 +563,7 @@ impl Producers {
         refreshed.steps = std::mem::take(&mut self.steps);
         refreshed.cursor = self.cursor;
         refreshed.picker = self.picker;
+        refreshed.replacing_step = self.replacing_step;
         refreshed.undo = std::mem::take(&mut self.undo);
         *self = refreshed;
     }
