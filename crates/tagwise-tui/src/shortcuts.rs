@@ -4,6 +4,8 @@ use std::time::{Duration, Instant};
 // Carry modified editing keys through the existing KeyCode handlers.
 pub const DELETE_WORD: KeyCode = KeyCode::Char('\u{17}');
 pub const PREVIOUS_WORD: KeyCode = KeyCode::Char('\u{02}');
+pub const REPLACE_PRODUCER: KeyCode = KeyCode::Char('\u{03}');
+
 pub const NEXT_WORD: KeyCode = KeyCode::Char('\u{06}');
 
 #[derive(Default)]
@@ -22,6 +24,7 @@ impl Shortcuts {
         typing: bool,
         remove: bool,
         working: bool,
+        replace_producer: bool,
     ) -> Option<KeyCode> {
         // Some terminals send Ctrl+H for Ctrl+Backspace.
         if key.code == DELETE_WORD
@@ -47,7 +50,9 @@ impl Shortcuts {
         let prefix = !typing
             && !working
             && key.modifiers.is_empty()
-            && (key.code == KeyCode::Char('g') || (remove && key.code == KeyCode::Char('d')));
+            && (key.code == KeyCode::Char('g')
+                || (remove && key.code == KeyCode::Char('d'))
+                || (replace_producer && key.code == KeyCode::Char('c')));
         if !prefix {
             self.clear();
             return Some(key.code);
@@ -58,10 +63,10 @@ impl Shortcuts {
         if self.pending.take().is_some_and(|(previous, time)| {
             previous == key.code && time.elapsed() < Duration::from_secs(1)
         }) {
-            return Some(if key.code == KeyCode::Char('g') {
-                KeyCode::Home
-            } else {
-                KeyCode::Delete
+            return Some(match key.code {
+                KeyCode::Char('g') => KeyCode::Home,
+                KeyCode::Char('d') => KeyCode::Delete,
+                _ => REPLACE_PRODUCER,
             });
         }
         self.pending = Some((key.code, Instant::now()));
@@ -77,31 +82,31 @@ mod tests {
     fn resolves_only_consecutive_prefixes_outside_text_inputs() {
         let mut shortcuts = Shortcuts::default();
         let event = |character| KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE);
-        assert_eq!(shortcuts.key(event('g'), false, true, false), None);
+        assert_eq!(shortcuts.key(event('g'), false, true, false, false), None);
         assert_eq!(
-            shortcuts.key(event('j'), false, true, false),
+            shortcuts.key(event('j'), false, true, false, false),
             Some(KeyCode::Char('j'))
         );
-        assert_eq!(shortcuts.key(event('g'), false, true, false), None);
+        assert_eq!(shortcuts.key(event('g'), false, true, false, false), None);
         assert_eq!(
-            shortcuts.key(event('g'), false, true, false),
+            shortcuts.key(event('g'), false, true, false, false),
             Some(KeyCode::Home)
         );
-        assert_eq!(shortcuts.key(event('d'), false, true, false), None);
+        assert_eq!(shortcuts.key(event('d'), false, true, false, false), None);
         let mut repeat = event('d');
         repeat.kind = KeyEventKind::Repeat;
-        assert_eq!(shortcuts.key(repeat, false, true, false), None);
+        assert_eq!(shortcuts.key(repeat, false, true, false, false), None);
         assert_eq!(
-            shortcuts.key(event('d'), false, true, false),
+            shortcuts.key(event('d'), false, true, false, false),
             Some(KeyCode::Delete)
         );
         assert_eq!(
-            shortcuts.key(event('d'), false, false, false),
+            shortcuts.key(event('d'), false, false, false, false),
             Some(KeyCode::Char('d'))
         );
         for character in ['g', 'd'] {
             assert_eq!(
-                shortcuts.key(event(character), true, false, false),
+                shortcuts.key(event(character), true, false, false, false),
                 Some(KeyCode::Char(character))
             );
         }
@@ -115,8 +120,8 @@ mod tests {
         let mut input = TextInput::new("one  東京 three".into(), InputKind::Text);
         for code in [KeyCode::Left, KeyCode::Left, KeyCode::Left, KeyCode::Right] {
             let event = KeyEvent::new(code, KeyModifiers::CONTROL);
-            assert_eq!(shortcuts.key(event, false, false, false), Some(code));
-            input.key(shortcuts.key(event, true, false, false).unwrap());
+            assert_eq!(shortcuts.key(event, false, false, false, false), Some(code));
+            input.key(shortcuts.key(event, true, false, false, false).unwrap());
         }
         input.key(KeyCode::Char('!'));
         assert_eq!(input.value(), "one  !東京 three");
@@ -129,14 +134,14 @@ mod tests {
         let mut shortcuts = Shortcuts::default();
         let backspace = KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE);
         assert_eq!(
-            shortcuts.key(backspace, true, false, false),
+            shortcuts.key(backspace, true, false, false, false),
             Some(KeyCode::Backspace)
         );
 
         for code in [KeyCode::Backspace, KeyCode::Char('h'), KeyCode::Char('w')] {
             let event = KeyEvent::new(code, KeyModifiers::CONTROL);
-            assert_eq!(shortcuts.key(event, false, false, false), None);
-            let key = shortcuts.key(event, true, false, false).unwrap();
+            assert_eq!(shortcuts.key(event, false, false, false, false), None);
+            let key = shortcuts.key(event, true, false, false, false).unwrap();
             for (start, kind, expected) in [
                 ("Björk 東京  ", InputKind::Text, "Björk "),
                 ("-1234", InputKind::Integer, ""),

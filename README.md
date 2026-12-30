@@ -35,7 +35,7 @@ tag can also split values that originally contained a comma.
 ## Library picker
 
 Tagwise remembers the selected library across launches. Number keys
-`1`–`5` open Libraries, Overview, Review, History, and Producers.
+`1`–`6` open Libraries, Overview, Review, History, Producers, and Tag Summary.
 
 | Key | Action |
 | --- | --- |
@@ -64,7 +64,8 @@ producer. Producers with arguments open their configuration page. You can add th
 times and give each step its own arguments.
 
 Use `↑`/`↓` or `j`/`k` to browse steps, uppercase `J`/`K` to reorder them,
-`Enter` to reopen configuration, and `Delete` to remove a step. Use `r` to
+`Enter` to reopen configuration, `cc` to replace the selected step, and
+`dd` or `Delete` to remove a step. Use `r` to
 refresh discovery. In the picker, press `Delete` on a custom producer, then
 `Enter` to confirm removal or `Esc` to cancel.
 Press `Esc` or `b` to go back. Tagwise keeps the step list for the current session.

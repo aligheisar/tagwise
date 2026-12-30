@@ -345,7 +345,7 @@ fn run() -> Result<()> {
                 }
             };
             if let Some(prompt) = &mut search {
-                if let Some(code) = shortcuts.key(key, true, false, false)
+                if let Some(code) = shortcuts.key(key, true, false, false, false)
                     && prompt.key(code, &mut find)
                 {
                     if code == KeyCode::Enter {
@@ -384,14 +384,21 @@ fn run() -> Result<()> {
                 search = Some(components::Search::new());
                 continue;
             }
-            let Some(code) = shortcuts.key(key, typing, remove, working) else {
+            let replace_producer = settings.is_none()
+                && history.is_none()
+                && apply.is_none()
+                && review.is_none()
+                && producers
+                    .as_ref()
+                    .is_some_and(|screen| !screen.editing() && !screen.loading());
+            let Some(code) = shortcuts.key(key, typing, remove, working, replace_producer) else {
                 continue;
             };
             let key = crossterm::event::KeyEvent { code, ..key };
             // Global navigation is available while browsing.
             let can_navigate = !typing
                 && !welcome.editing()
-                && !review.as_ref().is_some_and(|s| s.editing() || s.running())
+                && !review.as_ref().is_some_and(|s| s.blocks_navigation())
                 && !producers
                     .as_ref()
                     .is_some_and(|s| s.editing() || s.loading())
@@ -595,7 +602,8 @@ fn run() -> Result<()> {
                                 screen.show_message("Open a library before generating proposals");
                             }
                         }
-                        KeyCode::Char('a') => screen.begin_picker(),
+                        KeyCode::Char('a') => screen.begin_picker(false),
+                        shortcuts::REPLACE_PRODUCER => screen.begin_picker(true),
                         KeyCode::Char('t') => screen.begin_templates(&app),
                         KeyCode::Char('s') => screen.begin_save_template(),
                         KeyCode::Enter => screen.begin_arguments(),

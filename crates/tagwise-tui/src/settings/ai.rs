@@ -438,14 +438,17 @@ impl AiSettings {
                     {
                         value = format!("{}▏", "•".repeat(draft.value().chars().count().min(24)));
                     }
-                    field_row(
-                        row.label(self.config.provider),
-                        (!value.is_empty()).then_some(value.as_str()),
-                        input.map(|input| (false, input)),
-                        0,
-                        selected,
-                        theme,
-                    )
+                    let label = row.label(self.config.provider);
+                    let mut spans =
+                        Vec::from(theme.key_value(label, value.escape_debug().to_string()));
+                    if let Some(input) = input {
+                        spans.truncate(1);
+                        spans.extend(input.spans(theme));
+                    }
+                    if matches!(row, Row::Test) {
+                        spans = vec![theme.key_label(label)];
+                    }
+                    theme.list_row(0, selected, spans)
                 },
             ));
         }

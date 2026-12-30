@@ -262,6 +262,17 @@ impl Review {
             || self.assistant.focused
     }
 
+    pub fn blocks_navigation(&self) -> bool {
+        self.running()
+            || self.editing_proposal()
+            || self.revision_menu.is_some()
+            || self.assistant.focused
+            || self
+                .tag_summary
+                .as_ref()
+                .is_some_and(|summary| !summary.searchable())
+    }
+
     pub fn editing_proposal(&self) -> bool {
         self.metadata_editor.is_some() || self.file_editor_cursor.is_some()
     }
