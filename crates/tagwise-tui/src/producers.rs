@@ -729,26 +729,26 @@ impl Producers {
         }
         if let Some(input) = &self.template_name {
             let mut rows: Vec<Line> = lines.into_iter().map(Line::raw).collect();
-            rows.push(Line::from_iter(
-                std::iter::once(Span::raw("Template name: ")).chain(input.spans(theme)),
-            ));
+            rows.push(input.line(Span::raw("Template name: "), theme));
             return Text::from(rows);
         }
         if let Some((templates, cursor)) = &self.templates {
             let count = usize::from(height).saturating_sub(lines.len());
             let mut rows: Vec<Line> = lines.into_iter().map(Line::raw).collect();
-            for (index, template) in crate::list::visible(templates, *cursor, count) {
-                let origin = if template.built_in {
-                    "Built-in"
-                } else {
-                    "Custom"
-                };
-                rows.push(theme.list_row(
-                    0,
-                    index == *cursor,
-                    theme.key_value(template.name.escape_debug(), origin),
-                ));
-            }
+            rows.extend(crate::components::selectable_rows(
+                crate::list::visible(templates, *cursor, count),
+                Some(*cursor),
+                0,
+                theme,
+                |template| {
+                    let origin = if template.built_in {
+                        "Built-in"
+                    } else {
+                        "Custom"
+                    };
+                    theme.key_value(template.name.escape_debug(), origin)
+                },
+            ));
             return Text::from(rows);
         }
         if let Some(diagnostic) = self.catalog.diagnostics().first() {

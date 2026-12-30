@@ -344,19 +344,21 @@ impl History {
                 self.rollback_label(&batch.id, theme),
                 Span::styled(format!(" · {:?}", batch.status), theme.heading),
             ]));
-            for (index, op) in crate::list::visible(&batch.operations, self.cursor, count) {
-                lines.push(theme.list_row(
-                    0,
-                    index == self.cursor,
+            lines.extend(crate::components::selectable_rows(
+                crate::list::visible(&batch.operations, self.cursor, count),
+                Some(self.cursor),
+                0,
+                theme,
+                |op| {
                     [
                         Span::styled(
                             format!("{:?}", op.execution),
                             execution_style(&op.execution, theme),
                         ),
                         Span::raw(format!(" · {}", op.target.escape_debug())),
-                    ],
-                ));
-            }
+                    ]
+                },
+            ));
         } else {
             lines.push(
                 if self.batches.is_empty() {

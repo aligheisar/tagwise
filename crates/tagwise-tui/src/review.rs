@@ -2289,16 +2289,15 @@ impl Review {
             if let Some(title_index) = self.title_inputs.get(&index) {
                 let title = &batch.operations[*title_index];
                 lines.push(title_read(title, theme));
-                lines.push(Line::from(vec![
-                    Span::raw(format!(
+                lines.push(title_rename_flow(
+                    format!(
                         "Proposed title ({}, ",
                         self.proposal_source(title).escape_debug()
-                    )),
-                    apply_status(title, theme),
-                    Span::styled(") → Rename (", theme.muted),
-                    apply_status(op, theme),
-                    Span::raw(")"),
-                ]));
+                    ),
+                    title,
+                    op,
+                    theme,
+                ));
                 lines.push(Line::styled("An accepted rename uses the reviewed destination even if the title edit is skipped.", theme.muted));
             }
             let mut renames: Vec<_> = self
@@ -2308,13 +2307,12 @@ impl Review {
                 .collect();
             renames.sort_unstable();
             for rename in renames {
-                lines.push(Line::from(vec![
-                    Span::raw("Title ("),
-                    apply_status(op, theme),
-                    Span::styled(") → Rename (", theme.muted),
-                    apply_status(&batch.operations[rename], theme),
-                    Span::raw(")"),
-                ]));
+                lines.push(title_rename_flow(
+                    "Title (",
+                    op,
+                    &batch.operations[rename],
+                    theme,
+                ));
             }
         }
         let projected = self
@@ -2380,6 +2378,21 @@ fn title_read(input: &Operation, theme: &Theme) -> Line<'static> {
     ))
 }
 
+fn title_rename_flow(
+    label: impl Into<std::borrow::Cow<'static, str>>,
+    title: &Operation,
+    rename: &Operation,
+    theme: &Theme,
+) -> Line<'static> {
+    Line::from(vec![
+        Span::raw(label),
+        apply_status(title, theme),
+        Span::styled(") → Rename (", theme.muted),
+        apply_status(rename, theme),
+        Span::raw(")"),
+    ])
+}
+
 fn apply_status(operation: &Operation, theme: &Theme) -> Span<'static> {
     let style = match operation.review {
         ReviewStatus::Accepted => theme.success,
@@ -2404,53 +2417,46 @@ fn tag_diff(
     theme: &Theme,
     layout: ReviewDiffLayout,
 ) -> Text<'static> {
-    let after_style = if values.is_empty() {
-        theme.danger
+    let lyrics = field.eq_ignore_ascii_case("lyrics");
+    let display = if lyrics {
+        crate::components::inspector_lyrics
     } else {
-        theme.success
+        display_tag_values
     };
-    if field.eq_ignore_ascii_case("lyrics") {
-        let old = match before {
-            Some(tags) => tags.get(field).map_or_else(
-                || "(unset)".into(),
-                |values| crate::components::inspector_lyrics(values),
-            ),
-            None => "(unavailable)".into(),
-        };
-        let after = if values.is_empty() {
-            "(remove)".into()
-        } else {
-            crate::components::inspector_lyrics(values)
-        };
-        let mut lines = vec![Line::from(theme.key_label("Previous lyrics"))];
-        lines.extend(
-            Text::raw(old)
-                .lines
-                .into_iter()
-                .map(|line| line.style(theme.danger)),
-        );
-        lines.push(Line::default());
-        lines.push(Line::from(theme.key_label("Proposed lyrics")));
-        lines.extend(
-            Text::raw(after)
-                .lines
-                .into_iter()
-                .map(|line| line.style(after_style)),
-        );
-        return Text::from(lines);
-    }
     let old = match before {
         Some(tags) => tags
             .get(field)
-            .map_or_else(|| "(unset)".into(), |values| display_tag_values(values)),
+            .map_or_else(|| "(unset)".into(), |values| display(values)),
         None => "(unavailable)".into(),
     };
-    let after = if values.is_empty() {
+    let removed = values.is_empty();
+    let after = if removed {
         "(remove)".into()
     } else {
-        display_tag_values(values)
+        display(values)
     };
-    value_diff(field, old, after, values.is_empty(), theme, layout)
+    if lyrics {
+        let after_style = if removed { theme.danger } else { theme.success };
+        let mut lines = Vec::new();
+        for (heading, value, style) in [
+            ("Previous lyrics", old, theme.danger),
+            ("Proposed lyrics", after, after_style),
+        ] {
+            if !lines.is_empty() {
+                lines.push(Line::default());
+            }
+            lines.push(Line::from(theme.key_label(heading)));
+            lines.extend(
+                Text::raw(value)
+                    .lines
+                    .into_iter()
+                    .map(|line| line.style(style)),
+            );
+        }
+        Text::from(lines)
+    } else {
+        value_diff(field, old, after, removed, theme, layout)
+    }
 }
 
 fn location_diff(

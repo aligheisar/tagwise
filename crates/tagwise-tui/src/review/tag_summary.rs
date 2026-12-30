@@ -7,7 +7,7 @@ use tagwise_app::{
 
 use super::*;
 use crate::{
-    components::{Edit, InputKind, TextInput},
+    components::{Edit, InputKind, TextInput, checkbox_marker, selectable_rows},
     list::{self, Viewport},
 };
 
@@ -661,26 +661,24 @@ impl TagSummary {
                 if self.groups.is_empty() {
                     lines.push(Line::raw("No indexed tracks in this library"));
                 }
-                lines.extend(
-                    self.viewport
-                        .visible(
-                            &self.groups,
-                            self.cursor,
-                            height.saturating_sub(lines.len()),
-                        )
-                        .map(|(index, group)| {
-                            let mark = if self.selected.contains(&group.key) {
-                                "[x]"
-                            } else {
-                                "[ ]"
-                            };
-                            row(
-                                format!("{mark}  {:>5}  {}", group.tracks.len(), group.key.label()),
-                                index == self.cursor,
-                                theme,
-                            )
-                        }),
-                );
+                lines.extend(selectable_rows(
+                    self.viewport.visible(
+                        &self.groups,
+                        self.cursor,
+                        height.saturating_sub(lines.len()),
+                    ),
+                    Some(self.cursor),
+                    0,
+                    theme,
+                    |group| {
+                        let mark = checkbox_marker(self.selected.contains(&group.key));
+                        [Span::raw(format!(
+                            "{mark}  {:>5}  {}",
+                            group.tracks.len(),
+                            group.key.label()
+                        ))]
+                    },
+                ));
             }
             Mode::Tracks(index) => {
                 let group = &self.groups[*index];
@@ -689,32 +687,33 @@ impl TagSummary {
                     group.key.label(),
                     group.tracks.len()
                 )));
-                lines.extend(
-                    self.viewport
-                        .visible(
-                            &group.tracks,
-                            self.detail_cursor,
-                            height.saturating_sub(lines.len()),
-                        )
-                        .map(|(index, track)| {
-                            row(
-                                self.tracks[*track].path.escape_debug().to_string(),
-                                index == self.detail_cursor,
-                                theme,
-                            )
-                        }),
-                );
+                lines.extend(selectable_rows(
+                    self.viewport.visible(
+                        &group.tracks,
+                        self.detail_cursor,
+                        height.saturating_sub(lines.len()),
+                    ),
+                    Some(self.detail_cursor),
+                    0,
+                    theme,
+                    |track| {
+                        [Span::raw(
+                            self.tracks[*track].path.escape_debug().to_string(),
+                        )]
+                    },
+                ));
             }
             Mode::Copy(cursor) => {
                 lines.push(Line::raw("Copy from another field into missing tags"));
                 let sources = self.copy_sources();
-                lines.extend(
+                lines.extend(selectable_rows(
                     self.viewport
-                        .visible(&sources, *cursor, height.saturating_sub(lines.len()))
-                        .map(|(index, source)| {
-                            row(source.replace('_', " "), index == *cursor, theme)
-                        }),
-                );
+                        .visible(&sources, *cursor, height.saturating_sub(lines.len())),
+                    Some(*cursor),
+                    0,
+                    theme,
+                    |source| [Span::raw(source.replace('_', " "))],
+                ));
             }
             Mode::Destination(input, groups) => {
                 let action = if groups.len() > 1 {
@@ -726,9 +725,7 @@ impl TagSummary {
                     "{action} · {} selected group(s)",
                     groups.len()
                 )));
-                let mut line = Line::raw("Value  ");
-                line.spans.extend(input.spans(theme));
-                lines.push(line);
+                lines.push(input.line(Span::raw("Value  "), theme));
             }
             Mode::Preview { changes } => {
                 lines.push(Line::raw(format!(
@@ -741,35 +738,30 @@ impl TagSummary {
                         theme.warning,
                     ));
                 }
-                lines.extend(
-                    self.viewport
-                        .visible(
-                            changes,
-                            self.detail_cursor,
-                            height.saturating_sub(lines.len()),
-                        )
-                        .map(|(index, change)| {
-                            row(
-                                format!(
-                                    "{}  ·  {}",
-                                    self.tracks[change.track].path.escape_debug(),
-                                    change.destination.as_ref().map_or_else(
-                                        || format!(
-                                            "{} → {}",
-                                            display_tag_values(&change.before),
-                                            display_tag_values(&change.after)
-                                        ),
-                                        |destination| format!(
-                                            "Move → {}",
-                                            destination.escape_debug()
-                                        ),
-                                    ),
+                lines.extend(selectable_rows(
+                    self.viewport.visible(
+                        changes,
+                        self.detail_cursor,
+                        height.saturating_sub(lines.len()),
+                    ),
+                    Some(self.detail_cursor),
+                    0,
+                    theme,
+                    |change| {
+                        [Span::raw(format!(
+                            "{}  ·  {}",
+                            self.tracks[change.track].path.escape_debug(),
+                            change.destination.as_ref().map_or_else(
+                                || format!(
+                                    "{} → {}",
+                                    display_tag_values(&change.before),
+                                    display_tag_values(&change.after)
                                 ),
-                                index == self.detail_cursor,
-                                theme,
-                            )
-                        }),
-                );
+                                |destination| format!("Move → {}", destination.escape_debug()),
+                            ),
+                        ))]
+                    },
+                ));
             }
         }
         lines.truncate(height);
@@ -826,10 +818,6 @@ fn values_for_album_artist(tags: &Tags) -> BTreeSet<String> {
         .filter(|value| !value.trim().is_empty())
         .cloned()
         .collect()
-}
-
-fn row(label: String, focused: bool, theme: &Theme) -> Line<'static> {
-    theme.list_row(0, focused, [Span::raw(label)])
 }
 
 #[cfg(test)]

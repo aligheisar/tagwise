@@ -340,29 +340,29 @@ impl Welcome {
             lines.push(crate::components::Status::Muted.line("No libraries registered", theme));
         } else {
             let count = usize::from(height).saturating_sub(lines.len()).max(1);
-            for (index, library) in crate::list::visible(&self.libraries, self.cursor, count) {
-                let active = if Some(&library.id) == self.selected.as_ref() {
-                    " [selected]"
-                } else {
-                    ""
-                };
-                lines.push(
-                    theme.list_row(
-                        0,
-                        index == self.cursor && !self.input_focused,
-                        [
-                            Span::raw(library.name.escape_debug().to_string()),
-                            Span::styled(active, theme.success),
-                            Span::styled(
-                                self.unavailable
-                                    .get(&library.id)
-                                    .map_or_else(String::new, |status| format!(" [{status}]")),
-                                theme.warning,
-                            ),
-                        ],
-                    ),
-                );
-            }
+            lines.extend(crate::components::selectable_rows(
+                crate::list::visible(&self.libraries, self.cursor, count),
+                (!self.input_focused).then_some(self.cursor),
+                0,
+                theme,
+                |library| {
+                    let active = if Some(&library.id) == self.selected.as_ref() {
+                        " [selected]"
+                    } else {
+                        ""
+                    };
+                    [
+                        Span::raw(library.name.escape_debug().to_string()),
+                        Span::styled(active, theme.success),
+                        Span::styled(
+                            self.unavailable
+                                .get(&library.id)
+                                .map_or_else(String::new, |status| format!(" [{status}]")),
+                            theme.warning,
+                        ),
+                    ]
+                },
+            ));
         }
         Text::from(lines)
     }
