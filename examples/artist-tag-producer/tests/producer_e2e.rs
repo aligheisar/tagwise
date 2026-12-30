@@ -1,8 +1,8 @@
 #![cfg(target_os = "linux")]
 
-use std::{fs, path::PathBuf};
+use std::{fs, path::Path};
 use tagwise_core::{BatchStatus, ReviewStatus};
-use tagwise_producer_manager::{Error, ProducerConfig, ProducerManager};
+use tagwise_producer_manager::{Error, ExecutableProducer, ProducerConfig, Registry};
 use tagwise_sdk::{ArgumentValue, Arguments};
 
 #[test]
@@ -19,43 +19,16 @@ fn indexed_audio_flows_through_the_sdk_to_review_and_execution() {
         .unwrap();
     tagwise_database::synchronize(&mut conn, "lib", &tagwise_metadata::LoftyMetadata, |_| {})
         .unwrap();
-    let manager = ProducerManager {
-        installed: dir.path().join("plugins"),
-        built_in: vec![],
-        builds: dir.path().join("builds"),
-        cargo: "cargo".into(),
-    };
-    let project = manager.installed.join("artist-tag");
-    fs::create_dir_all(project.join("src")).unwrap();
-    let sdk = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../crates/tagwise-sdk");
-    fs::write(
-        project.join("Cargo.toml"),
-        format!(
-            r#"
-[package]
-name = "artist-tag-example"
-version = "0.1.0"
-edition = "2024"
-[dependencies]
-tagwise-sdk = {{ path = {:?} }}
-"#,
-            sdk
-        ),
+    let producer =
+        ExecutableProducer::load(Path::new(env!("CARGO_BIN_EXE_artist-tag-producer"))).unwrap();
+    let id = "example.artist-tag";
+    let metadata = producer.metadata();
+    assert_eq!(metadata.id, id);
+    conn.execute(
+        "INSERT INTO producers (id, name, version) VALUES (?1, ?2, ?3)",
+        [&metadata.id, &metadata.name, &metadata.version],
     )
     .unwrap();
-    fs::write(project.join("src/main.rs"), include_str!("../src/main.rs")).unwrap();
-    let registry = manager.refresh(&conn);
-    let id = "example.artist-tag";
-    let producer = registry.producers.get(id).unwrap_or_else(|| {
-        panic!(
-            "{:?}",
-            registry
-                .diagnostics
-                .iter()
-                .map(|d| &d.message)
-                .collect::<Vec<_>>()
-        )
-    });
     assert!(matches!(
         producer.run(&mut conn, "lib", "batch", Arguments::new()),
         Err(Error::Protocol(_))
@@ -65,6 +38,8 @@ tagwise-sdk = {{ path = {:?} }}
         ArgumentValue::String("Example Artist".into()),
     )]
     .into();
+    let mut registry = Registry::default();
+    registry.producers.insert(id.into(), producer);
     registry
         .configure(
             &mut conn,
@@ -95,8 +70,6 @@ tagwise-sdk = {{ path = {:?} }}
             .operations
             .is_empty()
     );
-    fs::remove_dir_all(&project).unwrap();
-    assert!(!manager.refresh(&conn).producers.contains_key(id));
     let history = tagwise_database::operation_store::load(&conn, "batch")
         .unwrap()
         .unwrap();

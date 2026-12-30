@@ -90,6 +90,8 @@ fn cargo_discovery_cache_execution_and_removal() {
         );
     }
     assert!(registry.producers.contains_key("test"));
+    // Later refreshes exercise the valid producer's cache and configuration.
+    fs::remove_dir_all(&builtin).unwrap();
     let cached = artifacts(&manager.builds);
     assert_eq!(cached.len(), 1);
     manager.refresh(&conn);
@@ -332,6 +334,13 @@ fn ordered_review_allows_vacated_destinations_and_filters_repeated_tags() {
 #[test]
 fn scaffolded_project_is_discovered_and_can_be_removed() {
     let temp = tempfile::tempdir().unwrap();
+    let cargo_config = temp.path().join(".cargo");
+    fs::create_dir(&cargo_config).unwrap();
+    fs::write(
+        cargo_config.join("config.toml"),
+        "[profile.dev]\ndebug = 0\nincremental = false\n",
+    )
+    .unwrap();
     let manager = ProducerManager {
         installed: temp.path().join("plugins"),
         built_in: Vec::new(),
