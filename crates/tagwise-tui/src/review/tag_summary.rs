@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use tagwise_core::ExecutionStatus;
+use tagwise_app::{
+    TagChange, TagEdit as Change, TagTrack as Track, copy_tag_values, plan_tag_edits,
+    plan_tag_moves, project_tag_tracks, tag_values as values,
+};
 
 use super::*;
 use crate::{
@@ -9,13 +12,6 @@ use crate::{
 };
 
 const COMMON_FIELDS: &[&str] = &["artist", "album", "album_artist", "genre", "date"];
-
-struct Track {
-    id: String,
-    path: String,
-    projected: Tags,
-    accepted: Tags,
-}
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct GroupKey {
@@ -74,14 +70,6 @@ impl Sort {
     }
 }
 
-struct Change {
-    track: usize,
-    before: Vec<String>,
-    after: Vec<String>,
-    depends_on_pending: bool,
-    destination: Option<String>,
-}
-
 #[derive(Default)]
 enum Mode {
     #[default]
@@ -133,69 +121,15 @@ impl TagSummary {
 
     fn refresh(&mut self, review: &Review) {
         let field = self.fields[self.field];
-        let mut tracks: Vec<_> = review
-            .track_paths
-            .iter()
-            .filter_map(|(id, path)| {
-                let (_, tags) = review.tags.get(id)?;
-                Some(Track {
-                    id: id.clone(),
-                    path: path.clone(),
-                    projected: tags.clone(),
-                    accepted: tags.clone(),
-                })
-            })
-            .collect();
-        tracks.sort_unstable_by(|a, b| a.path.cmp(&b.path).then_with(|| a.id.cmp(&b.id)));
-        if let Some(batch) = &review.batch {
-            let indices: HashMap<_, _> = tracks
-                .iter()
-                .enumerate()
-                .map(|(index, track)| (track.id.clone(), index))
-                .collect();
-            for op in &batch.operations {
-                if op.review == ReviewStatus::Rejected
-                    || op.execution != ExecutionStatus::Pending
-                    || review.baseline(op).is_none()
-                {
-                    continue;
-                }
-                let Some(&index) = op.file_id.as_ref().and_then(|id| indices.get(id)) else {
-                    continue;
-                };
-                let track = &mut tracks[index];
-                let kind = match &op.kind {
-                    OperationKind::UpdateTags { tags } => OperationKind::UpdateTags {
-                        tags: tags
-                            .iter()
-                            .filter_map(|(field, values)| {
-                                Some((
-                                    tagwise_metadata::canonical_field(field).ok()?.into(),
-                                    values.clone(),
-                                ))
-                            })
-                            .collect(),
-                    },
-                    OperationKind::RemoveTags { fields } => OperationKind::RemoveTags {
-                        fields: fields
-                            .iter()
-                            .filter_map(|field| {
-                                Some(tagwise_metadata::canonical_field(field).ok()?.into())
-                            })
-                            .collect(),
-                    },
-                    _ => continue,
-                };
-                apply_tag_changes(&mut track.projected, &kind);
-                if op.review == ReviewStatus::Accepted {
-                    apply_tag_changes(&mut track.accepted, &kind);
-                }
-            }
-        }
+        let operations = review
+            .batch
+            .as_ref()
+            .map_or(&[][..], |batch| batch.operations.as_slice());
+        let tracks = project_tag_tracks(&review.track_paths, &review.tags, operations);
         let additional: BTreeSet<_> = tracks
             .iter()
             .flat_map(|track| track.projected.keys())
-            .filter_map(|field| tagwise_metadata::canonical_field(field).ok())
+            .filter_map(|field| tagwise_app::canonical_field(field).ok())
             .filter(|field| !COMMON_FIELDS.contains(field))
             .collect();
         self.fields = COMMON_FIELDS.iter().copied().chain(additional).collect();
@@ -318,14 +252,14 @@ impl TagSummary {
         }
     }
 
-    pub(super) fn key(&mut self, key: KeyCode, review: &mut Review, conn: &mut Connection) -> bool {
+    pub(super) fn key(&mut self, key: KeyCode, review: &mut Review, app: &mut App) -> bool {
         self.message = None;
         self.mode = match std::mem::take(&mut self.mode) {
             Mode::Groups => {
                 if matches!(key, KeyCode::Esc | KeyCode::Char('b' | 'T')) {
                     return false;
                 }
-                self.group_key(key, review, conn)
+                self.group_key(key, review, app)
             }
             Mode::Tracks(index) => {
                 if key == KeyCode::Esc {
@@ -373,7 +307,7 @@ impl TagSummary {
             Mode::Preview { changes } => {
                 match key {
                     KeyCode::Esc => return self.back_to_groups(),
-                    KeyCode::Enter => match self.stage(review, conn, &changes) {
+                    KeyCode::Enter => match self.stage(review, app, &changes) {
                         Ok(()) => {
                             let tags = changes
                                 .iter()
@@ -464,110 +398,21 @@ impl TagSummary {
             .root
             .as_deref()
             .ok_or_else(|| anyhow!("No library folder"))?;
-        let mut planned_paths = HashSet::new();
-        let mut rename_paths = HashMap::new();
-        let mut pending_renames = HashSet::new();
-        let mut moved_files = HashSet::new();
-        let mut moved_folders = Vec::new();
-        for op in operations
-            .iter()
-            .filter(|op| op.review != ReviewStatus::Rejected)
-        {
-            match &op.kind {
-                OperationKind::RenameFile { destination } => {
-                    if op.review == ReviewStatus::Accepted {
-                        rename_paths.insert(op.target.as_str(), destination.as_str());
-                    } else {
-                        pending_renames.insert(op.target.as_str());
-                    }
-                    planned_paths.insert(Path::new(destination));
-                }
-                OperationKind::MoveFile { destination, .. } => {
-                    moved_files.insert(op.target.as_str());
-                    planned_paths.insert(Path::new(destination));
-                }
-                OperationKind::MoveDirectory { destination }
-                | OperationKind::RenameDirectory { destination } => {
-                    moved_folders.push(Path::new(&op.target));
-                    planned_paths.insert(Path::new(destination));
-                }
-                _ => {}
-            }
-        }
-        let mut destinations = Vec::with_capacity(changes.len());
-        for change in changes {
-            let track = &self.tracks[change.track];
-            let path = Path::new(&track.path);
-            anyhow::ensure!(
-                !moved_files.contains(track.path.as_str())
-                    && !moved_folders.iter().any(|folder| path.starts_with(folder)),
-                "Review the existing move for {} before adding another",
-                track.path.escape_debug()
-            );
-            anyhow::ensure!(
-                !pending_renames.contains(track.path.as_str()),
-                "Accept or reject the pending rename for {} before adding a move",
-                track.path.escape_debug()
-            );
-            let mut tags = track.projected.clone();
-            tags.insert(self.fields[self.field].into(), change.after.clone());
-            let album =
-                tagwise_builtins::organization_tags(&tags).and_then(|(_, _, album, _)| album);
-            let projected_path = Path::new(
-                rename_paths
-                    .get(track.path.as_str())
-                    .copied()
-                    .unwrap_or(&track.path),
-            );
-            let folder = tagwise_builtins::artist_folder(artist, album)
-                .map_err(|error| anyhow!("{error}"))?;
-            if projected_path.parent() == Some(folder.as_path()) {
-                destinations.push(None);
-                continue;
-            }
-            let name = projected_path
-                .file_name()
-                .ok_or_else(|| anyhow!("Missing track filename"))?;
-            let destination = folder.join(name);
-            anyhow::ensure!(
-                !planned_paths
-                    .iter()
-                    .any(|planned| planned.starts_with(&destination)
-                        || destination.starts_with(planned))
-                    && !root.join(&destination).exists(),
-                "Destination is occupied or already proposed: {}",
-                destination.display()
-            );
-            destinations.push(Some(
-                destination
-                    .into_os_string()
-                    .into_string()
-                    .map_err(|_| anyhow!("Invalid destination"))?,
-            ));
-        }
-        let mut paths = HashSet::new();
-        let mut folders = HashSet::new();
-        for destination in destinations.iter().flatten().map(Path::new) {
-            anyhow::ensure!(
-                paths.insert(destination)
-                    && !folders.contains(destination)
-                    && !destination
-                        .ancestors()
-                        .skip(1)
-                        .any(|folder| paths.contains(folder)),
-                "Multiple tracks conflict at {}",
-                destination.display()
-            );
-            folders.extend(destination.ancestors().skip(1));
-        }
-        Ok(destinations)
+        plan_tag_moves(
+            root,
+            operations,
+            artist,
+            self.fields[self.field],
+            &self.tracks,
+            changes,
+        )
     }
 
-    fn group_key(&mut self, key: KeyCode, review: &mut Review, conn: &mut Connection) -> Mode {
+    fn group_key(&mut self, key: KeyCode, review: &mut Review, app: &mut App) -> Mode {
         if let Some(cursor) = list::navigate(self.cursor, key, self.groups.len()) {
             self.cursor = cursor;
         } else if let Some(direction) = Direction::from_key(key) {
-            match review.restore_review(conn, direction) {
+            match review.restore_review(app, direction) {
                 Ok(()) => self.refresh(review),
                 Err(error) => self.message = Some(error.to_string()),
             }
@@ -720,38 +565,12 @@ impl TagSummary {
     }
 
     fn copy_changes(&self, source: &str) -> Result<Vec<Change>> {
-        let field = self.fields[self.field];
-        let mut changes = Vec::new();
-        for &index in &self.groups[self.cursor].tracks {
-            let track = &self.tracks[index];
-            let after: Vec<_> = values(&track.projected, source)
-                .iter()
-                .filter(|value| !value.trim().is_empty())
-                .cloned()
-                .collect();
-            if after.is_empty() {
-                continue;
-            }
-            anyhow::ensure!(
-                tagwise_metadata::editable_fields(Path::new(&track.path)).contains(&field),
-                "This field cannot be edited on {}",
-                track.path.escape_debug()
-            );
-            let before = values(&track.projected, field);
-            changes.push(Change {
-                track: index,
-                before: before.to_vec(),
-                after,
-                depends_on_pending: before != values(&track.accepted, field)
-                    || values(&track.projected, source) != values(&track.accepted, source),
-                destination: None,
-            });
-        }
-        anyhow::ensure!(
-            !changes.is_empty(),
-            "None of these tracks have a value in {source}"
-        );
-        Ok(changes)
+        copy_tag_values(
+            &self.tracks,
+            &self.groups[self.cursor].tracks,
+            self.fields[self.field],
+            source,
+        )
     }
 
     fn selected_groups(&self) -> Vec<usize> {
@@ -763,11 +582,6 @@ impl TagSummary {
     }
 
     fn changes(&self, destination: Option<&str>, groups: &[usize]) -> Result<Vec<Change>> {
-        anyhow::ensure!(
-            destination.is_none_or(|value| !value.trim().is_empty() && !value.contains('\0')),
-            "Enter a nonempty tag value"
-        );
-        let field = self.fields[self.field];
         let mut affected = BTreeMap::<usize, BTreeSet<&str>>::new();
         for index in groups {
             let group = &self.groups[*index];
@@ -776,157 +590,46 @@ impl TagSummary {
                 sources.extend(group.key.value.as_deref());
             }
         }
-        let mut changes = Vec::new();
-        for (index, sources) in affected {
-            let track = &self.tracks[index];
-            let before = values(&track.projected, field);
-            let mut after = Vec::new();
-            if let Some(destination) = destination {
-                let mut inserted = false;
-                for value in before {
-                    if sources.contains(value.as_str()) || value == destination {
-                        if !inserted {
-                            after.push(destination.to_owned());
-                            inserted = true;
-                        }
-                    } else if !sources.is_empty() || !value.trim().is_empty() {
-                        after.push(value.clone());
-                    }
-                }
-                if !inserted {
-                    after.push(destination.to_owned());
-                }
-            } else {
-                after.extend(
-                    before
-                        .iter()
-                        .filter(|value| !sources.contains(value.as_str()))
-                        .cloned(),
-                );
-            }
-            if before != after {
-                anyhow::ensure!(
-                    tagwise_metadata::editable_fields(Path::new(&track.path)).contains(&field),
-                    "This field cannot be edited on {}",
-                    track.path.escape_debug()
-                );
-                changes.push(Change {
-                    track: index,
-                    before: before.to_vec(),
-                    after,
-                    depends_on_pending: before != values(&track.accepted, field),
-                    destination: None,
-                });
-            }
-        }
-        anyhow::ensure!(
-            !changes.is_empty(),
-            "{}",
-            if destination.is_some() {
-                "These tracks already have that value"
-            } else {
-                "Select a tag value to remove"
-            }
-        );
-        Ok(changes)
+        plan_tag_edits(&self.tracks, self.fields[self.field], affected, destination)
     }
 
-    fn stage(&self, review: &mut Review, conn: &mut Connection, changes: &[Change]) -> Result<()> {
-        let existing = review.batch.as_ref();
-        let mut new_batch = None;
-        let batch = match existing {
-            Some(batch) => batch,
-            None => new_batch.insert(OperationBatch {
-                id: conn.query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?,
-                library_id: review.library.clone(),
-                status: tagwise_core::BatchStatus::Prepared,
-                operations: Vec::new(),
-            }),
-        };
-        let mut edits = Vec::with_capacity(changes.len());
-        let field = self.fields[self.field];
-        {
-            let mut id_query = conn.prepare("SELECT lower(hex(randomblob(16)))")?;
-            for change in changes {
+    fn stage(&self, review: &mut Review, app: &mut App, changes: &[Change]) -> Result<()> {
+        let existing = review
+            .batch
+            .as_ref()
+            .map(|batch| {
+                Ok::<_, anyhow::Error>((
+                    batch,
+                    review
+                        .version
+                        .ok_or_else(|| anyhow!("review is unavailable"))?,
+                ))
+            })
+            .transpose()?;
+        let changes = changes
+            .iter()
+            .map(|change| {
                 let track = &self.tracks[change.track];
                 let (expected, _) = &review.tags[&track.id];
-                let op = Operation {
-                    id: id_query.query_row([], |row| row.get(0))?,
-                    library_id: batch.library_id.clone(),
-                    target: track.path.clone(),
-                    file_id: Some(track.id.clone()),
-                    producer_id: operation_store::MANUAL_REVIEW_PRODUCER.into(),
-                    kind: OperationKind::UpdateTags {
-                        tags: Tags::from([(field.into(), change.after.clone())]),
-                    },
+                TagChange {
+                    file_id: track.id.clone(),
+                    path: track.path.clone(),
                     expected: expected.clone(),
-                    review: if change.depends_on_pending {
-                        ReviewStatus::Pending
-                    } else {
-                        review.initial_review.status()
-                    },
-                    execution: ExecutionStatus::Pending,
-                    previous_tags: None,
-                    backup_reference: None,
-                    conflict: None,
-                };
-                if let Some(destination) = &change.destination {
-                    let mut movement = Operation {
-                        id: id_query.query_row([], |row| row.get(0))?,
-                        kind: OperationKind::MoveFile {
-                            destination: destination.clone(),
-                            remove_empty_source_folders: false,
-                        },
-                        review: ReviewStatus::Accepted,
-                        ..op.clone()
-                    };
-                    let root = review
-                        .root
-                        .as_deref()
-                        .ok_or_else(|| anyhow!("No library folder"))?;
-                    tagwise_operations::validate_indexed_attributes(
-                        root,
-                        &batch.library_id,
-                        &movement,
-                    )?;
-                    movement.review = op.review.clone();
-                    if change.before != change.after {
-                        edits.push((batch.operations.len() + edits.len(), op));
-                    }
-                    edits.push((batch.operations.len() + edits.len(), movement));
-                } else {
-                    edits.push((batch.operations.len() + edits.len(), op));
+                    field: self.fields[self.field].into(),
+                    values: (change.destination.is_none() || change.before != change.after)
+                        .then(|| change.after.clone()),
+                    depends_on_pending: change.depends_on_pending,
+                    destination: change.destination.clone(),
                 }
-            }
-        }
-        if let Some(mut batch) = new_batch {
-            batch
-                .operations
-                .extend(edits.iter().map(|(_, op)| op.clone()));
-            let created_at: String =
-                conn.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", [], |row| {
-                    row.get(0)
-                })?;
-            let mut batches = operation_store::prepared_batches(conn, &review.library)?;
-            operation_store::prepare_manual(conn, &batch, &created_at)?;
-            batches.insert(0, batch.id.clone());
+            })
+            .collect();
+        let staged =
+            app.stage_tag_changes(&review.library, existing, changes, review.initial_review)?;
+        review.batch = Some(staged.batch);
+        review.version = Some(staged.version);
+        if let Some(batches) = staged.prepared_batches {
             review.batches = batches;
-            review.batch = Some(batch);
-            review.refresh_version(conn)?;
-        } else if let Some(batch) = existing {
-            let mut after = batch.clone();
-            after.operations.extend(edits.into_iter().map(|(_, op)| op));
-            review.version = Some(tagwise_database::review_store::commit(
-                conn,
-                batch,
-                review
-                    .version
-                    .ok_or_else(|| anyhow!("review is unavailable"))?,
-                &after,
-                "Tag summary changes",
-                None,
-            )?);
-            review.batch = Some(after);
+            review.refresh_version(app)?;
         }
         review.refresh_rows();
         Ok(())
@@ -1117,10 +820,6 @@ impl TagSummary {
     }
 }
 
-fn values<'a>(tags: &'a Tags, field: &str) -> &'a [String] {
-    tags.get(field).map_or(&[], Vec::as_slice)
-}
-
 fn values_for_album_artist(tags: &Tags) -> BTreeSet<String> {
     values(tags, "album_artist")
         .iter()
@@ -1136,6 +835,7 @@ fn row(label: String, focused: bool, theme: &Theme) -> Line<'static> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tagwise_database::{indexed_files_for_tags, operation_store};
 
     #[test]
     fn merge_previews_and_persists_multiple_tracks_as_one_undo_action() {
@@ -1187,10 +887,11 @@ mod tests {
             operations,
         };
         operation_store::prepare(&mut conn, &batch, "now").unwrap();
-        let stored = |conn: &Connection| operation_store::load(conn, "batch").unwrap().unwrap();
-        let mut review = Review::open(&conn, "music".into(), InitialReview::Pending);
+        let mut app = crate::test_app(conn);
+        let stored = |app: &App| app.batch("batch").unwrap().unwrap();
+        let mut review = Review::open(&app, "music".into(), InitialReview::Pending);
         for key in [KeyCode::Char('T'), KeyCode::Char('D')] {
-            review.key(key, &mut conn);
+            review.key(key, &mut app);
         }
         let summary = review.tag_summary.as_ref().unwrap();
         assert_eq!(summary.selected.len(), 2);
@@ -1207,7 +908,7 @@ mod tests {
             KeyCode::Char('c'),
             KeyCode::Enter,
         ] {
-            review.key(key, &mut conn);
+            review.key(key, &mut app);
         }
         let Mode::Preview { changes } = &review.tag_summary.as_ref().unwrap().mode else {
             panic!("expected preview copying artist into missing album artist");
@@ -1216,7 +917,7 @@ mod tests {
         assert_eq!(changes[0].after, ["Discovery", "Guest"]);
         assert_eq!(changes[1].after, ["discovery", "Guest"]);
         assert!(changes[1].depends_on_pending);
-        assert_eq!(stored(&conn), batch);
+        assert_eq!(stored(&app), batch);
         for key in [
             KeyCode::Esc,
             KeyCode::Char('['),
@@ -1234,7 +935,7 @@ mod tests {
             KeyCode::Char('J'),
             KeyCode::Enter,
         ] {
-            review.key(key, &mut conn);
+            review.key(key, &mut app);
         }
         let summary = review.tag_summary.as_ref().unwrap();
         let Mode::Preview { changes } = &summary.mode else {
@@ -1244,11 +945,11 @@ mod tests {
         assert!(changes.iter().all(|change| change.after == ["DJ", "Guest"]));
         assert_eq!(summary.groups[0].tracks.len(), 1);
         assert_eq!(summary.tracks.len(), 3);
-        assert_eq!(stored(&conn), batch);
+        assert_eq!(stored(&app), batch);
 
         assert!(changes.iter().all(|change| change.destination.is_none()));
-        review.key(KeyCode::Enter, &mut conn);
-        let merged = stored(&conn);
+        review.key(KeyCode::Enter, &mut app);
+        let merged = stored(&app);
         assert_eq!(merged.operations.len(), 4);
         assert!(merged.operations[2..].iter().all(|op| op.kind
             == OperationKind::UpdateTags {
@@ -1261,9 +962,9 @@ mod tests {
             .iter()
             .position(|group| group.key.value.as_deref() == Some("DJ"))
             .unwrap();
-        review.key(KeyCode::Char('o'), &mut conn);
-        review.key(KeyCode::Enter, &mut conn);
-        let staged = stored(&conn);
+        review.key(KeyCode::Char('o'), &mut app);
+        review.key(KeyCode::Enter, &mut app);
+        let staged = stored(&app);
         assert_eq!(staged.operations.len(), 6);
         for op in &staged.operations[4..] {
             assert_eq!(op.review, ReviewStatus::Pending);
@@ -1283,52 +984,53 @@ mod tests {
         );
         assert!(music.join("one.mp3").is_file());
         assert!(!music.join("DJ/one.mp3").exists());
-        review.key(KeyCode::Char('u'), &mut conn);
-        assert_eq!(stored(&conn), merged);
-        review.key(KeyCode::Char('R'), &mut conn);
-        assert_eq!(stored(&conn), staged);
+        review.key(KeyCode::Char('u'), &mut app);
+        assert_eq!(stored(&app), merged);
+        review.key(KeyCode::Char('R'), &mut app);
+        assert_eq!(stored(&app), staged);
         let summary = review.tag_summary.as_mut().unwrap();
         summary.cursor = summary
             .groups
             .iter()
             .position(|group| group.key.value.as_deref() == Some("Guest"))
             .unwrap();
-        review.key(KeyCode::Delete, &mut conn);
+        review.key(KeyCode::Delete, &mut app);
         let Mode::Preview { changes } = &review.tag_summary.as_ref().unwrap().mode else {
             panic!("expected deletion preview");
         };
         assert_eq!(changes.len(), 2);
         assert!(changes.iter().all(|change| change.after == ["DJ"]));
-        assert_eq!(stored(&conn), staged);
-        review.key(KeyCode::Enter, &mut conn);
-        let deleted = stored(&conn);
+        assert_eq!(stored(&app), staged);
+        review.key(KeyCode::Enter, &mut app);
+        let deleted = stored(&app);
         assert_eq!(deleted.operations.len(), 8);
         assert!(deleted.operations[6..].iter().all(|op| op.kind
             == OperationKind::UpdateTags {
                 tags: Tags::from([("artist".into(), vec!["DJ".into()])]),
             }));
-        review.key(KeyCode::Char('u'), &mut conn);
-        assert_eq!(stored(&conn), staged);
+        review.key(KeyCode::Char('u'), &mut app);
+        assert_eq!(stored(&app), staged);
 
-        review.key(KeyCode::Esc, &mut conn);
+        review.key(KeyCode::Esc, &mut app);
         review.cursor = review
             .rows
             .iter()
             .position(|(_, row)| *row == Row::Folder("DJ".into()))
             .unwrap();
-        review.key(KeyCode::Char('a'), &mut conn);
-        let mut accepted = stored(&conn);
+        review.key(KeyCode::Char('a'), &mut app);
+        let mut accepted = stored(&app);
         assert!(
             accepted.operations[2..]
                 .iter()
                 .all(|op| op.review == ReviewStatus::Accepted)
         );
+        let mut conn = tagwise_database::open(root.path().join("tagwise.sqlite3")).unwrap();
         tagwise_operations::execute_prepared_batch(&mut conn, &mut accepted, "now").unwrap();
         assert!(music.join("DJ/one.mp3").is_file());
         assert!(music.join("DJ/two.mp3").is_file());
         assert!(music.join("untouched.mp3").is_file());
 
-        let mut global = Review::open_tag_summary(&conn, "music".into(), InitialReview::Pending);
+        let mut global = Review::open_tag_summary(&app, "music".into(), InitialReview::Pending);
         assert!(global.batch.is_none());
         for key in [
             KeyCode::Char(']'),
@@ -1338,36 +1040,26 @@ mod tests {
             KeyCode::Char('X'),
             KeyCode::Enter,
         ] {
-            global.key(key, &mut conn);
+            global.key(key, &mut app);
         }
-        assert!(
-            operation_store::prepared_batches(&conn, "music")
-                .unwrap()
-                .is_empty()
-        );
-        global.key(KeyCode::Enter, &mut conn);
+        assert!(app.prepared_batches("music").unwrap().is_empty());
+        global.key(KeyCode::Enter, &mut app);
         let created = global
             .batch
             .as_ref()
             .unwrap_or_else(|| panic!("{:?}", global.tag_summary.as_ref().unwrap().message))
             .clone();
         assert_eq!(created.operations.len(), 1);
-        assert_eq!(
-            operation_store::load(&conn, &created.id).unwrap(),
-            Some(created.clone())
-        );
-        global.key(KeyCode::Char('u'), &mut conn);
+        assert_eq!(app.batch(&created.id).unwrap(), Some(created.clone()));
+        global.key(KeyCode::Char('u'), &mut app);
         assert!(
-            operation_store::load(&conn, &created.id)
+            app.batch(&created.id)
                 .unwrap()
                 .unwrap()
                 .operations
                 .is_empty()
         );
-        global.key(KeyCode::Char('R'), &mut conn);
-        assert_eq!(
-            operation_store::load(&conn, &created.id).unwrap(),
-            Some(created)
-        );
+        global.key(KeyCode::Char('R'), &mut app);
+        assert_eq!(app.batch(&created.id).unwrap(), Some(created));
     }
 }

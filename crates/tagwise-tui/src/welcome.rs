@@ -1,15 +1,14 @@
 use crate::components::{Autocomplete, InputKind, TextInput};
 use std::{
     collections::HashMap,
-    fs,
-    io::ErrorKind,
     path::{Path, PathBuf},
 };
 
 use crossterm::event::KeyCode;
 use ratatui::text::{Line, Span, Text};
-use rusqlite::Connection;
-use tagwise_database::{LibraryService, RegisteredLibrary};
+use tagwise_app::{
+    App, RegisteredLibrary, folder_completions as completions, folder_status, resolve_folder_input,
+};
 
 pub enum Action {
     Stay,
@@ -27,16 +26,16 @@ pub struct Welcome {
     input: TextInput,
     input_focused: bool,
     autocomplete: Autocomplete,
+    suggestions: Vec<String>,
     message: String,
     startup: Option<String>,
     removing: bool,
 }
 
 impl Welcome {
-    pub fn new(conn: &mut Connection, folder: Option<&Path>) -> anyhow::Result<Self> {
-        let mut service = LibraryService::new(conn);
+    pub fn new(app: &mut App, folder: Option<&Path>) -> anyhow::Result<Self> {
         let mut message = String::new();
-        let startup = folder.and_then(|folder| match service.open_folder(folder) {
+        let startup = folder.and_then(|folder| match app.open_folder(folder) {
             Ok(library) => Some(library.id),
             Err(error) => {
                 message = format!("Could not open {}: {error}", folder.display());
@@ -51,11 +50,12 @@ impl Welcome {
             input: TextInput::new(String::new(), InputKind::Text),
             input_focused: false,
             autocomplete: Autocomplete::default(),
+            suggestions: Vec::new(),
             message,
             startup,
             removing: false,
         };
-        screen.reload(&service)?;
+        screen.reload(app)?;
         screen.input_focused = screen.libraries.is_empty();
         Ok(screen)
     }
@@ -64,10 +64,10 @@ impl Welcome {
         self.startup.take()
     }
 
-    fn reload(&mut self, service: &LibraryService<'_>) -> anyhow::Result<()> {
-        self.libraries = service.list()?;
+    fn reload(&mut self, app: &mut App) -> anyhow::Result<()> {
+        self.libraries = app.libraries()?;
         self.refresh_folders();
-        self.selected = service.selected()?.map(|library| library.id);
+        self.selected = app.selected_library()?.map(|library| library.id);
         self.cursor = self
             .libraries
             .iter()
@@ -82,6 +82,9 @@ impl Welcome {
             .iter()
             .filter_map(|library| folder_status(library).map(|status| (library.id.clone(), status)))
             .collect();
+        if self.input_focused {
+            self.suggestions = completions(self.input.value());
+        }
     }
 
     pub fn find(&mut self, query: &crate::components::SearchQuery) -> bool {
@@ -95,8 +98,7 @@ impl Welcome {
         found.is_some()
     }
 
-    pub fn key(&mut self, key: KeyCode, conn: &mut Connection) -> Action {
-        let mut service = LibraryService::new(conn);
+    pub fn key(&mut self, key: KeyCode, app: &mut App) -> Action {
         if self.removing {
             match key {
                 KeyCode::Esc => {
@@ -106,10 +108,10 @@ impl Welcome {
                 KeyCode::Enter => {
                     self.removing = false;
                     if let Some(library) = self.libraries.get(self.cursor) {
-                        let result = service
-                            .remove(&library.id)
+                        let result = app
+                            .remove_library(&library.id)
                             .map_err(anyhow::Error::from)
-                            .and_then(|_| self.reload(&service));
+                            .and_then(|_| self.reload(app));
                         self.message = match result {
                             Ok(()) => {
                                 self.input_focused = self.libraries.is_empty();
@@ -130,16 +132,18 @@ impl Welcome {
                     *input = TextInput::new(String::new(), InputKind::Text);
                     self.input_focused = false;
                     self.autocomplete.reset();
+                    self.suggestions.clear();
                     self.message.clear();
                 }
                 KeyCode::BackTab => self.input_focused = false,
                 KeyCode::Up | KeyCode::Down => {
                     self.autocomplete
-                        .navigate(key, completions(input.value()).len(), false);
+                        .navigate(key, self.suggestions.len(), false);
                 }
                 KeyCode::Tab => {
-                    if let Some(path) = self.autocomplete.selected(&completions(input.value())) {
+                    if let Some(path) = self.autocomplete.selected(&self.suggestions) {
                         *input = completed_folder(path);
+                        self.suggestions = completions(input.value());
                         self.autocomplete.reset();
                     } else {
                         self.input_focused = false;
@@ -147,21 +151,21 @@ impl Welcome {
                 }
                 KeyCode::Enter => {
                     let typed = input.value();
-                    let mut path = expand_home(typed);
-                    if (typed.ends_with(['/', std::path::MAIN_SEPARATOR]) || !path.is_dir())
-                        && let Some(suggestion) = self.autocomplete.selected(&completions(typed))
-                    {
-                        path = PathBuf::from(suggestion);
-                    }
-                    let result = service.open_folder(&path);
+                    let path = resolve_folder_input(typed, || {
+                        self.autocomplete
+                            .selected(&self.suggestions)
+                            .map(PathBuf::from)
+                    });
+                    let result = app.open_folder(&path);
                     match result
                         .map_err(anyhow::Error::from)
-                        .and_then(|_| self.reload(&service))
+                        .and_then(|_| self.reload(app))
                     {
                         Ok(()) => {
                             self.input = TextInput::new(String::new(), InputKind::Text);
                             self.input_focused = false;
                             self.autocomplete.reset();
+                            self.suggestions.clear();
                             self.message.clear();
                             return Action::Scan;
                         }
@@ -170,6 +174,7 @@ impl Welcome {
                 }
                 _ => {
                     input.key(key);
+                    self.suggestions = completions(input.value());
                     self.autocomplete.reset();
                 }
             }
@@ -191,6 +196,7 @@ impl Welcome {
             }
             KeyCode::Tab | KeyCode::Char('a') => {
                 self.input_focused = true;
+                self.suggestions = completions(self.input.value());
                 self.message.clear();
             }
 
@@ -207,7 +213,7 @@ impl Welcome {
                         return Action::Stay;
                     }
                     self.unavailable.remove(&library.id);
-                    match service.select(&library.id) {
+                    match app.select_library(&library.id) {
                         Ok(()) => {
                             self.selected = Some(library.id.clone());
                             self.message.clear();
@@ -288,13 +294,13 @@ impl Welcome {
         }
         let mut lines = vec![Line::from(field)];
         if self.input_focused {
-            let paths = completions(self.input.value());
+            let paths = &self.suggestions;
             let reserved = 1 + usize::from(!self.message.is_empty());
             let available = usize::from(height).saturating_sub(reserved);
             if !paths.is_empty() && available >= 2 {
                 lines.push(Line::styled("  Folder suggestions", theme.muted));
                 lines.extend(self.autocomplete.rows(
-                    &paths,
+                    paths,
                     (available - 1).min(4),
                     1,
                     theme,
@@ -369,71 +375,10 @@ fn completed_folder(path: &str) -> TextInput {
     )
 }
 
-fn folder_status(library: &RegisteredLibrary) -> Option<&'static str> {
-    match fs::symlink_metadata(&library.root) {
-        Ok(metadata) if metadata.is_dir() => None,
-        Ok(_) => Some("unavailable"),
-        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-            Some("deleted")
-        }
-        Err(_) => Some("unavailable"),
-    }
-}
-
-fn expand_home(input: &str) -> PathBuf {
-    if let Some(rest) = input.strip_prefix('~')
-        && (rest.is_empty() || rest.starts_with(['/', std::path::MAIN_SEPARATOR]))
-        && let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
-    {
-        return PathBuf::from(home).join(rest.trim_start_matches(['/', std::path::MAIN_SEPARATOR]));
-    }
-    PathBuf::from(input)
-}
-
-fn completions(input: &str) -> Vec<String> {
-    if input.is_empty() {
-        return Vec::new();
-    }
-    let path = expand_home(input);
-    let at_directory = input == "~" || input.ends_with(['/', std::path::MAIN_SEPARATOR]);
-    let (parent, prefix) = if at_directory {
-        (path.as_path(), "")
-    } else {
-        (
-            path.parent().unwrap_or(Path::new("")),
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or(""),
-        )
-    };
-    let directory = if parent.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        parent
-    };
-    let Ok(entries) = fs::read_dir(directory) else {
-        return Vec::new();
-    };
-    let folded = prefix.to_lowercase();
-    let mut matches: Vec<_> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name();
-            let name = name.to_str()?;
-            (name.to_lowercase().starts_with(&folded)
-                && (prefix.starts_with('.') || !name.starts_with('.'))
-                && entry.path().is_dir())
-            .then(|| parent.join(name).into_os_string().into_string().ok())
-            .flatten()
-        })
-        .collect();
-    matches.sort();
-    matches
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[cfg(unix)]
     #[test]
@@ -442,9 +387,9 @@ mod tests {
         let root = directory.path().join("Music");
         let moved = directory.path().join("Moved");
         fs::create_dir(&root).unwrap();
-        let mut conn = tagwise_database::open_in_memory().unwrap();
-        let library = LibraryService::new(&mut conn).open_folder(&root).unwrap();
-        let mut screen = Welcome::new(&mut conn, None).unwrap();
+        let mut app = crate::test_app(tagwise_database::open_in_memory().unwrap());
+        let library = app.open_folder(&root).unwrap();
+        let mut screen = Welcome::new(&mut app, None).unwrap();
 
         fs::rename(&root, &moved).unwrap();
         screen.refresh_folders();
@@ -459,8 +404,8 @@ mod tests {
 
     #[test]
     fn empty_screen_handles_navigation_and_cancels_invalid_folder() {
-        let mut conn = tagwise_database::open_in_memory().unwrap();
-        let mut screen = Welcome::new(&mut conn, None).unwrap();
+        let mut app = crate::test_app(tagwise_database::open_in_memory().unwrap());
+        let mut screen = Welcome::new(&mut app, None).unwrap();
         assert_eq!(
             screen
                 .view(10, &crate::theme::Theme::default())
@@ -471,13 +416,13 @@ mod tests {
             "No libraries registered"
         );
         assert!(screen.typing());
-        screen.key(KeyCode::Down, &mut conn);
-        screen.key(KeyCode::Enter, &mut conn);
+        screen.key(KeyCode::Down, &mut app);
+        screen.key(KeyCode::Enter, &mut app);
         assert!(screen.selected.is_none());
 
         assert_eq!(screen.input.value(), "");
         assert!(screen.message.contains("Could not open folder"));
-        assert!(matches!(screen.key(KeyCode::Esc, &mut conn), Action::Stay));
+        assert!(matches!(screen.key(KeyCode::Esc, &mut app), Action::Stay));
         assert!(!screen.typing());
         assert!(
             screen.add_view(10, &crate::theme::Theme::default()).lines[0]
@@ -485,6 +430,6 @@ mod tests {
                 .contains("Folder path")
         );
         assert!(screen.message.is_empty());
-        assert!(matches!(screen.key(KeyCode::Esc, &mut conn), Action::Quit));
+        assert!(matches!(screen.key(KeyCode::Esc, &mut app), Action::Quit));
     }
 }

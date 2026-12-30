@@ -1,29 +1,24 @@
-use std::{
-    cell::Cell,
-    path::PathBuf,
-    sync::Arc,
-    thread::{self, JoinHandle},
-};
+use std::{cell::Cell, path::PathBuf, sync::Arc, thread::JoinHandle};
 
 use anyhow::Result;
 use crossterm::event::KeyCode;
 use ratatui::text::{Line, Span, Text};
-use rusqlite::Connection;
-use tagwise_core::{ArgumentKind, ArgumentValue, ProducerArgument};
-use tagwise_producer_manager::{ProducerManager, ProducerMetadata, ProducerStep, Registry};
+use tagwise_app::domain::{ArgumentKind, ArgumentValue, ProducerArgument};
+use tagwise_app::{
+    AI_INSTRUCTION_PRESETS, AI_INSTRUCTIONS_ID, App, ProducerCatalog, ProducerMetadata,
+    ProducerStep, Template,
+};
 
 use crate::{
     components::{Edit, InputKind, TextInput},
-    plugins::Plugins,
     producer_config::{Config, display_value},
-    producer_templates::{Template, TemplateStep},
     theme::Theme,
     undo::{Direction, Undo},
 };
 
 pub struct PendingRun {
     pub library: String,
-    pub registry: Arc<Registry>,
+    pub catalog: Arc<ProducerCatalog>,
     pub steps: Vec<ProducerStep>,
     detail: String,
     estimated_scope: String,
@@ -35,8 +30,8 @@ pub struct Producers {
     removing: Option<String>,
     creation: Option<Config>,
     creating: Option<JoinHandle<Result<()>>>,
-    worker: Option<JoinHandle<Result<Registry>>>,
-    registry: Arc<Registry>,
+    worker: Option<JoinHandle<Result<ProducerCatalog>>>,
+    catalog: Arc<ProducerCatalog>,
     ids: Vec<String>,
     cursor: usize,
     details_scroll: Cell<u16>,
@@ -58,13 +53,8 @@ fn destination(cursor: usize, len: usize, key: KeyCode) -> usize {
 }
 
 impl Producers {
-    pub fn start(manager: ProducerManager, database: PathBuf) -> Self {
-        let spawn = thread::Builder::new()
-            .name("tagwise-producers".into())
-            .spawn(move || {
-                let conn = tagwise_database::open(database)?;
-                Ok(manager.refresh_with_bundled(&conn))
-            });
+    pub fn start(app: &App) -> Self {
+        let spawn = app.start_producer_discovery();
         let (worker, message) = match spawn {
             Ok(worker) => (Some(worker), None),
             Err(error) => (None, Some(error.to_string())),
@@ -76,7 +66,7 @@ impl Producers {
             creation: None,
             creating: None,
             worker,
-            registry: Arc::new(Registry::default()),
+            catalog: Arc::new(ProducerCatalog::default()),
             ids: Vec::new(),
             cursor: 0,
             details_scroll: Cell::new(0),
@@ -157,10 +147,10 @@ impl Producers {
         self.templates.is_some() || self.template_name.is_some()
     }
 
-    pub fn begin_templates(&mut self, conn: &Connection) {
+    pub fn begin_templates(&mut self, app: &App) {
         self.message = None;
         self.details_scroll.set(0);
-        match Template::load(conn) {
+        match app.producer_templates() {
             Ok(templates) => self.templates = Some((templates, 0)),
             Err(error) => self.show_message(&error.to_string()),
         }
@@ -175,22 +165,9 @@ impl Producers {
         self.template_name = Some(TextInput::new(String::new(), InputKind::Text));
     }
 
-    fn apply_template(&mut self, conn: &Connection) -> Result<()> {
+    fn apply_template(&mut self, app: &App) -> Result<()> {
         let (templates, cursor) = self.templates.as_ref().expect("template picker is open");
-        let mut steps = Vec::new();
-        for step in &templates[*cursor].steps {
-            anyhow::ensure!(
-                self.registry.producers.contains_key(&step.producer_id),
-                "Producer {:?} is unavailable",
-                step.producer_id
-            );
-            steps.push(ProducerStep {
-                instance_id: conn
-                    .query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?,
-                producer_id: step.producer_id.clone(),
-                arguments: step.arguments.clone(),
-            });
-        }
+        let steps = app.instantiate_template(&self.catalog, &templates[*cursor])?;
         let before = std::mem::replace(&mut self.steps, steps);
         self.undo.record(before, self.steps.clone());
         self.cursor = 0;
@@ -199,9 +176,9 @@ impl Producers {
         Ok(())
     }
 
-    fn reload_templates(&mut self, conn: &Connection, selected: Option<&str>, message: &str) {
+    fn reload_templates(&mut self, app: &App, selected: Option<&str>, message: &str) {
         let previous = self.templates.as_ref().map_or(0, |(_, cursor)| *cursor);
-        match Template::load(conn) {
+        match app.producer_templates() {
             Ok(templates) => {
                 let cursor = templates
                     .iter()
@@ -217,14 +194,14 @@ impl Producers {
         }
     }
 
-    fn edit_template(&mut self, key: KeyCode, conn: &Connection) {
+    fn edit_template(&mut self, key: KeyCode, app: &App) {
         if self.deleting_template {
             self.deleting_template = false;
             if key == KeyCode::Enter
                 && let Some((templates, cursor)) = &self.templates
             {
-                match Template::delete(conn, &templates[*cursor].name) {
-                    Ok(()) => self.reload_templates(conn, None, "Template deleted"),
+                match app.delete_producer_template(&templates[*cursor].name) {
+                    Ok(()) => self.reload_templates(app, None, "Template deleted"),
                     Err(error) => self.show_message(&error.to_string()),
                 }
             }
@@ -235,36 +212,16 @@ impl Producers {
                 Edit::Confirm(name) => {
                     if let Some((templates, cursor)) = &self.templates {
                         let name = name.trim().to_owned();
-                        match Template::rename(conn, &templates[*cursor].name, &name) {
+                        match app.rename_producer_template(&templates[*cursor].name, &name) {
                             Ok(()) => {
                                 self.template_name = None;
-                                self.reload_templates(conn, Some(&name), "Template renamed");
+                                self.reload_templates(app, Some(&name), "Template renamed");
                             }
                             Err(error) => self.show_message(&error.to_string()),
                         }
                         return;
                     }
-                    let steps = self
-                        .steps
-                        .iter()
-                        .map(|step| {
-                            let mut arguments = step.arguments.clone();
-                            if let Some(producer) = self.registry.producers.get(&step.producer_id) {
-                                for field in &producer.metadata().arguments {
-                                    if let Some(value) = &field.value {
-                                        arguments
-                                            .entry(field.name.clone())
-                                            .or_insert_with(|| value.clone());
-                                    }
-                                }
-                            }
-                            TemplateStep {
-                                producer_id: step.producer_id.clone(),
-                                arguments,
-                            }
-                        })
-                        .collect::<Vec<_>>();
-                    match Template::save(conn, name, &steps) {
+                    match app.save_producer_template(name, &self.catalog, &self.steps) {
                         Ok(()) => {
                             self.template_name = None;
                             self.show_message("Template saved");
@@ -281,7 +238,7 @@ impl Producers {
                     self.message = None;
                 }
                 KeyCode::Enter => {
-                    if let Err(error) = self.apply_template(conn) {
+                    if let Err(error) = self.apply_template(app) {
                         self.show_message(&error.to_string());
                     }
                 }
@@ -322,11 +279,10 @@ impl Producers {
         let Some(step) = self.steps.get(self.cursor) else {
             return;
         };
-        let Some(producer) = self.registry.producers.get(&step.producer_id) else {
+        let Some(metadata) = self.catalog.metadata(&step.producer_id) else {
             self.show_message("Producer is unavailable");
             return;
         };
-        let metadata = producer.metadata();
         if metadata.arguments.is_empty() {
             return;
         }
@@ -336,22 +292,16 @@ impl Producers {
             metadata.arguments.clone(),
             step.arguments.clone(),
         );
-        if step.producer_id == tagwise_producer_manager::AI_INSTRUCTIONS_ID {
-            config.instruction_presets = Some(&tagwise_producer_manager::AI_INSTRUCTION_PRESETS);
+        if step.producer_id == AI_INSTRUCTIONS_ID {
+            config.instruction_presets = Some(&AI_INSTRUCTION_PRESETS);
         }
         self.config = Some(config);
     }
 
-    fn add_step(&mut self, conn: &Connection, producer_id: String) -> Result<()> {
-        let arguments = self.registry.configuration(conn, &producer_id)?.arguments;
-        let instance_id =
-            conn.query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?;
+    fn add_step(&mut self, app: &App, producer_id: String) -> Result<()> {
+        let step = app.new_producer_step(&self.catalog, producer_id)?;
         let before = self.steps.clone();
-        self.steps.push(ProducerStep {
-            instance_id,
-            producer_id,
-            arguments,
-        });
+        self.steps.push(step);
         self.undo.record(before, self.steps.clone());
         self.cursor = self.steps.len() - 1;
         self.picker = None;
@@ -393,7 +343,7 @@ impl Producers {
         self.config.as_ref().map_or("", Config::shortcuts)
     }
 
-    pub fn edit(&mut self, key: KeyCode, plugins: &mut Plugins) {
+    pub fn edit(&mut self, key: KeyCode, app: &mut App) {
         if self.templates_open() {
             if self.templates.is_some() && !self.typing() && !self.confirming() {
                 if self.scroll_details(key) {
@@ -401,7 +351,7 @@ impl Producers {
                 }
                 self.details_scroll.set(0);
             }
-            self.edit_template(key, &plugins.conn);
+            self.edit_template(key, app);
             return;
         }
         if self.picker.is_some()
@@ -441,14 +391,10 @@ impl Producers {
                             .collect(),
                         arguments: Vec::new(),
                     };
-                    if self.registry.producers.contains_key(&metadata.id) {
+                    if self.catalog.metadata(&metadata.id).is_some() {
                         form.error = Some(format!("Producer ID {:?} already exists", metadata.id));
                     } else {
-                        let manager = plugins.manager.clone();
-                        match thread::Builder::new()
-                            .name("tagwise-create-producer".into())
-                            .spawn(move || manager.create_project(&metadata, sdk.as_deref()))
-                        {
+                        match app.start_create_producer(metadata, sdk) {
                             Ok(worker) => self.creating = Some(worker),
                             Err(error) => form.error = Some(error.to_string()),
                         }
@@ -461,8 +407,8 @@ impl Producers {
         if let Some(id) = &self.removing {
             match key {
                 KeyCode::Esc => self.removing = None,
-                KeyCode::Enter => match self.registry.uninstall(id) {
-                    Ok(()) => self.refresh(plugins),
+                KeyCode::Enter => match app.uninstall_producer(&self.catalog, id) {
+                    Ok(()) => self.refresh(app),
                     Err(error) => {
                         self.removing = None;
                         self.message = Some(error.to_string());
@@ -497,7 +443,7 @@ impl Producers {
                 }
                 KeyCode::Enter => {
                     if let Some(id) = self.ids.get(cursor).cloned()
-                        && let Err(error) = self.add_step(&plugins.conn, id)
+                        && let Err(error) = self.add_step(app, id)
                     {
                         self.show_message(&error.to_string());
                     }
@@ -505,7 +451,7 @@ impl Producers {
                 KeyCode::Char('n') => self.begin_create(),
                 KeyCode::Delete => {
                     if let Some(id) = self.ids.get(cursor) {
-                        if self.registry.removable(id) {
+                        if self.catalog.removable(id) {
                             self.removing = Some(id.clone());
                         } else {
                             self.show_message("Built-in producers cannot be removed");
@@ -517,29 +463,10 @@ impl Producers {
         }
     }
 
-    fn missing_required_argument<'a>(&'a self, step: &ProducerStep) -> Option<&'a str> {
-        self.registry
-            .producers
-            .get(&step.producer_id)?
-            .metadata()
-            .arguments
-            .iter()
-            .find(|field| {
-                field.required
-                    && match step.arguments.get(&field.name).or(field.value.as_ref()) {
-                        None => true,
-                        Some(ArgumentValue::String(value)) => value.trim().is_empty(),
-                        Some(ArgumentValue::MultiSelect(values)) => values.is_empty(),
-                        _ => false,
-                    }
-            })
-            .map(|field| field.name.as_str())
-    }
-
     pub fn proposal_source(
         &mut self,
         selected: bool,
-    ) -> Result<Option<(Arc<Registry>, Vec<ProducerStep>)>> {
+    ) -> Result<Option<(Arc<ProducerCatalog>, Vec<ProducerStep>)>> {
         let start = if selected { self.cursor } else { 0 };
         let steps = if selected {
             self.steps
@@ -552,7 +479,8 @@ impl Producers {
             anyhow::bail!("Add a producer before generating proposals");
         }
         if let Some((index, name)) = steps.iter().enumerate().find_map(|(index, step)| {
-            self.missing_required_argument(step)
+            self.catalog
+                .missing_required_argument(step)
                 .map(|name| (index, name.to_owned()))
         }) {
             self.cursor = start + index;
@@ -562,71 +490,42 @@ impl Producers {
             }
             return Ok(None);
         }
-        Ok(Some((Arc::clone(&self.registry), steps.to_vec())))
+        Ok(Some((Arc::clone(&self.catalog), steps.to_vec())))
     }
 
     pub fn preview_run(
         &mut self,
-        conn: &Connection,
+        app: &App,
         library: &str,
-        registry: Arc<Registry>,
+        catalog: Arc<ProducerCatalog>,
         steps: Vec<ProducerStep>,
     ) -> Result<Option<PendingRun>> {
-        let ai_steps = steps
-            .iter()
-            .filter(|step| step.producer_id == tagwise_producer_manager::AI_INSTRUCTIONS_ID)
-            .count();
+        let estimate = app.estimate_run(library, &steps)?;
         let mut run = PendingRun {
             library: library.into(),
-            registry,
+            catalog,
             steps,
             detail: String::new(),
             estimated_scope: String::new(),
         };
-        if ai_steps == 0 {
+        let Some(estimate) = estimate else {
             return Ok(Some(run));
-        }
-
-        let config = tagwise_review::load_config(conn)?;
-        let files = tagwise_database::indexed_files_for_tags(conn, library)?;
-        let mut folders = std::collections::BTreeMap::new();
-        let mut tracks = 0;
-        for file in files.iter().filter(|file| !file.missing) {
-            tracks += 1;
-            let path = std::path::Path::new(&file.path);
-            *folders.entry(path.parent().unwrap_or(path)).or_insert(0) += 1;
-        }
-        let whole_directories = run.steps.iter().any(|step| {
-            step.producer_id == tagwise_producer_manager::AI_INSTRUCTIONS_ID
-                && matches!(
-                    step.arguments.get("whole_directories"),
-                    Some(ArgumentValue::Boolean(true))
-                )
-        });
-        anyhow::ensure!(
-            !whole_directories || run.steps.len() == 1,
-            "Run AI Instructions with whole directories individually using X"
-        );
-        let budget = config.max_calls.saturating_mul(ai_steps);
-        let provider = config.provider.label();
-        let model = config.model.escape_debug();
+        };
         run.detail = format!(
-            "{tracks} indexed tracks in {} folders · {provider} · {model}",
-            folders.len()
+            "{} indexed tracks in {} folders · {} · {}",
+            estimate.tracks,
+            estimate.folders,
+            estimate.provider,
+            estimate.model.escape_debug()
         );
-        let evidence = if whole_directories {
+        let evidence = if estimate.whole_directories {
             "filenames, selected tags, grouped values, or folder summaries"
         } else {
             "filenames and selected tags in related-track pages or grouped values"
         };
-        let estimate = tagwise_producer_manager::estimate_folder_requests(
-            folders.into_values(),
-            ai_steps,
-            config.max_calls,
-        );
-        let budget = if tracks == 0 { 0 } else { budget };
         run.estimated_scope = format!(
-            "Track-page estimate {estimate} model requests · Maximum {budget}. The planner may choose another mode. Evidence may include {evidence}."
+            "Track-page estimate {} model requests · Maximum {}. The planner may choose another mode. Evidence may include {evidence}.",
+            estimate.estimated_requests, estimate.max_requests
         );
         self.pending_run = Some(run);
         Ok(None)
@@ -644,8 +543,8 @@ impl Producers {
         self.message = Some(message.into());
     }
 
-    pub fn refresh(&mut self, plugins: &Plugins) {
-        let mut refreshed = Self::start(plugins.manager.clone(), plugins.database.clone());
+    pub fn refresh(&mut self, app: &App) {
+        let mut refreshed = Self::start(app);
         refreshed.steps = std::mem::take(&mut self.steps);
         refreshed.cursor = self.cursor;
         refreshed.picker = self.picker;
@@ -657,7 +556,7 @@ impl Producers {
         self.worker.is_some() || self.creating.is_some()
     }
 
-    pub fn update(&mut self, plugins: &Plugins) {
+    pub fn update(&mut self, app: &App) {
         if self
             .creating
             .as_ref()
@@ -665,7 +564,7 @@ impl Producers {
         {
             match self.creating.take().unwrap().join() {
                 Ok(Ok(())) => {
-                    self.refresh(plugins);
+                    self.refresh(app);
                     self.show_message("Custom producer project created");
                 }
                 result => {
@@ -679,15 +578,14 @@ impl Producers {
                 }
             }
         }
-        let conn = &plugins.conn;
         if self
             .worker
             .as_ref()
             .is_some_and(|worker| worker.is_finished())
         {
             match self.worker.take().unwrap().join() {
-                Ok(Ok(registry)) => {
-                    match registry.ordered_ids(conn) {
+                Ok(Ok(catalog)) => {
+                    match app.ordered_producer_ids(&catalog) {
                         Ok(ids) => {
                             self.ids = ids;
                             if let Some(cursor) = &mut self.picker {
@@ -696,7 +594,7 @@ impl Producers {
                         }
                         Err(error) => self.message = Some(error.to_string()),
                     }
-                    self.registry = Arc::new(registry);
+                    self.catalog = Arc::new(catalog);
                 }
                 Ok(Err(error)) => self.message = Some(error.to_string()),
                 Err(_) => self.message = Some("Producer discovery stopped unexpectedly".into()),
@@ -724,10 +622,10 @@ impl Producers {
         }
         let matches = |id: &str| {
             query.matches(&[id])
-                || self.registry.producers.get(id).is_some_and(|producer| {
-                    let metadata = producer.metadata();
-                    query.matches(&[&metadata.title, &metadata.name])
-                })
+                || self
+                    .catalog
+                    .metadata(id)
+                    .is_some_and(|metadata| query.matches(&[&metadata.title, &metadata.name]))
         };
         let found = if let Some(cursor) = &mut self.picker {
             query
@@ -802,7 +700,10 @@ impl Producers {
             return Some(crate::components::confirmation(
                 format!(
                     "Remove {} ({})?",
-                    self.registry.producers[id].metadata().title.escape_debug(),
+                    self.catalog
+                        .metadata(id)
+                        .map_or(id.as_str(), |metadata| &metadata.title)
+                        .escape_debug(),
                     id.escape_debug()
                 ),
                 None,
@@ -850,8 +751,8 @@ impl Producers {
             }
             return Text::from(rows);
         }
-        if let Some(diagnostic) = self.registry.diagnostics.first() {
-            lines.push(format!("{} unavailable", self.registry.diagnostics.len()));
+        if let Some(diagnostic) = self.catalog.diagnostics().first() {
+            lines.push(format!("{} unavailable", self.catalog.diagnostics().len()));
             lines.extend(diagnostic.message.lines().take(4).map(str::to_owned));
         }
         let mut lines: Vec<Line> = lines.into_iter().map(Line::raw).collect();
@@ -861,7 +762,10 @@ impl Producers {
                 lines.push(crate::components::Status::Muted.line("No producers available", theme));
             }
             for (index, id) in crate::list::visible(&self.ids, cursor, count) {
-                let title = &self.registry.producers[id].metadata().title;
+                let title = self
+                    .catalog
+                    .metadata(id)
+                    .map_or(id.as_str(), |metadata| &metadata.title);
                 lines.push(self.producer_row(
                     id,
                     title.escape_debug().to_string(),
@@ -879,16 +783,15 @@ impl Producers {
             }
             for (index, step) in crate::list::visible(&self.steps, self.cursor, count) {
                 let title = self
-                    .registry
-                    .producers
-                    .get(&step.producer_id)
-                    .map(|producer| producer.metadata().title.as_str())
+                    .catalog
+                    .metadata(&step.producer_id)
+                    .map(|metadata| metadata.title.as_str())
                     .unwrap_or(&step.producer_id);
                 lines.push(self.producer_row(
                     &step.producer_id,
                     format!("{:>2}. {}", index + 1, title.escape_debug()),
                     index == self.cursor,
-                    self.missing_required_argument(step).is_some(),
+                    self.catalog.missing_required_argument(step).is_some(),
                     theme,
                 ));
             }
@@ -905,7 +808,7 @@ impl Producers {
         theme: &crate::theme::Theme,
     ) -> Line<'static> {
         let mut spans = vec![Span::raw(label)];
-        if self.registry.producers.contains_key(id) && !self.registry.removable(id) {
+        if self.catalog.metadata(id).is_some() && !self.catalog.removable(id) {
             spans.push(Span::styled("  [Built-in]", theme.accent));
         }
         if missing_required {
@@ -944,10 +847,9 @@ impl Producers {
             let mut lines = vec![Line::styled("Template steps", theme.heading)];
             for (index, step) in template.steps.iter().enumerate() {
                 let title = self
-                    .registry
-                    .producers
-                    .get(&step.producer_id)
-                    .map(|producer| producer.metadata().title.escape_debug().to_string())
+                    .catalog
+                    .metadata(&step.producer_id)
+                    .map(|metadata| metadata.title.escape_debug().to_string())
                     .unwrap_or_else(|| {
                         format!("{} · Unavailable", step.producer_id.escape_debug())
                     });
@@ -977,8 +879,7 @@ impl Producers {
         };
         let mut details;
         let arguments: Vec<_>;
-        if let Some(producer) = self.registry.producers.get(id) {
-            let metadata = producer.metadata();
+        if let Some(metadata) = self.catalog.metadata(id) {
             details = vec![
                 Line::raw(metadata.title.escape_debug().to_string()),
                 Line::styled(

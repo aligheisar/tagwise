@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result};
 use crossterm::event::KeyCode;
 use ratatui::text::{Line, Span, Text};
-use tagwise_core::{ArgumentKind, ArgumentValue, ProducerArgument};
+use tagwise_app::domain::{ArgumentKind, ArgumentValue, ProducerArgument};
 
 use crate::{
     components::{Edit, InputKind, MultiSelect, TextInput, checkbox, cycle_choice, field_row},
@@ -443,7 +443,7 @@ mod tests {
             vec![preset, instruction],
             BTreeMap::new(),
         );
-        config.instruction_presets = Some(&tagwise_producer_manager::AI_INSTRUCTION_PRESETS);
+        config.instruction_presets = Some(&tagwise_app::AI_INSTRUCTION_PRESETS);
         config.key(KeyCode::Enter);
         config.key(KeyCode::Down);
         config.key(KeyCode::Enter);

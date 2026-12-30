@@ -1,7 +1,7 @@
 use anyhow::{Result, ensure};
 use crossterm::event::KeyCode;
 use ratatui::text::{Line, Span};
-use tagwise_core::{OperationKind, Tags};
+use tagwise_app::domain::{OperationKind, Tags};
 
 use crate::{
     components::{Autocomplete, Edit, InputKind, TextInput, field_row},
@@ -85,7 +85,7 @@ impl MetadataEditor {
     }
 
     pub fn with_target(mut self, target: &str) -> Self {
-        self.candidates = tagwise_metadata::editable_fields(std::path::Path::new(target));
+        self.candidates = tagwise_app::editable_fields(std::path::Path::new(target));
         self
     }
 

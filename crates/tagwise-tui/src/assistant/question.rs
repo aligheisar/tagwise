@@ -11,7 +11,7 @@ use ratatui::{
     widgets::{Clear, Paragraph, Wrap},
 };
 use std::cell::Cell;
-use tagwise_review::Question;
+use tagwise_app::Question;
 
 pub(super) struct Dialog {
     text: String,

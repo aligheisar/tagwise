@@ -5,6 +5,8 @@ use ratatui::{
     widgets::{Clear, Paragraph, Wrap},
 };
 
+use tagwise_app::Scan;
+
 use crate::{
     apply::Apply,
     components::{self, Search, SearchQuery},
@@ -12,7 +14,6 @@ use crate::{
     overview::Overview,
     producers::Producers,
     review::Review,
-    scan::Scan,
     settings::Settings,
     theme::Theme,
     welcome::Welcome,
@@ -319,7 +320,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         }
     } else if let Some(scan) = scan {
         frame.render_widget(
-            Paragraph::new(scan.view(theme))
+            Paragraph::new(crate::scan::view(scan, theme))
                 .block(theme.panel(" Scan "))
                 .wrap(Wrap { trim: false }),
             activity,

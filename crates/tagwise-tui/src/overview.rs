@@ -2,9 +2,8 @@ use std::{cell::RefCell, collections::HashSet};
 
 use crossterm::event::KeyCode;
 use ratatui::text::{Line, Span, Text};
-use rusqlite::Connection;
-use tagwise_core::IndexedFile;
-use tagwise_database::{RegisteredLibrary, indexed_file_summaries};
+use tagwise_app::LibraryIndex;
+use tagwise_app::domain::IndexedFile;
 
 use crate::{
     components::SearchQuery,
@@ -38,11 +37,12 @@ pub struct Overview {
 }
 
 impl Overview {
-    pub fn load(conn: &Connection, library: &RegisteredLibrary) -> Self {
-        let (files, error) = match indexed_file_summaries(conn, &library.id) {
-            Ok(files) => (files, None),
-            Err(error) => (Vec::new(), Some(error.to_string())),
-        };
+    pub fn from_index(index: LibraryIndex) -> Self {
+        let LibraryIndex {
+            library,
+            files,
+            error,
+        } = index;
         let missing = files.iter().filter(|(file, _)| file.missing).count();
         let mut tree = Tree::default();
         for (index, (file, _)) in files.iter().enumerate() {
@@ -63,10 +63,6 @@ impl Overview {
         };
         overview.rebuild();
         overview
-    }
-
-    pub fn has_indexed_files(&self) -> bool {
-        !self.files.is_empty()
     }
 
     pub fn retain_selection(&mut self, previous: &Self) {
@@ -353,7 +349,8 @@ mod tests {
         let library = tagwise_database::LibraryService::new(&mut conn)
             .register("music", "Music", Path::new("."), "2026-01-01")
             .unwrap();
-        let mut overview = Overview::load(&conn, &library);
+        let mut app = crate::test_app(conn);
+        let mut overview = Overview::from_index(app.library_index(library.clone()));
         overview.key(KeyCode::Down);
         overview.key(KeyCode::End);
         assert_eq!(overview.cursor, 0);
@@ -367,10 +364,8 @@ mod tests {
             "No indexed files yet"
         );
 
-        tagwise_database::LibraryService::new(&mut conn)
-            .remove(&library.id)
-            .unwrap();
-        let overview = Overview::load(&conn, &library);
+        app.remove_library(&library.id).unwrap();
+        let overview = Overview::from_index(app.library_index(library.clone()));
         assert!(overview.error.is_some());
         assert_eq!(
             overview.view(8, &Theme::default()).lines[0].to_string(),
@@ -384,7 +379,8 @@ mod tests {
         let library = tagwise_database::LibraryService::new(&mut conn)
             .register("music", "Music", Path::new("."), "2026-01-01")
             .unwrap();
-        let mut overview = Overview::load(&conn, &library);
+        let app = crate::test_app(conn);
+        let mut overview = Overview::from_index(app.library_index(library.clone()));
         let file = IndexedFile {
             id: "track".into(),
             library_id: library.id,
