@@ -4,7 +4,7 @@ use ratatui::text::{Line, Text};
 use tagwise_app::{AiConfig as Config, App, Model, ModelDiscovery, ProviderKind, set_ai_endpoint};
 
 use crate::{
-    components::{Autocomplete, Edit, InputKind, TextInput, field_row},
+    components::{Autocomplete, Edit, InputKind, TextInput, field_row, selectable_rows},
     list::Viewport,
     theme::Theme,
 };
@@ -406,21 +406,24 @@ impl AiSettings {
             let available = available
                 .saturating_sub(usize::from(self.model_search.is_some()))
                 .max(1);
-            lines.extend(self.viewport.visible(&models, cursor, available).map(
-                |(index, model)| {
+            lines.extend(selectable_rows(
+                self.viewport.visible(&models, cursor, available),
+                Some(cursor),
+                0,
+                theme,
+                |model| {
                     let name = model.name.escape_debug().to_string();
                     let label = if model.name == self.config.model {
                         format!("{name} (selected)")
                     } else {
                         name
                     };
-                    let content = match model.size {
+                    match model.size {
                         Some(size) => Line::from(Vec::from(
                             theme.key_value(label, format!("{:.1} GB", size as f64 / 1e9)),
                         )),
                         None => Line::from(label),
-                    };
-                    theme.list_row(0, index == cursor, content)
+                    }
                 },
             ));
         } else {

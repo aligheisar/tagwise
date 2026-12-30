@@ -4,7 +4,10 @@ use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::text::{Line, Text};
 
-use crate::theme::{Theme, ThemeChoice};
+use crate::{
+    components::selectable_rows,
+    theme::{Theme, ThemeChoice},
+};
 use serde::{Deserialize, Serialize};
 use tagwise_app::App;
 pub use tagwise_app::InitialReview;
@@ -256,35 +259,24 @@ impl Settings {
         } else {
             "Off"
         };
-        let mut lines = vec![
-            theme.list_row(0, self.cursor == 0, theme.key_value(SETTINGS[0], inspector)),
-            theme.list_row(
-                0,
-                self.cursor == 1,
-                theme.key_value(SETTINGS[1], self.current.history_layout.label()),
-            ),
-            theme.list_row(
-                0,
-                self.cursor == 2,
-                theme.key_value(
-                    SETTINGS[2],
-                    match self.current.review_diff_layout {
-                        ReviewDiffLayout::Overlay => "Overlay",
-                        ReviewDiffLayout::Stacked => "Stacked",
-                    },
-                ),
-            ),
-            theme.list_row(
-                0,
-                self.cursor == 3,
-                theme.key_value(SETTINGS[3], self.current.theme.label()),
-            ),
-            theme.list_row(
-                0,
-                self.cursor == 4,
-                theme.key_value(SETTINGS[4], review_label(self.current.initial_review)),
-            ),
-            theme.list_row(0, self.cursor == 5, theme.key_value(SETTINGS[5], "›")),
+        let values = [
+            inspector,
+            self.current.history_layout.label(),
+            match self.current.review_diff_layout {
+                ReviewDiffLayout::Overlay => "Overlay",
+                ReviewDiffLayout::Stacked => "Stacked",
+            },
+            self.current.theme.label(),
+            review_label(self.current.initial_review),
+            "›",
+        ];
+        let rows = SETTINGS.into_iter().zip(values).enumerate();
+        let mut lines: Vec<_> =
+            selectable_rows(rows, Some(self.cursor), 0, theme, |(label, value)| {
+                theme.key_value(label, value)
+            })
+            .collect();
+        lines.extend([
             Line::default(),
             Line::styled(
                 match self.cursor {
@@ -297,7 +289,7 @@ impl Settings {
                 },
                 theme.muted,
             ),
-        ];
+        ]);
         lines.extend(
             self.message
                 .iter()
