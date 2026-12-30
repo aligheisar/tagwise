@@ -138,11 +138,11 @@ fn builtins_project_in_order_and_prepared_split_changes_audio_only_after_review(
     tagwise_database::synchronize(&mut conn, "music", &LoftyMetadata, |_| {}).unwrap();
     let manager = ProducerManager {
         installed: data.join("plugins"),
-        built_in: vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins")],
+        built_in: vec![],
         builds: data.join("plugin-builds"),
         cargo: "cargo".into(),
     };
-    let registry = manager.refresh(&conn);
+    let registry = manager.refresh_with_bundled(&conn);
     let mut batch = registry
         .run_ordered(
             &mut conn,
