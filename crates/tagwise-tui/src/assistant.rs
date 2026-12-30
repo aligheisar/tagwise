@@ -13,14 +13,8 @@ use ratatui::{
     text::{Line, Span, Text},
     widgets::{Paragraph, Wrap},
 };
-use std::{
-    path::PathBuf,
-    sync::mpsc::{self, Receiver},
-    thread,
-};
-use tagwise_database::review_store::{self, Turn, Version};
-use tagwise_llm::Cancel;
-use tagwise_review::{Activity, ToolActivity};
+use std::sync::mpsc::{self, Receiver};
+use tagwise_app::{App, AssistantEvent as Event, Cancel, Question, ToolActivity, Turn, Version};
 
 const COMMANDS: [(&str, &str); 5] = [
     ("/clear", "Start a fresh conversation"),
@@ -29,12 +23,6 @@ const COMMANDS: [(&str, &str); 5] = [
     ("/next", "Focus the next proposal flagged by the assistant"),
     ("/question", "Reopen the latest unanswered question"),
 ];
-
-enum Event {
-    Text(String),
-    Tool(ToolActivity),
-    Done(Result<tagwise_review::Outcome>),
-}
 
 pub struct Panel {
     pub focused: bool,
@@ -107,9 +95,10 @@ impl Panel {
         self.turn.is_some()
     }
 
-    pub fn load(&mut self, conn: &rusqlite::Connection, batch: &str, version: Version) {
-        self.transcript =
-            review_store::conversation(conn, batch, version.turn, 24).unwrap_or_default();
+    pub fn load(&mut self, app: &App, batch: &str, version: Version) {
+        self.transcript = app
+            .conversation(batch, version.turn, 24)
+            .unwrap_or_default();
         if self.batch != batch
             || self.attention_turn != version.turn
             || !self
@@ -131,7 +120,7 @@ impl Panel {
 
     pub fn sync_question(&mut self) {
         let question = self.transcript.last().and_then(|turn| {
-            tagwise_review::Question::from_outcome(&turn.outcome).map(|question| (turn, question))
+            Question::from_outcome(&turn.outcome).map(|question| (turn, question))
         });
         if let Some((turn, question)) = question {
             if self.visible && self.seen_question != Some(turn.id) {
@@ -201,8 +190,7 @@ impl Panel {
     pub fn key(
         &mut self,
         key: KeyCode,
-        conn: &mut rusqlite::Connection,
-        database: PathBuf,
+        app: &mut App,
         batch: String,
         version: &mut Version,
         focus: Option<String>,
@@ -266,52 +254,16 @@ impl Panel {
                 return Ok(());
             }
             if instruction.starts_with('/') {
-                self.command(conn, &batch, version, &instruction)?;
+                self.command(app, &batch, version, &instruction)?;
                 self.prompt = TextInput::new(String::new(), InputKind::Text);
                 self.suggestions_dismissed = false;
                 self.command_selection.reset();
                 return Ok(());
             }
-            anyhow::ensure!(instruction.len() <= 4096, "Instruction is too long");
-            self.command_help = false;
-            let version = *version;
-            let config = tagwise_review::load_config(conn)?;
-            let provider = config.build_provider()?;
-            let cancel = Cancel::default();
-            let control = config.control(cancel.clone());
-            let (send, receive) = mpsc::sync_channel(64);
             let pending = instruction.clone();
-            thread::Builder::new()
-                .name("tagwise-review-ai".into())
-                .spawn(move || {
-                    let result = (|| {
-                        let mut conn = tagwise_database::open(database)?;
-                        let input = tagwise_review::Input {
-                            batch: &batch,
-                            version,
-                            instruction: &instruction,
-                            focus: focus.as_deref(),
-                        };
-                        tagwise_review::run_with_activity(
-                            &mut conn,
-                            provider.as_ref(),
-                            &config,
-                            input,
-                            &control,
-                            |event| match event {
-                                Activity::Text(text) => {
-                                    let _ = send
-                                        .try_send(Event::Text(text.chars().take(4000).collect()));
-                                }
-                                Activity::Tool(tool) => {
-                                    let _ = send.send(Event::Tool(tool));
-                                }
-                            },
-                        )
-                    })();
-                    let _ = send.send(Event::Done(result));
-                })?;
-            self.turn = Some((cancel, receive));
+            let turn = app.start_assistant_turn(batch, *version, instruction, focus)?;
+            self.command_help = false;
+            self.turn = Some(turn);
             self.question = None;
             self.pending = Some(pending);
             self.tools.clear();
@@ -331,14 +283,14 @@ impl Panel {
 
     fn command(
         &mut self,
-        conn: &mut rusqlite::Connection,
+        app: &mut App,
         batch: &str,
         version: &mut Version,
         command: &str,
     ) -> Result<()> {
         match command {
             "/clear" => {
-                *version = review_store::clear_conversation(conn, batch, *version)?;
+                *version = app.clear_conversation(batch, *version)?;
                 self.transcript.clear();
                 self.question = None;
                 self.seen_question = None;
@@ -528,7 +480,7 @@ impl Panel {
             if let Some(tools) = self.turn_tools.get(&turn.id) {
                 tool_rows(&mut lines, tools, theme);
             }
-            let question = tagwise_review::Question::from_outcome(&turn.outcome);
+            let question = Question::from_outcome(&turn.outcome);
             let reply = question.as_ref().map_or_else(
                 || turn.reply.clone(),
                 |question| question.context(&turn.reply),
@@ -704,26 +656,19 @@ mod tests {
         assert!(screen.contains("Keep the existing artist?"));
         assert!(screen.contains("Yes"));
         assert!(screen.contains("No"));
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut app = crate::test_app(rusqlite::Connection::open_in_memory().unwrap());
         let mut version = Version {
             revision: 0,
             generation: 1,
             turn: Some(1),
         };
         panel
-            .key(
-                KeyCode::Esc,
-                &mut conn,
-                PathBuf::new(),
-                "batch".into(),
-                &mut version,
-                None,
-            )
+            .key(KeyCode::Esc, &mut app, "batch".into(), &mut version, None)
             .unwrap();
         assert!(!panel.question_open());
         assert!(panel.visible);
         panel
-            .command(&mut conn, "batch", &mut version, "/question")
+            .command(&mut app, "batch", &mut version, "/question")
             .unwrap();
         assert!(panel.question_open());
     }
@@ -735,7 +680,7 @@ mod tests {
             ("p1".into(), "Check artist".into()),
             ("p2".into(), "Check album".into()),
         ]);
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut app = crate::test_app(rusqlite::Connection::open_in_memory().unwrap());
         let original = Version {
             revision: 1,
             generation: 1,
@@ -743,12 +688,12 @@ mod tests {
         };
         let mut version = original;
         panel
-            .command(&mut conn, "batch", &mut version, "/next")
+            .command(&mut app, "batch", &mut version, "/next")
             .unwrap();
         assert_eq!(panel.focus_proposal.as_deref(), Some("p2"));
         assert_eq!(panel.status, "Attention 2/2 · Check album");
         panel
-            .command(&mut conn, "batch", &mut version, "/next")
+            .command(&mut app, "batch", &mut version, "/next")
             .unwrap();
         assert_eq!(panel.focus_proposal.as_deref(), Some("p1"));
         assert_eq!(version, original);

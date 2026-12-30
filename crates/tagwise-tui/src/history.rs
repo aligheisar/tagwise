@@ -1,11 +1,10 @@
 use std::{
     collections::BTreeMap,
-    path::PathBuf,
     sync::{Arc, Mutex},
-    thread::{self, JoinHandle},
+    thread::JoinHandle,
 };
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use crossterm::event::KeyCode;
 use ratatui::{
     style::Style,
@@ -13,15 +12,8 @@ use ratatui::{
 };
 
 use crate::{settings::HistoryLayout, theme::Theme};
-use rusqlite::Connection;
-use tagwise_core::{BatchStatus, ExecutionStatus, Operation, OperationBatch, OperationKind};
-use tagwise_database::operation_store::{self, HistoryEvent};
-
-struct BatchDetail {
-    batch: OperationBatch,
-    events: Vec<HistoryEvent>,
-    originals: BTreeMap<String, Operation>,
-}
+use tagwise_app::domain::{ExecutionStatus, Operation, OperationBatch, OperationKind};
+use tagwise_app::{App, BatchDetail, HistorySummary, rollback_available};
 
 #[derive(Default)]
 struct RollbackProgress {
@@ -47,25 +39,13 @@ pub struct History {
 }
 
 impl History {
-    pub fn open(conn: &Connection, library: String, layout: HistoryLayout) -> Self {
-        let (batches, mut message) = match operation_store::recorded_batches(conn, &library) {
-            Ok(batches) => (batches, None),
-            Err(error) => (Vec::new(), Some(error.to_string())),
-        };
-        let rollback_sources = match operation_store::rollback_sources(conn, &library) {
-            Ok(sources) => sources,
-            Err(error) => {
-                message = Some(error.to_string());
-                BTreeMap::new()
-            }
-        };
-        let outcomes = match operation_store::batch_outcomes(conn, &library) {
-            Ok(outcomes) => outcomes,
-            Err(error) => {
-                message = Some(error.to_string());
-                BTreeMap::new()
-            }
-        };
+    pub fn open(app: &App, library: String, layout: HistoryLayout) -> Self {
+        let HistorySummary {
+            batches,
+            rollback_sources,
+            outcomes,
+            warning: message,
+        } = app.history(&library);
         let rows = batch_rows(&batches, &rollback_sources, layout);
         Self {
             library,
@@ -114,20 +94,20 @@ impl History {
         self.worker.is_some()
     }
 
-    pub fn update(&mut self, conn: &Connection) {
+    pub fn update(&mut self, app: &App) {
         if self
             .worker
             .as_ref()
             .is_some_and(|worker| worker.is_finished())
         {
             let result = self.worker.take().unwrap().join();
-            *self = Self::open(conn, self.library.clone(), self.layout);
+            *self = Self::open(app, self.library.clone(), self.layout);
             match result {
                 Ok(Ok(batch)) => {
                     let status = format!("Rollback: {:?}", batch.status);
                     if let Some(index) = self.batch_position(&batch.id) {
                         self.batch_cursor = index;
-                        self.open_batch(conn);
+                        self.open_batch(app);
                     }
                     if self.message.is_none() {
                         self.message = Some(status);
@@ -142,19 +122,11 @@ impl History {
         }
     }
 
-    fn open_batch(&mut self, conn: &Connection) {
+    fn open_batch(&mut self, app: &App) {
         let Some((id, _, _)) = self.selected_batch() else {
             return;
         };
-        let result = (|| -> Result<_> {
-            let batch = operation_store::load(conn, id)?
-                .ok_or_else(|| anyhow!("batch no longer exists"))?;
-            Ok(BatchDetail {
-                batch,
-                events: operation_store::history(conn, id)?,
-                originals: operation_store::rollback_originals(conn, id)?,
-            })
-        })();
+        let result = app.history_detail(id);
         match result {
             Ok(detail) => {
                 self.detail = Some(detail);
@@ -202,13 +174,13 @@ impl History {
         false
     }
 
-    pub fn archived_review(&mut self, conn: &Connection) -> Option<crate::review::Review> {
+    pub fn archived_review(&mut self, app: &App) -> Option<crate::review::Review> {
         let id = self
             .detail
             .as_ref()
             .map(|detail| detail.batch.id.as_str())
             .or_else(|| self.selected_batch().map(|batch| batch.0.as_str()))?;
-        match crate::review::Review::open_archived(conn, self.library.clone(), id) {
+        match crate::review::Review::open_archived(app, self.library.clone(), id) {
             Ok(review) => Some(review),
             Err(error) => {
                 self.message = Some(error.to_string());
@@ -230,7 +202,7 @@ impl History {
     }
 
     /// Return true when the user leaves history for the overview.
-    pub fn key(&mut self, key: KeyCode, conn: &Connection, database: &std::path::Path) -> bool {
+    pub fn key(&mut self, key: KeyCode, app: &App) -> bool {
         if self.running() {
             return false;
         }
@@ -239,7 +211,7 @@ impl History {
                 KeyCode::Esc => self.confirmation = None,
                 KeyCode::Enter => {
                     self.confirmation = None;
-                    self.start_rollback(database.to_owned(), single);
+                    self.start_rollback(app, single);
                 }
                 _ => {}
             }
@@ -262,7 +234,7 @@ impl History {
             }
             KeyCode::Enter if self.detail.is_none() => {
                 self.message = None;
-                self.open_batch(conn);
+                self.open_batch(app);
             }
             KeyCode::Char('r') => {
                 if let Some((id, _, _)) = self.selected_batch()
@@ -285,11 +257,8 @@ impl History {
             KeyCode::Char('u' | 'U') => {
                 if let Some(BatchDetail { batch, .. }) = &self.detail {
                     let single = key == KeyCode::Char('u');
-                    let eligible = batch.status != BatchStatus::Applying
-                        && batch.operations.iter().enumerate().any(|(index, op)| {
-                            op.execution == ExecutionStatus::Applied
-                                && (!single || index == self.cursor)
-                        });
+                    let operation = single.then(|| batch.operations[self.cursor].id.as_str());
+                    let eligible = rollback_available(batch, operation);
                     if eligible {
                         self.confirmation = Some(single);
                         self.message = None;
@@ -303,33 +272,16 @@ impl History {
         false
     }
 
-    fn start_rollback(&mut self, database: PathBuf, single: bool) {
+    fn start_rollback(&mut self, app: &App, single: bool) {
         let BatchDetail { batch, .. } =
             self.detail.as_ref().expect("confirmation requires a batch");
         let id = batch.id.clone();
         let operation = single.then(|| batch.operations[self.cursor].id.clone());
         let progress = Arc::new(Mutex::new(RollbackProgress::default()));
         let worker_progress = Arc::clone(&progress);
-        let spawn = thread::Builder::new()
-            .name("tagwise-rollback".into())
-            .spawn(move || {
-                let mut conn = tagwise_database::open(database)?;
-                let (undo, timestamp): (String, String) = conn.query_row(
-                    "SELECT lower(hex(randomblob(16))), strftime('%Y-%m-%dT%H:%M:%fZ','now')",
-                    [],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )?;
-                Ok(tagwise_operations::rollback_batch_with_progress(
-                    &mut conn,
-                    &id,
-                    operation.as_deref(),
-                    &undo,
-                    &timestamp,
-                    |completed, total| {
-                        *worker_progress.lock().unwrap() = RollbackProgress { completed, total };
-                    },
-                )?)
-            });
+        let spawn = app.start_rollback(id, operation, move |completed, total| {
+            *worker_progress.lock().unwrap() = RollbackProgress { completed, total };
+        });
         match spawn {
             Ok(worker) => {
                 self.worker = Some(worker);
@@ -663,7 +615,7 @@ fn operation_diff(op: &Operation, original: Option<&Operation>) -> Vec<String> {
         }
     };
     for (field, proposed) in fields {
-        let name = tagwise_metadata::canonical_field(field).unwrap_or(field);
+        let name = tagwise_app::canonical_field(field).unwrap_or(field);
         let before = op.previous_tags.as_ref();
         let after = match original {
             Some(original) => tag_values(original.previous_tags.as_ref(), name),
@@ -676,7 +628,7 @@ fn operation_diff(op: &Operation, original: Option<&Operation>) -> Vec<String> {
     lines
 }
 
-fn tag_values(tags: Option<&tagwise_core::Tags>, field: &str) -> String {
+fn tag_values(tags: Option<&tagwise_app::domain::Tags>, field: &str) -> String {
     tags.map_or_else(
         || "(unavailable)".into(),
         |tags| format_tag_values(tags.get(field).map(Vec::as_slice).unwrap_or_default()),
@@ -731,7 +683,8 @@ mod tests {
                 ('elsewhere','other','applied','now'), ('newer','music','failed','now');",
         )
         .unwrap();
-        let mut history = History::open(&conn, "music".into(), HistoryLayout::Flat);
+        let app = crate::test_app(conn);
+        let mut history = History::open(&app, "music".into(), HistoryLayout::Flat);
         assert_eq!(
             history
                 .batches
@@ -740,8 +693,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["newer", "older"]
         );
-        history.key(KeyCode::Down, &conn, std::path::Path::new(""));
-        history.key(KeyCode::Enter, &conn, std::path::Path::new(""));
+        history.key(KeyCode::Down, &app);
+        history.key(KeyCode::Enter, &app);
         assert_eq!(history.detail.unwrap().batch.id, "older");
     }
 }

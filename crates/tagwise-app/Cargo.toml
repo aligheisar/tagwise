@@ -1,0 +1,24 @@
+[package]
+name = "tagwise-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+rusqlite.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tagwise-builtins = { path = "../tagwise-builtins" }
+tagwise-core = { path = "../tagwise-core" }
+tagwise-database = { path = "../tagwise-database" }
+tagwise-llm = { path = "../tagwise-llm" }
+tagwise-metadata = { path = "../tagwise-metadata" }
+tagwise-operations = { path = "../tagwise-operations" }
+tagwise-plugin-protocol = { path = "../tagwise-plugin-protocol" }
+tagwise-producer-manager = { path = "../tagwise-producer-manager" }
+tagwise-review = { path = "../tagwise-review" }
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

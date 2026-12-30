@@ -9,16 +9,8 @@ name = "tagwise"
 path = "src/main.rs"
 
 [dependencies]
-tagwise-llm = { path = "../tagwise-llm" }
-tagwise-review = { path = "../tagwise-review" }
-tagwise-builtins = { path = "../tagwise-builtins" }
-tagwise-operations = { path = "../tagwise-operations" }
-tagwise-metadata = { path = "../tagwise-metadata" }
-tagwise-core = { path = "../tagwise-core" }
+tagwise-app = { path = "../tagwise-app" }
 anyhow.workspace = true
-tagwise-producer-manager = { path = "../tagwise-producer-manager" }
-tagwise-database = { path = "../tagwise-database" }
-rusqlite.workspace = true
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 crossterm.workspace = true
@@ -26,6 +18,16 @@ ratatui.workspace = true
 pulldown-cmark = { version = "0.13", default-features = false }
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tagwise-llm = { path = "../tagwise-llm" }
+tagwise-review = { path = "../tagwise-review" }
+tagwise-core = { path = "../tagwise-core" }
+tagwise-metadata = { path = "../tagwise-metadata" }
+tagwise-database = { path = "../tagwise-database" }
+tagwise-operations = { path = "../tagwise-operations" }
+tagwise-producer-manager = { path = "../tagwise-producer-manager" }
+rusqlite.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"

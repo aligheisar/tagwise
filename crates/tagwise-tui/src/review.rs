@@ -6,18 +6,21 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
-    thread::{self, JoinHandle},
+    thread::JoinHandle,
 };
 
 use anyhow::{Result, anyhow};
 use crossterm::event::KeyCode;
 use ratatui::text::{Line, Span, Text};
-use rusqlite::Connection;
-use tagwise_core::{
+use tagwise_app::domain::{
     BatchNotice, ExpectedFileState, Operation, OperationBatch, OperationKind, ReviewStatus, Tags,
 };
-use tagwise_database::{indexed_files_for_tags, operation_store, review_store};
-use tagwise_producer_manager::{ProducerStep, Registry};
+use tagwise_app::{
+    AI_REVIEW_PRODUCER, App, Cancel, FolderState, MANUAL_REVIEW_PRODUCER, ProducerCatalog,
+    ProducerStep, ReviewBatch, ReviewDecision, Revision, Version, apply_tag_changes, baseline_tags,
+    effective_proposals, folder_state, has_accepted_operations, is_review_producer,
+    renamer_title_inputs,
+};
 
 use crate::{
     theme::Theme,
@@ -71,11 +74,12 @@ pub struct Review {
     library: String,
     initial_review: InitialReview,
     root: Option<PathBuf>,
+    folder_states: HashMap<PathBuf, FolderState>,
     diagnostics: Vec<BatchNotice>,
     missing_paths: HashSet<String>,
     album_counts: HashMap<(String, String), usize>,
     generation: Option<JoinHandle<Result<String>>>,
-    generation_cancel: Option<tagwise_llm::Cancel>,
+    generation_cancel: Option<Cancel>,
     generation_events: Option<std::sync::mpsc::Receiver<String>>,
     generation_stages: std::collections::VecDeque<String>,
     batches: Vec<String>,
@@ -95,8 +99,8 @@ pub struct Review {
     metadata_editor: Option<crate::metadata_editor::MetadataEditor>,
     file_editor_cursor: Option<usize>,
     adding_manual: bool,
-    version: Option<review_store::Version>,
-    revisions: Vec<review_store::Revision>,
+    version: Option<Version>,
+    revisions: Vec<Revision>,
     revision_menu: Option<usize>,
     historical: bool,
     legacy_ai_proposals: HashSet<String>,
@@ -113,6 +117,7 @@ impl Review {
             library,
             initial_review: InitialReview::default(),
             root: None,
+            folder_states: HashMap::new(),
             diagnostics: Vec::new(),
             missing_paths: HashSet::new(),
             album_counts: HashMap::new(),
@@ -150,21 +155,17 @@ impl Review {
         }
     }
 
-    pub fn open(conn: &Connection, library: String, initial_review: InitialReview) -> Self {
+    pub fn open(app: &App, library: String, initial_review: InitialReview) -> Self {
         let mut screen = Self::new(library);
         screen.initial_review = initial_review;
-        screen.load(conn, None);
+        screen.load(app, None);
         screen
     }
 
-    pub fn open_tag_summary(
-        conn: &Connection,
-        library: String,
-        initial_review: InitialReview,
-    ) -> Self {
+    pub fn open_tag_summary(app: &App, library: String, initial_review: InitialReview) -> Self {
         let mut screen = Self::new(library);
         screen.initial_review = initial_review;
-        if let Err(error) = screen.load_library(conn) {
+        if let Err(error) = screen.load_library(app) {
             screen.message = Some(error.to_string());
         }
         let mut summary = tag_summary::TagSummary::new(&screen);
@@ -173,23 +174,29 @@ impl Review {
         screen
     }
 
-    pub fn open_archived(conn: &Connection, library: String, batch_id: &str) -> Result<Self> {
-        let version = review_store::version(conn, batch_id)?;
+    pub fn open_archived(app: &App, library: String, batch_id: &str) -> Result<Self> {
+        let ReviewBatch {
+            batch,
+            notices,
+            version,
+            legacy_ai_proposals,
+        } = app.archived_review(batch_id)?;
         let mut screen = Self::new(library);
         screen.archived = true;
         screen.historical = true;
         screen.historical_revision = Some(version.revision);
         screen.version = Some(version);
-        screen.legacy_ai_proposals = review_store::legacy_ai_proposals(conn, batch_id)?;
-        screen.batch = Some(review_store::at(conn, batch_id, version.revision)?);
-        screen.diagnostics = operation_store::notices(conn, batch_id)?;
-        if let Ok(files) = indexed_files_for_tags(conn, &screen.library) {
-            screen.tags = files
+        screen.legacy_ai_proposals = legacy_ai_proposals;
+        screen.batch = Some(batch);
+        screen.diagnostics = notices;
+        if let Ok(library) = app.review_library(&screen.library) {
+            screen.tags = library
+                .files
                 .into_iter()
                 .map(|file| (file.id, (file.state, file.metadata.tags)))
                 .collect();
         }
-        screen.assistant.load(conn, batch_id, version);
+        screen.assistant.load(app, batch_id, version);
         screen.rebuild_rows();
         Ok(screen)
     }
@@ -199,55 +206,31 @@ impl Review {
     }
 
     pub fn generate(
-        database: PathBuf,
+        app: &App,
         library: String,
-        registry: Arc<Registry>,
+        catalog: Arc<ProducerCatalog>,
         steps: Vec<ProducerStep>,
         initial_review: InitialReview,
     ) -> Self {
         let mut screen = Self::new(library.clone());
         screen.initial_review = initial_review;
-        let cancel = tagwise_llm::Cancel::default();
+        let cancel = Cancel::default();
         screen.generation_cancel = Some(cancel.clone());
         screen
             .generation_stages
             .push_back("Loading indexed library".into());
         let (send, receive) = std::sync::mpsc::channel();
         screen.generation_events = Some(receive);
-        let spawn = thread::Builder::new()
-            .name("tagwise-proposals".into())
-            .spawn(move || {
-                crate::logging::timed("generate operations", || {
-                    let mut conn = tagwise_database::open(database)?;
-                    let (batch_id, timestamp): (String, String) = conn.query_row(
-                        "SELECT lower(hex(randomblob(16))), strftime('%Y-%m-%dT%H:%M:%fZ','now')",
-                        [],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )?;
-                    let progress = |message| {
-                        let _ = send.send(message);
-                    };
-                    let mut run =
-                        crate::logging::timed("run producers and preflight proposals", || {
-                            registry.run_steps_with_progress(
-                                &mut conn, &steps, &library, &batch_id, &cancel, progress,
-                            )
-                        })?;
-                    anyhow::ensure!(!cancel.cancelled(), "Proposal generation cancelled");
-                    let notices = crate::plugins::producer_notices(&run);
-                    initial_review.initialize(&mut run.batch);
-                    progress(format!(
-                        "Saving {} proposals for review",
-                        run.batch.operations.len()
-                    ));
-                    crate::logging::timed("save operation batch", || {
-                        operation_store::prepare_with_notices(
-                            &mut conn, &run.batch, &timestamp, &notices,
-                        )
-                    })?;
-                    Ok(batch_id)
-                })
-            });
+        let spawn = app.start_batch_generation(
+            library,
+            catalog,
+            steps,
+            initial_review,
+            cancel,
+            move |message| {
+                let _ = send.send(message);
+            },
+        );
         match spawn {
             Ok(worker) => screen.generation = Some(worker),
             Err(error) => screen.message = Some(error.to_string()),
@@ -265,7 +248,7 @@ impl Review {
         }
     }
 
-    pub fn version(&self) -> Option<review_store::Version> {
+    pub fn version(&self) -> Option<Version> {
         self.version
     }
 
@@ -321,7 +304,7 @@ impl Review {
                     .is_some_and(|index| self.is_review_addition(index)))
     }
 
-    pub fn update(&mut self, conn: &Connection) {
+    pub fn update(&mut self, app: &App) {
         if let Some(events) = &self.generation_events {
             for message in events.try_iter() {
                 if self.generation_stages.len() == 16 {
@@ -331,9 +314,9 @@ impl Review {
             }
         }
 
-        self.ai_enabled = tagwise_review::load_config(conn).is_ok_and(|config| config.enabled);
+        self.ai_enabled = app.ai_config().is_ok_and(|config| config.enabled);
         if self.assistant.poll() && !self.historical {
-            self.reload_active(conn);
+            self.reload_active(app);
             self.focus_assistant_proposal();
         }
 
@@ -345,7 +328,7 @@ impl Review {
             self.generation_cancel = None;
             self.generation_events = None;
             match self.generation.take().unwrap().join() {
-                Ok(Ok(id)) => self.load(conn, Some(&id)),
+                Ok(Ok(id)) => self.load(app, Some(&id)),
                 Ok(Err(error)) => {
                     tracing::warn!(library = %self.library, %error, "proposal generation failed");
                     self.message = Some(error.to_string());
@@ -355,29 +338,27 @@ impl Review {
         }
     }
 
-    fn load(&mut self, conn: &Connection, id: Option<&str>) {
+    fn load(&mut self, app: &App, id: Option<&str>) {
         let result = crate::logging::timed("load review batch", || -> Result<()> {
             self.historical = false;
             self.revision_menu = None;
             self.version = None;
             self.legacy_ai_proposals.clear();
-            self.batches = operation_store::prepared_batches(conn, &self.library)?;
+            self.batches = app.prepared_batches(&self.library)?;
             if let Some(id) = id.or_else(|| self.batches.first().map(String::as_str)) {
-                let batch = operation_store::load(conn, id)?
-                    .ok_or_else(|| anyhow!("batch no longer exists"))?;
-                if batch.status != tagwise_core::BatchStatus::Prepared
-                    || batch.library_id != self.library
-                {
-                    return Err(anyhow!("batch is no longer available for review"));
-                }
-                self.diagnostics = operation_store::notices(conn, &batch.id)?;
-                let version = review_store::version(conn, &batch.id)?;
-                self.assistant.load(conn, &batch.id, version);
+                let ReviewBatch {
+                    batch,
+                    notices,
+                    version,
+                    legacy_ai_proposals,
+                } = app.review_batch(&self.library, id)?;
+                self.diagnostics = notices;
+                self.assistant.load(app, &batch.id, version);
                 self.version = Some(version);
-                self.legacy_ai_proposals = review_store::legacy_ai_proposals(conn, &batch.id)?;
+                self.legacy_ai_proposals = legacy_ai_proposals;
                 self.batch = Some(batch);
             }
-            self.load_library(conn)?;
+            self.load_library(app)?;
             Ok(())
         });
         self.rebuild_rows();
@@ -386,15 +367,15 @@ impl Review {
         self.message = result.err().map(|error| error.to_string());
     }
 
-    fn load_library(&mut self, conn: &Connection) -> Result<()> {
-        self.root = tagwise_database::active_library(conn, &self.library)?
-            .map(|library| PathBuf::from(library.root));
-        self.missing_paths = tagwise_database::missing_file_paths(conn, &self.library)?;
-        let files = indexed_files_for_tags(conn, &self.library)?;
+    fn load_library(&mut self, app: &App) -> Result<()> {
+        let library = app.review_library(&self.library)?;
+        self.root = library.root;
+        self.missing_paths = library.missing_paths;
+        let files = library.files;
         self.album_counts.clear();
         for file in files.iter().filter(|file| !file.missing) {
             if let Some((_, artist, Some(album), _)) =
-                tagwise_builtins::organization_tags(&file.metadata.tags)
+                tagwise_app::organization_tags(&file.metadata.tags)
             {
                 *self
                     .album_counts
@@ -421,12 +402,10 @@ impl Review {
             );
             return None;
         }
-        let batch = self.batch.as_ref().filter(|batch| {
-            batch
-                .operations
-                .iter()
-                .any(|op| op.review == ReviewStatus::Accepted)
-        });
+        let batch = self
+            .batch
+            .as_ref()
+            .filter(|batch| has_accepted_operations(batch));
         if batch.is_none() {
             self.message = Some("Accept at least one operation before applying".into());
         }
@@ -513,9 +492,9 @@ impl Review {
         }
     }
 
-    pub fn key(&mut self, key: KeyCode, conn: &mut Connection) {
+    pub fn key(&mut self, key: KeyCode, app: &mut App) {
         if let Some(mut summary) = self.tag_summary.take() {
-            if summary.key(key, self, conn) && self.revision_menu.is_none() {
+            if summary.key(key, self, app) && self.revision_menu.is_none() {
                 self.tag_summary = Some(summary);
             }
             return;
@@ -530,13 +509,13 @@ impl Review {
         }
         if self.revision_menu.is_some() || (key == KeyCode::F(2) && !self.editing()) {
             self.message = self
-                .revision_key(key, conn)
+                .revision_key(key, app)
                 .err()
                 .map(|error| error.to_string());
             return;
         }
         if self.historical && !self.archived && key == KeyCode::F(3) {
-            self.reload_active(conn);
+            self.reload_active(app);
             return;
         }
         if self.historical
@@ -559,7 +538,7 @@ impl Review {
             && let Some(direction) = Direction::from_key(key)
         {
             self.message = self
-                .restore_review(conn, direction)
+                .restore_review(app, direction)
                 .err()
                 .map(|error| error.to_string());
             return;
@@ -582,7 +561,7 @@ impl Review {
             match editor.key(key).and_then(|kind| {
                 if let Some(kind) = kind {
                     if self.adding_manual {
-                        let index = self.add_manual(conn, kind)?;
+                        let index = self.add_manual(app, kind)?;
                         self.adding_manual = false;
                         self.file_editor_cursor =
                             Some(self.file_editor_rows().len().saturating_sub(1));
@@ -596,7 +575,7 @@ impl Review {
                     if let Some(index) = selected
                         && self.batch.as_ref().unwrap().operations[index].kind != kind
                     {
-                        self.edit_proposal(conn, index, kind)?;
+                        self.edit_proposal(app, index, kind)?;
                     }
                     return Ok(self.file_editor_cursor.is_some()
                         || editor.is_destination()
@@ -638,7 +617,7 @@ impl Review {
                     KeyCode::Char('+') => self.edit_file_row(&rows, cursor, key),
                     KeyCode::Delete => {
                         self.message = self
-                            .remove_manual_row(conn, &rows, cursor)
+                            .remove_manual_row(app, &rows, cursor)
                             .err()
                             .map(|error| error.to_string());
                     }
@@ -674,7 +653,7 @@ impl Review {
                 self.assistant = Default::default();
                 self.collapsed_folders.clear();
                 self.collapsed_files.clear();
-                self.load(conn, Some(&id));
+                self.load(app, Some(&id));
             }
             return;
         }
@@ -712,23 +691,12 @@ impl Review {
             }
             KeyCode::Char(' ' | 'a' | 'r' | 'A' | 'D') => {
                 let indices = self.scope(matches!(key, KeyCode::Char('A' | 'D')));
-                let Some(batch) = &self.batch else { return };
-                let status = match key {
-                    KeyCode::Char('r' | 'D') => ReviewStatus::Rejected,
-                    KeyCode::Char(' ')
-                        if indices.iter().all(|index| {
-                            batch.operations[*index].review == ReviewStatus::Accepted
-                        }) =>
-                    {
-                        if self.initial_review == InitialReview::Pending {
-                            ReviewStatus::Pending
-                        } else {
-                            ReviewStatus::Rejected
-                        }
-                    }
-                    _ => ReviewStatus::Accepted,
+                let decision = match key {
+                    KeyCode::Char('r' | 'D') => ReviewDecision::Reject,
+                    KeyCode::Char(' ') => ReviewDecision::Toggle(self.initial_review),
+                    _ => ReviewDecision::Accept,
                 };
-                let result = self.save_scope(conn, &indices, status);
+                let result = self.save_scope(app, &indices, decision);
                 if result.is_ok() && !indices.is_empty() {
                     self.advance_after_review(key);
                     self.refresh_rows();
@@ -865,32 +833,20 @@ impl Review {
         rows
     }
 
-    fn add_manual(&mut self, conn: &mut Connection, kind: OperationKind) -> Result<usize> {
+    fn add_manual(&mut self, app: &mut App, kind: OperationKind) -> Result<usize> {
         let source = self
             .editor_index()
             .ok_or_else(|| anyhow!("no file selected"))?;
         let batch = self.batch.as_mut().unwrap();
-        let id = conn.query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?;
-        let op = Operation {
-            id,
-            producer_id: operation_store::MANUAL_REVIEW_PRODUCER.into(),
-            kind,
-            review: self.initial_review.status(),
-            ..batch.operations[source].clone()
-        };
-        let index = batch.operations.len();
-        let mut after = batch.clone();
-        after.operations.push(op);
-        self.version = Some(review_store::commit(
-            conn,
+        let (index, version) = app.add_manual_proposal(
             batch,
             self.version
                 .ok_or_else(|| anyhow!("review is unavailable"))?,
-            &after,
-            "Add text proposal",
-            None,
-        )?);
-        *batch = after;
+            source,
+            kind,
+            self.initial_review,
+        )?;
+        self.version = Some(version);
         self.refresh_rows();
         Ok(index)
     }
@@ -904,14 +860,12 @@ impl Review {
     }
 
     fn is_review_addition(&self, index: usize) -> bool {
-        operation_store::is_review_producer(
-            &self.batch.as_ref().unwrap().operations[index].producer_id,
-        )
+        is_review_producer(&self.batch.as_ref().unwrap().operations[index].producer_id)
     }
 
     fn remove_manual_row(
         &mut self,
-        conn: &mut Connection,
+        app: &mut App,
         rows: &[FileEditorRow],
         cursor: usize,
     ) -> Result<()> {
@@ -934,21 +888,17 @@ impl Review {
                 .count();
             editor.select_row(position);
             if let Some(kind) = editor.key(KeyCode::Delete)? {
-                self.edit_proposal(conn, index, kind)?;
+                self.edit_proposal(app, index, kind)?;
             }
         } else {
-            let mut after = batch.clone();
-            after.operations.remove(index);
-            self.version = Some(review_store::commit(
-                conn,
-                batch,
-                self.version
-                    .ok_or_else(|| anyhow!("review is unavailable"))?,
-                &after,
-                "Remove text proposal",
-                None,
-            )?);
-            *batch = after;
+            self.version = Some(
+                app.remove_manual_proposal(
+                    batch,
+                    self.version
+                        .ok_or_else(|| anyhow!("review is unavailable"))?,
+                    index,
+                )?,
+            );
             self.refresh_rows();
             self.clamp_file_editor_cursor();
         }
@@ -962,46 +912,21 @@ impl Review {
         }
     }
 
-    fn edit_proposal(
-        &mut self,
-        conn: &mut Connection,
-        index: usize,
-        kind: OperationKind,
-    ) -> Result<()> {
-        let status = if self.initial_review == InitialReview::Pending {
-            ReviewStatus::Pending
-        } else {
-            self.batch.as_ref().unwrap().operations[index]
-                .review
-                .clone()
-        };
-        self.update_proposal(conn, index, kind, status)
-    }
-
-    fn update_proposal(
-        &mut self,
-        conn: &mut Connection,
-        index: usize,
-        kind: OperationKind,
-        status: ReviewStatus,
-    ) -> Result<()> {
+    fn edit_proposal(&mut self, app: &mut App, index: usize, kind: OperationKind) -> Result<()> {
         let batch = self
             .batch
             .as_mut()
             .ok_or_else(|| anyhow!("no prepared batch"))?;
-        let mut after = batch.clone();
-        after.operations[index].kind = kind;
-        after.operations[index].review = status;
-        self.version = Some(review_store::commit(
-            conn,
-            batch,
-            self.version
-                .ok_or_else(|| anyhow!("review is unavailable"))?,
-            &after,
-            "Edit proposal",
-            None,
-        )?);
-        *batch = after;
+        self.version = Some(
+            app.edit_proposal(
+                batch,
+                self.version
+                    .ok_or_else(|| anyhow!("review is unavailable"))?,
+                index,
+                kind,
+                self.initial_review,
+            )?,
+        );
         self.refresh_rows();
         if let Some(cursor) = self.file_editor_cursor {
             self.select_file_editor_operation(index, cursor);
@@ -1037,6 +962,45 @@ impl Review {
             renamer_title_inputs(&batch.operations)
         });
         self.rows = self.build_rows(false);
+        self.refresh_folders();
+    }
+
+    pub fn refresh_folders(&mut self) {
+        self.folder_states.clear();
+        if self.summary.folder_moves.is_empty() && !self.summary.organizer {
+            return;
+        }
+        let Some(root) = self.root.as_deref() else {
+            return;
+        };
+        let Some(batch) = &self.batch else {
+            return;
+        };
+        let paths = batch
+            .operations
+            .iter()
+            .flat_map(|op| {
+                [Some(op.target.as_str()), destination(&op.kind)]
+                    .into_iter()
+                    .flatten()
+            })
+            .chain(
+                self.placements()
+                    .filter_map(|placement| placement.destination.as_deref()),
+            );
+        let mut states = HashMap::new();
+        for path in paths {
+            for directory in Path::new(path)
+                .ancestors()
+                .skip(1)
+                .take_while(|path| !path.as_os_str().is_empty())
+            {
+                states
+                    .entry(directory.to_path_buf())
+                    .or_insert_with(|| folder_state(Some(root), directory));
+            }
+        }
+        self.folder_states = states;
     }
 
     fn summarize(&self) -> ReviewSummary {
@@ -1276,86 +1240,11 @@ impl Review {
     }
 
     fn baseline(&self, op: &Operation) -> Option<&Tags> {
-        self.tags
-            .get(op.file_id.as_ref()?)
-            .filter(|(state, _)| state == &op.expected)
-            .map(|(_, tags)| tags)
+        baseline_tags(&self.tags, op)
     }
 
     fn effect_indices(&self, batch: &OperationBatch, indices: &[usize]) -> HashSet<usize> {
-        let mut effects: HashSet<_> = indices
-            .iter()
-            .copied()
-            .filter(|&index| batch.operations[index].review == ReviewStatus::Rejected)
-            .collect();
-        // Keep both the accepted outcome and proposals that could still affect it visible.
-        let mut accepted_values = HashMap::new();
-        for accepted_only in [true, false] {
-            let mut last_writer = HashMap::new();
-            for &index in indices {
-                let op = &batch.operations[index];
-                if op.review == ReviewStatus::Rejected
-                    || (accepted_only && op.review != ReviewStatus::Accepted)
-                {
-                    continue;
-                }
-                match &op.kind {
-                    OperationKind::UpdateTags { tags } => {
-                        for (field, values) in tags {
-                            last_writer.insert(field.as_str(), (index, values.as_slice()));
-                        }
-                    }
-                    OperationKind::RemoveTags { fields } => {
-                        for field in fields {
-                            last_writer.insert(field.as_str(), (index, &[]));
-                        }
-                    }
-                    _ => {
-                        if self.title_inputs.contains_key(&index)
-                            && op.review == ReviewStatus::Pending
-                            && matches!(op.kind, OperationKind::RenameFile { .. })
-                            && last_writer
-                                .get("title")
-                                .map(|&(_, values)| values)
-                                .or_else(|| {
-                                    self.baseline(op).map(|tags| {
-                                        tags.get("title").map_or(&[][..], Vec::as_slice)
-                                    })
-                                })
-                                .is_some_and(|values| {
-                                    values.first().is_none_or(|title| {
-                                        tagwise_builtins::rename_from_title(&op.target, title)
-                                            .is_none()
-                                    })
-                                })
-                        {
-                            continue;
-                        }
-                        effects.insert(index);
-                        if let Some(&input) = self.title_inputs.get(&index)
-                            && batch.operations[input].review != ReviewStatus::Rejected
-                        {
-                            effects.insert(input);
-                        }
-                    }
-                }
-            }
-            for (field, (index, values)) in last_writer {
-                let baseline = self.baseline(&batch.operations[index]);
-                let changes_baseline = baseline
-                    .is_none_or(|tags| tags.get(field).map_or(&[][..], Vec::as_slice) != values);
-                if accepted_only {
-                    accepted_values.insert(field, values);
-                }
-                let changes_accepted = accepted_values
-                    .get(field)
-                    .is_some_and(|&accepted| accepted != values);
-                if changes_baseline || changes_accepted {
-                    effects.insert(index);
-                }
-            }
-        }
-        effects
+        effective_proposals(batch, indices, &self.tags, &self.title_inputs)
     }
 
     fn tree_key(&mut self, key: KeyCode) {
@@ -1458,38 +1347,33 @@ impl Review {
 
     fn save_scope(
         &mut self,
-        conn: &mut Connection,
+        app: &mut App,
         indices: &[usize],
-        status: ReviewStatus,
+        decision: ReviewDecision,
     ) -> Result<()> {
         let Some(batch) = &mut self.batch else {
             return Ok(());
         };
-        let mut after = batch.clone();
-        for &index in indices {
-            after.operations[index].review.clone_from(&status);
-        }
-        self.version = Some(review_store::commit(
-            conn,
-            batch,
-            self.version
-                .ok_or_else(|| anyhow!("review is unavailable"))?,
-            &after,
-            "Review decisions",
-            None,
-        )?);
-        *batch = after;
+        self.version = Some(
+            app.review_operations(
+                batch,
+                self.version
+                    .ok_or_else(|| anyhow!("review is unavailable"))?,
+                indices,
+                decision,
+            )?,
+        );
         Ok(())
     }
 
-    fn restore_review(&mut self, conn: &mut Connection, direction: Direction) -> Result<()> {
+    fn restore_review(&mut self, app: &mut App, direction: Direction) -> Result<()> {
         let Some(batch) = &self.batch else {
             return Ok(());
         };
         let version = self
             .version
             .ok_or_else(|| anyhow!("review is unavailable"))?;
-        let revisions = review_store::revisions(conn, &batch.id)?;
+        let revisions = app.review_revisions(&batch.id)?;
         let target = match direction {
             Direction::Undo => revisions
                 .iter()
@@ -1521,10 +1405,8 @@ impl Review {
             .and_then(|i| batch.operations.get(i))
             .map(|op| op.id.clone());
         let editor = self.metadata_editor.take();
-        self.batch = Some(review_store::activate(
-            conn, &batch.id, version, target, true,
-        )?);
-        self.refresh_version(conn)?;
+        self.batch = Some(app.activate_review(&batch.id, version, target, true)?);
+        self.refresh_version(app)?;
         self.refresh_rows();
         self.clamp_file_editor_cursor();
         if let Some(index) = self.batch.as_ref().and_then(|batch| {
@@ -1546,21 +1428,21 @@ impl Review {
         Ok(())
     }
 
-    fn refresh_version(&mut self, conn: &Connection) -> Result<()> {
+    fn refresh_version(&mut self, app: &App) -> Result<()> {
         if let Some(batch) = &self.batch {
-            let version = review_store::version(conn, &batch.id)?;
+            let version = app.review_version(&batch.id)?;
             self.version = Some(version);
-            self.assistant.load(conn, &batch.id, version);
+            self.assistant.load(app, &batch.id, version);
         }
         Ok(())
     }
 
-    fn reload_active(&mut self, conn: &Connection) {
+    fn reload_active(&mut self, app: &App) {
         let Some(id) = self.batch.as_ref().map(|batch| batch.id.clone()) else {
             return;
         };
         let selected = self.selected().map(|op| op.id.clone());
-        self.load(conn, Some(&id));
+        self.load(app, Some(&id));
         if let Some(selected) = selected
             && let Some(index) = self.rows.iter().position(|(_,row)| matches!(row,Row::Operation(i) if self.batch.as_ref().unwrap().operations[*i].id == selected))
         { self.cursor = index; }
@@ -1568,7 +1450,7 @@ impl Review {
         self.file_editor_cursor = None;
     }
 
-    fn revision_key(&mut self, key: KeyCode, conn: &mut Connection) -> Result<()> {
+    fn revision_key(&mut self, key: KeyCode, app: &mut App) -> Result<()> {
         let Some(batch) = &self.batch else {
             return Ok(());
         };
@@ -1576,7 +1458,7 @@ impl Review {
             .version
             .ok_or_else(|| anyhow!("review is unavailable"))?;
         let Some(cursor) = self.revision_menu else {
-            self.revisions = review_store::revisions(conn, &batch.id)?;
+            self.revisions = app.review_revisions(&batch.id)?;
             self.revision_menu = Some(
                 self.revisions
                     .iter()
@@ -1597,28 +1479,23 @@ impl Review {
                     let id = batch.id.clone();
                     if key == KeyCode::Enter {
                         if revision_id == version.revision && !self.archived {
-                            self.reload_active(conn);
+                            self.reload_active(app);
                         } else {
-                            self.batch = Some(review_store::at(conn, &id, revision_id)?);
+                            self.batch = Some(app.review_at(&id, revision_id)?);
                             self.historical = true;
-                            self.assistant.load(
-                                conn,
-                                &id,
-                                review_store::Version { turn, ..version },
-                            );
+                            self.assistant.load(app, &id, Version { turn, ..version });
                             self.refresh_rows();
                             self.historical_revision = Some(revision_id);
                         }
                     } else {
-                        self.batch = Some(review_store::activate(
-                            conn,
+                        self.batch = Some(app.activate_review(
                             &id,
                             version,
                             revision_id,
                             key == KeyCode::Char('s'),
                         )?);
                         self.historical = false;
-                        self.refresh_version(conn)?;
+                        self.refresh_version(app)?;
                         self.refresh_rows();
                     }
                     self.revision_menu = None;
@@ -1650,12 +1527,7 @@ impl Review {
         }
     }
 
-    pub fn assistant_key(
-        &mut self,
-        event: crossterm::event::KeyEvent,
-        conn: &mut Connection,
-        database: &Path,
-    ) -> bool {
+    pub fn assistant_key(&mut self, event: crossterm::event::KeyEvent, app: &mut App) -> bool {
         let key = self.assistant.navigation_key(event);
         if self.archived {
             if key == KeyCode::F(3) && !self.editing() {
@@ -1672,14 +1544,7 @@ impl Review {
                 let focus = self.selected().map(|op| op.id.clone());
                 self.message = self
                     .assistant
-                    .key(
-                        key,
-                        conn,
-                        database.to_path_buf(),
-                        batch.id.clone(),
-                        &mut version,
-                        focus,
-                    )
+                    .key(key, app, batch.id.clone(), &mut version, focus)
                     .err()
                     .map(|error| error.to_string());
                 self.version = Some(version);
@@ -1717,7 +1582,7 @@ impl Review {
             let title = if self
                 .generation_cancel
                 .as_ref()
-                .is_some_and(tagwise_llm::Cancel::cancelled)
+                .is_some_and(Cancel::cancelled)
             {
                 "Cancelling proposal generation…"
             } else {
@@ -2062,19 +1927,10 @@ impl Review {
         if moves == 0 && !organizer {
             return String::new();
         }
-        let state = match self
-            .root
-            .as_ref()
-            .map(|root| root.join(path).symlink_metadata())
-        {
-            Some(Ok(metadata)) if metadata.is_dir() => "existing folder",
-            Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                if organizer && accepted > 0 {
-                    "will be created"
-                } else {
-                    "new folder"
-                }
-            }
+        let state = match self.folder_states.get(Path::new(path)) {
+            Some(FolderState::Existing) => "existing folder",
+            Some(FolderState::Missing) if organizer && accepted > 0 => "will be created",
+            Some(FolderState::Missing) => "new folder",
             _ => "folder unavailable",
         };
         if moves == 0 {
@@ -2086,7 +1942,7 @@ impl Review {
         }
     }
 
-    fn placements(&self) -> impl Iterator<Item = &tagwise_core::PlacementNotice> {
+    fn placements(&self) -> impl Iterator<Item = &tagwise_app::domain::PlacementNotice> {
         self.diagnostics.iter().filter_map(|notice| match notice {
             BatchNotice::Placement(notice) => Some(notice),
             BatchNotice::Message(_) | BatchNotice::Evidence(_) => None,
@@ -2094,11 +1950,7 @@ impl Review {
     }
 
     fn folder_is_new(&self, path: &Path) -> bool {
-        self.root.as_ref().is_some_and(|root| {
-            root.join(path)
-                .symlink_metadata()
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-        })
+        self.folder_states.get(path) == Some(&FolderState::Missing)
     }
 
     fn organizer_summary(&self) -> String {
@@ -2142,7 +1994,7 @@ impl Review {
         ];
         let tags = self.projected_tags(batch, index);
         if let Some((_, artist, album, single)) =
-            tags.as_ref().and_then(tagwise_builtins::organization_tags)
+            tags.as_ref().and_then(tagwise_app::organization_tags)
         {
             let reason = match (album, single, Path::new(path).components().count()) {
                 (_, true, _) => "Tagged single",
@@ -2300,7 +2152,7 @@ impl Review {
         let mut lines = location_diff(&op.target, path, theme, layout).lines;
         let tags = self.projected_tags(batch, index);
         if let Some((field, artist, album, single)) =
-            tags.as_ref().and_then(tagwise_builtins::organization_tags)
+            tags.as_ref().and_then(tagwise_app::organization_tags)
         {
             let reason = match album {
                 Some(album)
@@ -2510,16 +2362,6 @@ impl Review {
     }
 }
 
-fn apply_tag_changes(tags: &mut Tags, kind: &OperationKind) {
-    match kind {
-        OperationKind::UpdateTags { tags: updates } => tags.extend(updates.clone()),
-        OperationKind::RemoveTags { fields } => {
-            tags.extend(fields.iter().map(|field| (field.clone(), Vec::new())));
-        }
-        _ => {}
-    }
-}
-
 fn title_read(input: &Operation, theme: &Theme) -> Line<'static> {
     let OperationKind::UpdateTags { tags } = &input.kind else {
         return Line::default();
@@ -2553,38 +2395,6 @@ fn apply_label(operation: &Operation) -> &'static str {
         ReviewStatus::Rejected => "skipped · rejected",
         ReviewStatus::Pending => "skipped · pending",
     }
-}
-
-fn renamer_title_inputs(operations: &[Operation]) -> HashMap<usize, usize> {
-    let mut latest_title = HashMap::new();
-    let mut inputs = HashMap::new();
-    for (index, operation) in operations.iter().enumerate() {
-        let Some(file_id) = operation.file_id.as_deref() else {
-            continue;
-        };
-        match &operation.kind {
-            OperationKind::UpdateTags { tags }
-                if tags.get("title").is_some_and(|values| !values.is_empty()) =>
-            {
-                latest_title.insert(file_id, index);
-            }
-            OperationKind::UpdateTags { tags } if tags.contains_key("title") => {
-                latest_title.remove(file_id);
-            }
-            OperationKind::RemoveTags { fields } if fields.iter().any(|field| field == "title") => {
-                latest_title.remove(file_id);
-            }
-            OperationKind::RenameFile { .. } | OperationKind::MoveFile { .. }
-                if operation.producer_id == "renamer" =>
-            {
-                if let Some(&title) = latest_title.get(file_id) {
-                    inputs.insert(index, title);
-                }
-            }
-            _ => {}
-        }
-    }
-    inputs
 }
 
 fn tag_diff(
@@ -2719,8 +2529,8 @@ fn display_tag_values(values: &[String]) -> String {
 
 fn review_editor_source(op: &Operation) -> &str {
     match op.producer_id.as_str() {
-        operation_store::MANUAL_REVIEW_PRODUCER => "Manual",
-        operation_store::AI_REVIEW_PRODUCER => "AI Assistant",
+        MANUAL_REVIEW_PRODUCER => "Manual",
+        AI_REVIEW_PRODUCER => "AI Assistant",
         _ => &op.producer_id,
     }
 }
@@ -2739,7 +2549,7 @@ fn organizer_move(op: &Operation) -> bool {
 }
 
 fn manual_move_destination(op: &Operation) -> Option<&str> {
-    if op.producer_id == operation_store::MANUAL_REVIEW_PRODUCER
+    if op.producer_id == MANUAL_REVIEW_PRODUCER
         && op.review != ReviewStatus::Rejected
         && let OperationKind::MoveFile { destination, .. } = &op.kind
     {
@@ -2777,6 +2587,7 @@ fn destination(kind: &OperationKind) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tagwise_database::operation_store;
 
     #[test]
     fn undo_and_redo_persist_proposal_edits_and_bulk_decisions() {
@@ -2819,46 +2630,41 @@ mod tests {
             operations: vec![op],
         };
         operation_store::prepare(&mut conn, &batch, "now").unwrap();
-        let stored = |conn: &Connection| {
-            operation_store::load(conn, "batch")
-                .unwrap()
-                .unwrap()
-                .operations
-                .remove(0)
-        };
+        let mut app = crate::test_app(conn);
+        let stored = |app: &App| app.batch("batch").unwrap().unwrap().operations.remove(0);
 
-        let mut review = Review::open(&conn, "music".into(), InitialReview::Pending);
+        let mut review = Review::open(&app, "music".into(), InitialReview::Pending);
         review.cursor = review
             .rows
             .iter()
             .position(|(_, row)| *row == Row::Operation(0))
             .unwrap();
         for key in [KeyCode::Char('e'), KeyCode::Char('G'), KeyCode::Delete] {
-            review.key(key, &mut conn);
+            review.key(key, &mut app);
         }
         let edited = OperationKind::UpdateTags {
             tags: [("artist".into(), vec!["First".into()])].into(),
         };
-        assert_eq!(stored(&conn).kind, edited);
-        review.key(KeyCode::Char('u'), &mut conn);
-        assert_eq!(stored(&conn).kind, kind);
-        review.key(KeyCode::Char('R'), &mut conn);
-        assert_eq!(stored(&conn).kind, edited);
-        review.key(KeyCode::Esc, &mut conn);
+        assert_eq!(stored(&app).kind, edited);
+        review.key(KeyCode::Char('u'), &mut app);
+        assert_eq!(stored(&app).kind, kind);
+        review.key(KeyCode::Char('R'), &mut app);
+        assert_eq!(stored(&app).kind, edited);
+        review.key(KeyCode::Esc, &mut app);
 
-        review.key(KeyCode::Char('D'), &mut conn);
-        assert_eq!(stored(&conn).review, ReviewStatus::Rejected);
-        review.key(KeyCode::Char('u'), &mut conn);
-        assert_eq!(stored(&conn).review, ReviewStatus::Pending);
-        review.key(KeyCode::Char('R'), &mut conn);
-        assert_eq!(stored(&conn).review, ReviewStatus::Rejected);
+        review.key(KeyCode::Char('D'), &mut app);
+        assert_eq!(stored(&app).review, ReviewStatus::Rejected);
+        review.key(KeyCode::Char('u'), &mut app);
+        assert_eq!(stored(&app).review, ReviewStatus::Pending);
+        review.key(KeyCode::Char('R'), &mut app);
+        assert_eq!(stored(&app).review, ReviewStatus::Rejected);
 
         review.cursor = review
             .rows
             .iter()
             .position(|(_, row)| matches!(row, Row::File(_)))
             .unwrap();
-        review.key(KeyCode::Char('e'), &mut conn);
+        review.key(KeyCode::Char('e'), &mut app);
         for key in [
             KeyCode::Char('n'),
             KeyCode::Char('b'),
@@ -2870,7 +2676,7 @@ mod tests {
             KeyCode::Char('8'),
             KeyCode::Enter,
         ] {
-            review.key(key, &mut conn);
+            review.key(key, &mut app);
             assert!(review.message.is_none(), "{:?}", review.message);
         }
         let view = |review: &Review| review.view(20, &Theme::default()).to_string();
@@ -2879,15 +2685,15 @@ mod tests {
         assert!(grouped.contains("artist  First"));
         assert!(grouped.contains("Manual:"));
         assert!(view(&review).contains("bpm  128"));
-        review.key(KeyCode::Char('u'), &mut conn);
-        review.key(KeyCode::Char('u'), &mut conn);
+        review.key(KeyCode::Char('u'), &mut app);
+        review.key(KeyCode::Char('u'), &mut app);
         assert!(!view(&review).contains("Manual"));
-        review.key(KeyCode::Char('R'), &mut conn);
-        review.key(KeyCode::Char('R'), &mut conn);
+        review.key(KeyCode::Char('R'), &mut app);
+        review.key(KeyCode::Char('R'), &mut app);
         assert!(view(&review).contains("bpm  128"));
 
-        review.key(KeyCode::Home, &mut conn);
-        review.key(KeyCode::Tab, &mut conn);
+        review.key(KeyCode::Home, &mut app);
+        review.key(KeyCode::Tab, &mut app);
         for (old, new, confirm) in [
             ("First", "Edited artist", KeyCode::Tab),
             ("128", "130", KeyCode::Enter),
@@ -2896,42 +2702,42 @@ mod tests {
             assert!(view(&review).contains(old));
             assert!(view(&review).contains("Manual"));
             assert!(view(&review).contains("test"));
-            review.key(KeyCode::Delete, &mut conn);
+            review.key(KeyCode::Delete, &mut app);
             for ch in new.chars() {
-                review.key(KeyCode::Char(ch), &mut conn);
+                review.key(KeyCode::Char(ch), &mut app);
             }
-            review.key(confirm, &mut conn);
+            review.key(confirm, &mut app);
             assert!(review.message.is_none());
             assert_eq!(review.typing(), confirm == KeyCode::Tab);
             assert!(view(&review).contains(new));
         }
 
-        review.key(KeyCode::Char('n'), &mut conn);
+        review.key(KeyCode::Char('n'), &mut app);
         for ch in "genre".chars() {
-            review.key(KeyCode::Char(ch), &mut conn);
+            review.key(KeyCode::Char(ch), &mut app);
         }
-        review.key(KeyCode::Enter, &mut conn);
-        review.key(KeyCode::Char('X'), &mut conn);
-        review.key(KeyCode::Enter, &mut conn);
-        review.key(KeyCode::Home, &mut conn);
-        review.key(KeyCode::Down, &mut conn);
+        review.key(KeyCode::Enter, &mut app);
+        review.key(KeyCode::Char('X'), &mut app);
+        review.key(KeyCode::Enter, &mut app);
+        review.key(KeyCode::Home, &mut app);
+        review.key(KeyCode::Down, &mut app);
         assert!(review.can_remove_row());
-        review.key(KeyCode::Delete, &mut conn);
+        review.key(KeyCode::Delete, &mut app);
         assert!(review.message.is_none());
         assert!(!view(&review).contains("bpm"));
         assert!(view(&review).contains("Edited artist"));
-        review.key(KeyCode::Char('u'), &mut conn);
+        review.key(KeyCode::Char('u'), &mut app);
         let restored = view(&review);
         assert!(restored.find("bpm  130").unwrap() < restored.find("genre  X").unwrap());
-        review.key(KeyCode::Char('R'), &mut conn);
+        review.key(KeyCode::Char('R'), &mut app);
         assert!(!view(&review).contains("bpm"));
 
-        review.key(KeyCode::Home, &mut conn);
-        review.key(KeyCode::Char('+'), &mut conn);
+        review.key(KeyCode::Home, &mut app);
+        review.key(KeyCode::Char('+'), &mut app);
         assert!(review.typing());
         assert!(view(&review).contains("artist  Edited artist"));
-        review.key(KeyCode::Char('Y'), &mut conn);
-        review.key(KeyCode::Enter, &mut conn);
+        review.key(KeyCode::Char('Y'), &mut app);
+        review.key(KeyCode::Enter, &mut app);
         assert!(view(&review).contains("artist  Y"));
         assert!(view(&review).contains("artist  Edited artist"));
 
@@ -2944,25 +2750,25 @@ mod tests {
                 .find(|line| line.to_string().contains("artist  Edited artist"))
                 .unwrap()
         };
-        review.key(KeyCode::Home, &mut conn);
+        review.key(KeyCode::Home, &mut app);
         let file_row = first_artist_row(&review);
 
-        let mut review = Review::open(&conn, "music".into(), InitialReview::Pending);
+        let mut review = Review::open(&app, "music".into(), InitialReview::Pending);
         review.cursor = review
             .rows
             .iter()
             .position(|(_, row)| *row == Row::Operation(0))
             .unwrap();
-        review.key(KeyCode::Char('e'), &mut conn);
+        review.key(KeyCode::Char('e'), &mut app);
         assert_eq!(file_row, first_artist_row(&review));
-        review.key(KeyCode::Char('n'), &mut conn);
+        review.key(KeyCode::Char('n'), &mut app);
         assert!(!review.typing());
         assert!(!review.shortcuts().contains("Add field"));
         assert!(!view(&review).contains("bpm"));
         assert!(!review.shortcuts().contains("f Edit field"));
-        review.key(KeyCode::Char('f'), &mut conn);
+        review.key(KeyCode::Char('f'), &mut app);
         assert!(!review.typing());
-        review.key(KeyCode::Enter, &mut conn);
+        review.key(KeyCode::Enter, &mut app);
         assert!(review.typing());
     }
 
@@ -3231,18 +3037,19 @@ mod tests {
             ],
         )
         .unwrap();
-        let mut review = Review::open(&conn, "music".into(), InitialReview::Pending);
+        let mut app = crate::test_app(conn);
+        let mut review = Review::open(&app, "music".into(), InitialReview::Pending);
         assert!(matches!(&review.rows[0], (0, Row::Folder(path)) if path == "Artist"));
-        review.key(KeyCode::Char('-'), &mut conn);
+        review.key(KeyCode::Char('-'), &mut app);
         assert!(review.collapsed_folders.contains("Artist/Album"));
         assert!(!review.collapsed_folders.contains("Artist"));
         assert!(!review.rows.iter().any(|(_, row)| *row == Row::Blocked(0)));
-        review.key(KeyCode::Char('-'), &mut conn);
+        review.key(KeyCode::Char('-'), &mut app);
         assert!(review.collapsed_folders.contains("Artist"));
-        review.key(KeyCode::Char('+'), &mut conn);
+        review.key(KeyCode::Char('+'), &mut app);
         assert!(!review.collapsed_folders.contains("Artist"));
         assert!(review.collapsed_folders.contains("Artist/Album"));
-        review.key(KeyCode::Char('+'), &mut conn);
+        review.key(KeyCode::Char('+'), &mut app);
         assert!(!review.collapsed_folders.contains("Artist/Album"));
         let visible = review.view(30, &Theme::default());
         let visible = visible
@@ -3277,7 +3084,7 @@ mod tests {
             .position(|(_, row)| *row == Row::Folder("Artist/Album".into()))
             .unwrap();
         std::fs::write(music.join("album.mp3"), b"changed after proposal").unwrap();
-        review.key(KeyCode::Char(' '), &mut conn);
+        review.key(KeyCode::Char(' '), &mut app);
         let batch = review.batch_to_apply().unwrap();
         assert_eq!(
             review.folder_summary("Artist"),
@@ -3297,12 +3104,13 @@ mod tests {
             Some("Moves selected 1 · Folders to create 2 · Paths to reuse 0 · Blocked 1")
         );
         assert!(!music.join("Artist").exists());
-        review.key(KeyCode::Char('u'), &mut conn);
+        review.key(KeyCode::Char('u'), &mut app);
         assert_eq!(
             review.folder_summary("Artist"),
             " · 0/2 moves selected · new folder"
         );
         std::fs::create_dir(music.join("Artist")).unwrap();
+        review.refresh_folders();
         assert_eq!(
             review.folder_summary("Artist"),
             " · 0/2 moves selected · existing folder"

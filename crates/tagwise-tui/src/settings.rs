@@ -5,20 +5,9 @@ use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::text::{Line, Text};
 
 use crate::theme::{Theme, ThemeChoice};
-use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use tagwise_core::{OperationBatch, ReviewStatus};
-
-pub fn read_limit(name: &str, default: usize, maximum: usize) -> Result<usize> {
-    let Some(value) = std::env::var_os(name) else {
-        return Ok(default);
-    };
-    value
-        .to_str()
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|value| (1..=maximum).contains(value))
-        .ok_or_else(|| anyhow::anyhow!("{name} must be an integer between 1 and {maximum}"))
-}
+use tagwise_app::App;
+pub use tagwise_app::InitialReview;
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
@@ -56,43 +45,24 @@ pub enum ReviewDiffLayout {
     Stacked,
 }
 
-#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Debug)]
-#[serde(rename_all = "snake_case")]
-pub enum InitialReview {
-    #[default]
-    Pending,
-    Rejected,
-    Accepted,
+fn review_label(review: InitialReview) -> &'static str {
+    match review {
+        InitialReview::Pending => "Pending",
+        InitialReview::Rejected => "Reject",
+        InitialReview::Accepted => "Accept",
+    }
 }
 
-impl InitialReview {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Pending => "Pending",
-            Self::Rejected => "Reject",
-            Self::Accepted => "Accept",
+fn cycle_review(review: InitialReview, backwards: bool) -> InitialReview {
+    match (review, backwards) {
+        (InitialReview::Pending, false) | (InitialReview::Accepted, true) => {
+            InitialReview::Rejected
         }
-    }
-
-    fn cycle(self, backwards: bool) -> Self {
-        match (self, backwards) {
-            (Self::Pending, false) | (Self::Accepted, true) => Self::Rejected,
-            (Self::Rejected, false) | (Self::Pending, true) => Self::Accepted,
-            (Self::Accepted, false) | (Self::Rejected, true) => Self::Pending,
+        (InitialReview::Rejected, false) | (InitialReview::Pending, true) => {
+            InitialReview::Accepted
         }
-    }
-
-    pub fn status(self) -> ReviewStatus {
-        match self {
-            Self::Pending => ReviewStatus::Pending,
-            Self::Rejected => ReviewStatus::Rejected,
-            Self::Accepted => ReviewStatus::Accepted,
-        }
-    }
-
-    pub fn initialize(self, batch: &mut OperationBatch) {
-        for operation in &mut batch.operations {
-            operation.review = self.status();
+        (InitialReview::Accepted, false) | (InitialReview::Rejected, true) => {
+            InitialReview::Pending
         }
     }
 }
@@ -129,28 +99,14 @@ impl Default for Preferences {
 }
 
 impl Preferences {
-    pub fn load(conn: &Connection) -> Result<Self> {
-        let json: Option<String> = conn
-            .query_row(
-                "SELECT value_json FROM settings WHERE key='tui_preferences'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(json
-            .as_deref()
-            .map(serde_json::from_str)
-            .transpose()?
+    pub fn load(app: &App) -> Result<Self> {
+        Ok(app
+            .load_presentation_preferences("tui_preferences")?
             .unwrap_or_default())
     }
 
-    fn save(self, conn: &Connection) -> Result<()> {
-        conn.execute(
-            "INSERT INTO settings (key,value_json) VALUES ('tui_preferences',?1)
-             ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
-            [serde_json::to_string(&self)?],
-        )?;
-        Ok(())
+    fn save(self, app: &App) -> Result<()> {
+        app.save_presentation_preferences("tui_preferences", &self)
     }
 }
 
@@ -200,7 +156,7 @@ impl Settings {
         std::mem::take(&mut self.ai_changed)
     }
 
-    pub fn ai_key(&mut self, event: KeyEvent, conn: &Connection) -> bool {
+    pub fn ai_key(&mut self, event: KeyEvent, app: &App) -> bool {
         let key = event.code;
         if let Some(ai) = &mut self.ai {
             let key = ai.navigation_key(event);
@@ -209,7 +165,7 @@ impl Settings {
             } else if key == KeyCode::Char('q') && !ai.typing() {
                 return false;
             } else {
-                self.ai_changed |= ai.key(key, conn);
+                self.ai_changed |= ai.key(key, app);
             }
             return true;
         }
@@ -217,7 +173,7 @@ impl Settings {
             || self.cursor == SETTINGS.len() - 1
                 && matches!(key, KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Right);
         if open {
-            match ai::AiSettings::open(conn) {
+            match ai::AiSettings::open(app) {
                 Ok(ai) => {
                     self.cursor = SETTINGS.len() - 1;
                     self.ai = Some(ai);
@@ -239,7 +195,7 @@ impl Settings {
         true
     }
 
-    pub fn key(&mut self, key: KeyCode, conn: &Connection, preferences: &mut Preferences) {
+    pub fn key(&mut self, key: KeyCode, app: &App, preferences: &mut Preferences) {
         if let Some(cursor) = crate::list::navigate(self.cursor, key, SETTINGS.len()) {
             self.cursor = cursor;
             return;
@@ -259,7 +215,10 @@ impl Settings {
                         };
                     }
                     3 => next.theme = next.theme.cycle(key == KeyCode::Left),
-                    4 => next.initial_review = next.initial_review.cycle(key == KeyCode::Left),
+                    4 => {
+                        next.initial_review =
+                            cycle_review(next.initial_review, key == KeyCode::Left)
+                    }
                     _ => return,
                 }
             }
@@ -273,7 +232,7 @@ impl Settings {
             }
             _ => return,
         }
-        match next.save(conn) {
+        match next.save(app) {
             Ok(()) => {
                 if let Some(direction) = direction {
                     self.undo.complete(direction);
@@ -323,7 +282,7 @@ impl Settings {
             theme.list_row(
                 0,
                 self.cursor == 4,
-                theme.key_value(SETTINGS[4], self.current.initial_review.label()),
+                theme.key_value(SETTINGS[4], review_label(self.current.initial_review)),
             ),
             theme.list_row(0, self.cursor == 5, theme.key_value(SETTINGS[5], "›")),
             Line::default(),
@@ -355,7 +314,8 @@ mod tests {
     #[test]
     fn ai_instructions_follows_all_initial_review_states() {
         use tagwise_core::{
-            BatchStatus, ExecutionStatus, ExpectedFileState, Operation, OperationKind,
+            BatchStatus, ExecutionStatus, ExpectedFileState, Operation, OperationBatch,
+            OperationKind, ReviewStatus,
         };
 
         let mut batch = OperationBatch {
@@ -395,49 +355,49 @@ mod tests {
 
     #[test]
     fn history_layout_defaults_to_flat_for_existing_preferences_and_persists_changes() {
-        let conn = tagwise_database::open_in_memory().unwrap();
-        conn.execute(
-            "INSERT INTO settings (key,value_json) VALUES ('tui_preferences',?1)",
-            [r#"{"show_inspector":false}"#],
+        let app = crate::test_app(tagwise_database::open_in_memory().unwrap());
+        app.save_presentation_preferences(
+            "tui_preferences",
+            &serde_json::json!({"show_inspector": false}),
         )
         .unwrap();
-        let mut preferences = Preferences::load(&conn).unwrap();
+        let mut preferences = Preferences::load(&app).unwrap();
         assert_eq!(preferences.history_layout, HistoryLayout::Flat);
         assert_eq!(preferences.initial_review, InitialReview::Pending);
         let mut screen = Settings::new(preferences, None);
-        screen.key(KeyCode::Down, &conn, &mut preferences);
-        screen.key(KeyCode::Right, &conn, &mut preferences);
+        screen.key(KeyCode::Down, &app, &mut preferences);
+        screen.key(KeyCode::Right, &app, &mut preferences);
         assert_eq!(preferences.history_layout, HistoryLayout::Grouped);
-        screen.key(KeyCode::Right, &conn, &mut preferences);
+        screen.key(KeyCode::Right, &app, &mut preferences);
         assert_eq!(preferences.history_layout, HistoryLayout::Tree);
         assert!(!preferences.show_inspector);
-        assert_eq!(Preferences::load(&conn).unwrap(), preferences);
+        assert_eq!(Preferences::load(&app).unwrap(), preferences);
     }
 
     #[test]
     fn review_diff_layout_is_persisted_and_can_be_undone() {
-        let conn = tagwise_database::open_in_memory().unwrap();
-        let mut preferences = Preferences::load(&conn).unwrap();
+        let app = crate::test_app(tagwise_database::open_in_memory().unwrap());
+        let mut preferences = Preferences::load(&app).unwrap();
         assert_eq!(preferences.review_diff_layout, ReviewDiffLayout::Stacked);
         let mut screen = Settings::new(preferences, None);
-        screen.key(KeyCode::Down, &conn, &mut preferences);
-        screen.key(KeyCode::Down, &conn, &mut preferences);
-        screen.key(KeyCode::Enter, &conn, &mut preferences);
+        screen.key(KeyCode::Down, &app, &mut preferences);
+        screen.key(KeyCode::Down, &app, &mut preferences);
+        screen.key(KeyCode::Enter, &app, &mut preferences);
         assert_eq!(preferences.review_diff_layout, ReviewDiffLayout::Overlay);
-        assert_eq!(Preferences::load(&conn).unwrap(), preferences);
+        assert_eq!(Preferences::load(&app).unwrap(), preferences);
 
-        screen.key(KeyCode::Char('u'), &conn, &mut preferences);
+        screen.key(KeyCode::Char('u'), &app, &mut preferences);
         assert_eq!(preferences.review_diff_layout, ReviewDiffLayout::Stacked);
-        assert_eq!(Preferences::load(&conn).unwrap(), preferences);
+        assert_eq!(Preferences::load(&app).unwrap(), preferences);
     }
 
     #[test]
     fn default_batch_item_state_cycles_and_persists() {
-        let conn = tagwise_database::open_in_memory().unwrap();
-        let mut preferences = Preferences::load(&conn).unwrap();
+        let app = crate::test_app(tagwise_database::open_in_memory().unwrap());
+        let mut preferences = Preferences::load(&app).unwrap();
         let mut screen = Settings::new(preferences, None);
-        screen.key(KeyCode::End, &conn, &mut preferences);
-        screen.key(KeyCode::Up, &conn, &mut preferences);
+        screen.key(KeyCode::End, &app, &mut preferences);
+        screen.key(KeyCode::Up, &app, &mut preferences);
 
         for (key, expected) in [
             (KeyCode::Right, InitialReview::Rejected),
@@ -445,22 +405,22 @@ mod tests {
             (KeyCode::Right, InitialReview::Pending),
             (KeyCode::Left, InitialReview::Accepted),
         ] {
-            screen.key(key, &conn, &mut preferences);
+            screen.key(key, &app, &mut preferences);
             assert_eq!(preferences.initial_review, expected);
-            assert_eq!(Preferences::load(&conn).unwrap(), preferences);
+            assert_eq!(Preferences::load(&app).unwrap(), preferences);
         }
     }
 
     #[test]
     fn theme_cycles_in_both_directions_and_persists() {
-        let conn = tagwise_database::open_in_memory().unwrap();
+        let app = crate::test_app(tagwise_database::open_in_memory().unwrap());
         let mut preferences: Preferences =
             serde_json::from_str(r#"{"show_inspector":false}"#).unwrap();
         assert_eq!(preferences.theme, ThemeChoice::Classic);
         let mut screen = Settings::new(preferences, None);
-        screen.key(KeyCode::End, &conn, &mut preferences);
-        screen.key(KeyCode::Up, &conn, &mut preferences);
-        screen.key(KeyCode::Up, &conn, &mut preferences);
+        screen.key(KeyCode::End, &app, &mut preferences);
+        screen.key(KeyCode::Up, &app, &mut preferences);
+        screen.key(KeyCode::Up, &app, &mut preferences);
 
         for (key, expected) in [
             (KeyCode::Right, ThemeChoice::Midnight),
@@ -472,30 +432,30 @@ mod tests {
             (KeyCode::Left, ThemeChoice::Paper),
             (KeyCode::Char('u'), ThemeChoice::RetroVinyl),
         ] {
-            screen.key(key, &conn, &mut preferences);
+            screen.key(key, &app, &mut preferences);
             assert_eq!(preferences.theme, expected);
             assert!(!preferences.show_inspector);
-            assert_eq!(Preferences::load(&conn).unwrap(), preferences);
+            assert_eq!(Preferences::load(&app).unwrap(), preferences);
         }
     }
 
     #[test]
     fn changes_take_effect_immediately_and_defaults_can_be_restored() {
-        let conn = tagwise_database::open_in_memory().unwrap();
-        let mut preferences = Preferences::load(&conn).unwrap();
+        let app = crate::test_app(tagwise_database::open_in_memory().unwrap());
+        let mut preferences = Preferences::load(&app).unwrap();
         assert_eq!(preferences, Preferences::default());
         let mut screen = Settings::new(preferences, None);
-        screen.key(KeyCode::Enter, &conn, &mut preferences);
+        screen.key(KeyCode::Enter, &app, &mut preferences);
 
         assert!(!preferences.show_inspector);
-        assert_eq!(Preferences::load(&conn).unwrap(), preferences);
+        assert_eq!(Preferences::load(&app).unwrap(), preferences);
         let modified = preferences;
-        screen.key(KeyCode::Char('d'), &conn, &mut preferences);
-        assert_eq!(Preferences::load(&conn).unwrap(), Preferences::default());
-        screen.key(KeyCode::Char('u'), &conn, &mut preferences);
+        screen.key(KeyCode::Char('d'), &app, &mut preferences);
+        assert_eq!(Preferences::load(&app).unwrap(), Preferences::default());
+        screen.key(KeyCode::Char('u'), &app, &mut preferences);
         assert_eq!(preferences, modified);
-        assert_eq!(Preferences::load(&conn).unwrap(), modified);
-        screen.key(KeyCode::Char('R'), &conn, &mut preferences);
+        assert_eq!(Preferences::load(&app).unwrap(), modified);
+        screen.key(KeyCode::Char('R'), &app, &mut preferences);
         assert_eq!(preferences, Preferences::default());
     }
 }

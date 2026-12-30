@@ -1,10 +1,7 @@
-use std::thread::{self, JoinHandle};
-
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::text::{Line, Text};
-use rusqlite::Connection;
-use tagwise_llm::{Cancel, Config, Model, ProviderKind};
+use tagwise_app::{AiConfig as Config, App, Model, ModelDiscovery, ProviderKind, set_ai_endpoint};
 
 use crate::{
     components::{Autocomplete, Edit, InputKind, TextInput, field_row},
@@ -78,11 +75,6 @@ impl Row {
     }
 }
 
-struct Discovery {
-    cancel: Cancel,
-    worker: JoinHandle<Result<(String, Vec<Model>)>>,
-}
-
 pub(super) struct AiSettings {
     config: Config,
     cursor: usize,
@@ -92,7 +84,7 @@ pub(super) struct AiSettings {
     picker: Option<usize>,
     model_search: Option<TextInput>,
     open_picker: bool,
-    discovery: Option<Discovery>,
+    discovery: Option<ModelDiscovery>,
     message: Option<(String, bool)>,
 }
 
@@ -105,9 +97,9 @@ impl Drop for AiSettings {
 }
 
 impl AiSettings {
-    pub(super) fn open(conn: &Connection) -> Result<Self> {
+    pub(super) fn open(app: &App) -> Result<Self> {
         Ok(Self {
-            config: tagwise_review::load_config(conn)?,
+            config: app.ai_config()?,
             cursor: 0,
             viewport: Viewport::default(),
             input: None,
@@ -197,27 +189,13 @@ impl AiSettings {
         if self.discovery.is_some() {
             return Ok(());
         }
-        let provider = self.config.build_provider()?;
-        let kind = self.config.provider;
-        let cancel = Cancel::default();
-        let control = self.config.control(cancel.clone());
-        let worker = thread::Builder::new()
-            .name("tagwise-ai-check".into())
-            .spawn(move || {
-                let label = if kind == ProviderKind::Ollama {
-                    format!("Ollama {}", provider.test(&control)?)
-                } else {
-                    kind.label().into()
-                };
-                Ok((label, provider.models(&control)?))
-            })?;
-        self.discovery = Some(Discovery { cancel, worker });
+        self.discovery = Some(ModelDiscovery::start(&self.config)?);
         self.message = Some(("Checking connection…".into(), false));
         Ok(())
     }
 
-    fn save(&mut self, conn: &Connection, next: Config) -> Result<bool> {
-        tagwise_review::save_config(conn, &next)?;
+    fn save(&mut self, app: &App, next: Config) -> Result<bool> {
+        app.save_ai_config(&next)?;
         if self.config.endpoint != next.endpoint
             || self.config.provider != next.provider
             || self.config.api_key != next.api_key
@@ -245,8 +223,8 @@ impl AiSettings {
         Autocomplete::navigation_key(key, self.picker.is_some())
     }
 
-    pub(super) fn key(&mut self, key: KeyCode, conn: &Connection) -> bool {
-        match self.handle_key(key, conn) {
+    pub(super) fn key(&mut self, key: KeyCode, app: &App) -> bool {
+        match self.handle_key(key, app) {
             Ok(saved) => saved,
             Err(error) => {
                 self.error(error);
@@ -261,7 +239,7 @@ impl AiSettings {
             .filter(move |row| show_api_key || !matches!(row, Row::ApiKey))
     }
 
-    fn handle_key(&mut self, key: KeyCode, conn: &Connection) -> Result<bool> {
+    fn handle_key(&mut self, key: KeyCode, app: &App) -> Result<bool> {
         let rows: Vec<_> = self.rows().collect();
         let row = rows[self.cursor];
         if let Some(input) = &mut self.input {
@@ -274,12 +252,7 @@ impl AiSettings {
                 Edit::Confirm(value) => {
                     let mut next = self.config.clone();
                     match row {
-                        Row::Address => {
-                            if next.endpoint != value.trim() {
-                                next.endpoint = value.trim().into();
-                                next.api_key.clear();
-                            }
-                        }
+                        Row::Address => set_ai_endpoint(&mut next, value.trim()),
                         Row::ApiKey => next.api_key = value.trim().into(),
                         Row::Model => next.model = value.trim().into(),
                         Row::Context => next.context_tokens = value.parse()?,
@@ -288,7 +261,7 @@ impl AiSettings {
                         Row::Calls => next.max_calls = value.parse()?,
                         _ => unreachable!("only text and numeric settings open an editor"),
                     }
-                    self.save(conn, next)?;
+                    self.save(app, next)?;
                     self.input = None;
                     return Ok(true);
                 }
@@ -315,7 +288,7 @@ impl AiSettings {
                     if let Some(model) = self.matching_models().get(cursor) {
                         let mut next = self.config.clone();
                         next.model.clone_from(&model.name);
-                        self.save(conn, next)?;
+                        self.save(app, next)?;
                         self.picker = None;
                         self.model_search = None;
                         return Ok(true);
@@ -362,7 +335,7 @@ impl AiSettings {
                         ProviderKind::Ollama => ProviderKind::OpenAi,
                         ProviderKind::OpenAi => ProviderKind::Ollama,
                     });
-                    return self.save(conn, next);
+                    return self.save(app, next);
                 }
                 Row::ApiKey => {
                     self.input = Some(TextInput::new(String::new(), InputKind::Text));
@@ -378,7 +351,7 @@ impl AiSettings {
                         KeyCode::Right => true,
                         _ => !next.enabled,
                     };
-                    return self.save(conn, next);
+                    return self.save(app, next);
                 }
                 Row::Model
                     if self
@@ -489,8 +462,8 @@ mod tests {
 
     #[test]
     fn model_search_filters_case_insensitively_and_selects_the_visible_match() {
-        let conn = tagwise_database::open_in_memory().unwrap();
-        let mut settings = AiSettings::open(&conn).unwrap();
+        let app = crate::test_app(tagwise_database::open_in_memory().unwrap());
+        let mut settings = AiSettings::open(&app).unwrap();
         settings.models = Some(
             ["alpha", "Beta:7b", "Beta:9b"]
                 .into_iter()
@@ -501,9 +474,9 @@ mod tests {
                 .collect(),
         );
         settings.show_picker();
-        settings.key(KeyCode::Char('/'), &conn);
+        settings.key(KeyCode::Char('/'), &app);
         for character in "bETA".chars() {
-            settings.key(KeyCode::Char(character), &conn);
+            settings.key(KeyCode::Char(character), &app);
         }
         let rendered = settings.view(20, &Theme::default()).to_string();
         assert!(!rendered.contains("alpha"));
@@ -512,24 +485,24 @@ mod tests {
         for (letter, cursor) in [('n', 1), ('p', 0), ('n', 1)] {
             let code = settings
                 .navigation_key(KeyEvent::new(KeyCode::Char(letter), KeyModifiers::CONTROL));
-            settings.key(code, &conn);
+            settings.key(code, &app);
             assert_eq!(settings.picker, Some(cursor));
         }
-        assert!(settings.key(KeyCode::Enter, &conn));
-        assert_eq!(tagwise_review::load_config(&conn).unwrap().model, "Beta:9b");
+        assert!(settings.key(KeyCode::Enter, &app));
+        assert_eq!(app.ai_config().unwrap().model, "Beta:9b");
     }
 
     #[test]
     fn api_key_is_masked_and_cleared_when_changing_endpoints() {
-        let conn = tagwise_database::open_in_memory().unwrap();
-        let mut settings = AiSettings::open(&conn).unwrap();
-        settings.key(KeyCode::Down, &conn);
-        assert!(settings.key(KeyCode::Enter, &conn));
-        settings.key(KeyCode::Down, &conn);
-        settings.key(KeyCode::Down, &conn);
-        settings.key(KeyCode::Enter, &conn);
+        let app = crate::test_app(tagwise_database::open_in_memory().unwrap());
+        let mut settings = AiSettings::open(&app).unwrap();
+        settings.key(KeyCode::Down, &app);
+        assert!(settings.key(KeyCode::Enter, &app));
+        settings.key(KeyCode::Down, &app);
+        settings.key(KeyCode::Down, &app);
+        settings.key(KeyCode::Enter, &app);
         for character in "fixture-key".chars() {
-            settings.key(KeyCode::Char(character), &conn);
+            settings.key(KeyCode::Char(character), &app);
         }
         let theme = Theme::default();
         assert!(
@@ -538,11 +511,8 @@ mod tests {
                 .to_string()
                 .contains("fixture-key")
         );
-        assert!(settings.key(KeyCode::Enter, &conn));
-        assert_eq!(
-            tagwise_review::load_config(&conn).unwrap().api_key,
-            "fixture-key"
-        );
+        assert!(settings.key(KeyCode::Enter, &app));
+        assert_eq!(app.ai_config().unwrap().api_key, "fixture-key");
         assert!(
             !settings
                 .view(20, &theme)
@@ -550,16 +520,16 @@ mod tests {
                 .contains("fixture-key")
         );
 
-        settings.key(KeyCode::Home, &conn);
-        settings.key(KeyCode::Down, &conn);
-        settings.key(KeyCode::Down, &conn);
-        settings.key(KeyCode::Enter, &conn);
-        settings.key(KeyCode::Delete, &conn);
+        settings.key(KeyCode::Home, &app);
+        settings.key(KeyCode::Down, &app);
+        settings.key(KeyCode::Down, &app);
+        settings.key(KeyCode::Enter, &app);
+        settings.key(KeyCode::Delete, &app);
         for character in "https://example.test/gateway/v1".chars() {
-            settings.key(KeyCode::Char(character), &conn);
+            settings.key(KeyCode::Char(character), &app);
         }
-        assert!(settings.key(KeyCode::Enter, &conn));
-        let config = tagwise_review::load_config(&conn).unwrap();
+        assert!(settings.key(KeyCode::Enter, &app));
+        let config = app.ai_config().unwrap();
         assert_eq!(config.endpoint, "https://example.test/gateway/v1");
         assert!(config.api_key.is_empty());
     }

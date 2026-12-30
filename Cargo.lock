@@ -1626,6 +1626,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "tagwise-app"
+version = "0.1.1"
+dependencies = [
+ "anyhow",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tagwise-builtins",
+ "tagwise-core",
+ "tagwise-database",
+ "tagwise-llm",
+ "tagwise-metadata",
+ "tagwise-operations",
+ "tagwise-plugin-protocol",
+ "tagwise-producer-manager",
+ "tagwise-review",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
 name = "tagwise-builtins"
 version = "0.1.1"
 dependencies = [
@@ -1773,7 +1794,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "tagwise-builtins",
+ "tagwise-app",
  "tagwise-core",
  "tagwise-database",
  "tagwise-llm",

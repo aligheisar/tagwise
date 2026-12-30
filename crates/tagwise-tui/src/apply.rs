@@ -1,13 +1,12 @@
 use std::{
-    path::PathBuf,
     sync::{Arc, Mutex},
-    thread::{self, JoinHandle},
+    thread::JoinHandle,
 };
 
 use anyhow::Result;
 use ratatui::text::{Line, Text};
-use tagwise_core::{BatchStatus, ExecutionStatus, OperationBatch, ReviewStatus};
-use tagwise_operations::{ApplyEvent, execute_reviewed_batch};
+use tagwise_app::domain::{BatchStatus, ExecutionStatus, OperationBatch, ReviewStatus};
+use tagwise_app::{App, ApplyEvent, ApplyOutcome, Scan, Version};
 
 #[derive(Default)]
 struct Progress {
@@ -50,26 +49,20 @@ impl Progress {
 
 pub struct Apply {
     batch: Option<OperationBatch>,
-    reviewed: Option<tagwise_database::review_store::Version>,
+    reviewed: Option<Version>,
     batch_id: String,
-    library: String,
     summary: Option<String>,
     total: usize,
     progress: Arc<Mutex<Progress>>,
-    worker: Option<JoinHandle<Result<BatchStatus>>>,
-    result: Option<Result<BatchStatus>>,
+    worker: Option<JoinHandle<Result<ApplyOutcome>>>,
+    result: Option<Result<ApplyOutcome>>,
     scroll: usize,
 }
 
 impl Apply {
-    pub fn new(
-        batch: OperationBatch,
-        summary: Option<String>,
-        reviewed: Option<tagwise_database::review_store::Version>,
-    ) -> Self {
+    pub fn new(batch: OperationBatch, summary: Option<String>, reviewed: Option<Version>) -> Self {
         Self {
             batch_id: batch.id.clone(),
-            library: batch.library_id.clone(),
             summary,
             total: batch
                 .operations
@@ -92,47 +85,21 @@ impl Apply {
         self.worker.is_some()
     }
 
-    pub fn start(&mut self, database: PathBuf) {
-        let Some(mut batch) = self.batch.take() else {
+    pub fn start(&mut self, app: &App) {
+        let Some(batch) = self.batch.take() else {
             return;
         };
         let progress = Arc::clone(&self.progress);
         let reviewed = self.reviewed;
-        match thread::Builder::new()
-            .name("tagwise-apply".into())
-            .spawn(move || {
-                crate::logging::timed("apply operations", || {
-                    let mut conn = tagwise_database::open(database)?;
-                    let timestamp: String =
-                        conn.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |row| {
-                            row.get(0)
-                        })?;
-                    let batch_size =
-                        crate::settings::read_limit("TAGWISE_TAG_WRITE_BATCH_SIZE", 128, 4096)?;
-                    let concurrency =
-                        crate::settings::read_limit("TAGWISE_TAG_WRITE_CONCURRENCY", 8, 256)?;
-                    tracing::info!(batch = %batch.id, batch_size, concurrency, "apply started");
-                    execute_reviewed_batch(
-                        &mut conn,
-                        &mut batch,
-                        &timestamp,
-                        batch_size,
-                        concurrency,
-                        reviewed,
-                        |event| {
-                            progress.lock().unwrap().record(event);
-                        },
-                    )?;
-                    tracing::info!(batch = %batch.id, status = ?batch.status, "apply finished");
-                    Ok(batch.status)
-                })
-            }) {
+        match app.start_apply(batch, reviewed, move |event| {
+            progress.lock().unwrap().record(event);
+        }) {
             Ok(worker) => self.worker = Some(worker),
             Err(error) => self.result = Some(Err(error.into())),
         }
     }
 
-    pub fn update(&mut self) -> Option<&str> {
+    pub fn update(&mut self, app: &App) -> Option<Scan> {
         if !self
             .worker
             .as_ref()
@@ -145,19 +112,19 @@ impl Apply {
                 "Apply worker stopped unexpectedly; check the batch before retrying"
             ))
         });
-        let changed = matches!(
-            result,
-            Ok(BatchStatus::Applied | BatchStatus::PartiallyApplied)
-        );
+        let scan = result
+            .as_ref()
+            .ok()
+            .and_then(|outcome| app.refresh_after_apply(outcome));
         self.result = Some(result);
-        changed.then_some(self.library.as_str())
+        scan
     }
 
     pub fn status(&self) -> &'static str {
         if self.confirming() {
             "Confirm apply"
         } else if let Some(result) = &self.result {
-            match result {
+            match result.as_ref().map(|outcome| &outcome.status) {
                 Ok(BatchStatus::Applied) => "Apply complete",
                 Ok(BatchStatus::PartiallyApplied) => "Partially applied",
                 Ok(BatchStatus::Failed) => "No operations applied",
@@ -244,7 +211,7 @@ impl Apply {
 
     pub fn view(
         &self,
-        scan: Option<&crate::scan::Scan>,
+        scan: Option<&tagwise_app::Scan>,
         theme: &crate::theme::Theme,
     ) -> Text<'static> {
         let progress = self
@@ -284,7 +251,7 @@ impl Apply {
             theme,
         );
         if let Some(scan) = scan {
-            text.lines.extend(scan.view(theme).lines);
+            text.lines.extend(crate::scan::view(scan, theme).lines);
         }
         text.lines.extend(
             progress

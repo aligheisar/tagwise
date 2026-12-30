@@ -20,7 +20,7 @@ pub struct Template {
 }
 
 impl Template {
-    pub fn load(conn: &Connection) -> Result<Vec<Self>> {
+    pub(crate) fn load(conn: &Connection) -> Result<Vec<Self>> {
         let mut templates = [
             (
                 "Normalize artist tags",
@@ -61,7 +61,7 @@ impl Template {
         Ok(templates)
     }
 
-    pub fn save(conn: &Connection, name: &str, steps: &[TemplateStep]) -> Result<()> {
+    pub(crate) fn save(conn: &Connection, name: &str, steps: &[TemplateStep]) -> Result<()> {
         let name = validate_name(name)?;
         ensure!(!steps.is_empty(), "Add a producer before saving a template");
         let inserted = conn.execute(
@@ -75,7 +75,7 @@ impl Template {
         Ok(())
     }
 
-    pub fn rename(conn: &Connection, old_name: &str, name: &str) -> Result<()> {
+    pub(crate) fn rename(conn: &Connection, old_name: &str, name: &str) -> Result<()> {
         let name = validate_name(name)?;
         let updated = conn.execute(
             "UPDATE settings SET key = ?1 WHERE key = ?2",
@@ -93,7 +93,7 @@ impl Template {
         Ok(())
     }
 
-    pub fn delete(conn: &Connection, name: &str) -> Result<()> {
+    pub(crate) fn delete(conn: &Connection, name: &str) -> Result<()> {
         let deleted = conn.execute(
             "DELETE FROM settings WHERE key = ?1",
             [format!("{KEY_PREFIX}{name}")],
