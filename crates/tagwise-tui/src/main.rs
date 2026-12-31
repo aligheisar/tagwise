@@ -87,7 +87,7 @@ fn run() -> Result<()> {
         let mut index_load: Option<Scan> = None;
         let mut overview_requested = false;
         let mut queued_scan = None;
-        let mut help: Option<u16> = None;
+        let mut help: Option<workspace::Help> = None;
         let mut search: Option<components::Search> = None;
         let mut last_find = None;
         let mut last_scope = None;
@@ -280,7 +280,39 @@ fn run() -> Result<()> {
             }
             let half_page = shortcuts::half_page_direction(key);
             let half_page_rows = shortcuts::half_page_rows(navigation_height);
-            if let Some(scroll) = &mut help {
+            if let Some(help_modal) = &mut help {
+                if let Some(input) = &mut help_modal.search {
+                    match key.code {
+                        KeyCode::Esc if key.kind == KeyEventKind::Press => {
+                            help_modal.search = None;
+                            help_modal.scroll = 0;
+                            continue;
+                        }
+                        KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => {}
+                        _ if half_page.is_some() => {}
+                        _ => {
+                            let previous = input.value().to_owned();
+                            if let Some(code) = shortcuts.key(key, true, false, false, false) {
+                                input.key(code);
+                            }
+                            if input.value() != previous {
+                                help_modal.scroll = 0;
+                            }
+                            continue;
+                        }
+                    }
+                } else if key.code == KeyCode::Char('/')
+                    && key.modifiers.is_empty()
+                    && key.kind == KeyEventKind::Press
+                {
+                    help_modal.search = Some(components::TextInput::new(
+                        String::new(),
+                        components::InputKind::Text,
+                    ));
+                    help_modal.scroll = 0;
+                    continue;
+                }
+                let scroll = &mut help_modal.scroll;
                 if let Some(down) = half_page {
                     *scroll = if down {
                         scroll.saturating_add(half_page_rows)
@@ -334,7 +366,7 @@ fn run() -> Result<()> {
             if key.code == KeyCode::Char('?') && !typing && search.is_none() {
                 if key.kind == KeyEventKind::Press {
                     shortcuts.clear();
-                    help = Some(0);
+                    help = Some(workspace::Help::default());
                 }
                 continue;
             }
