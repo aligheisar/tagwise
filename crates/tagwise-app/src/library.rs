@@ -39,6 +39,7 @@ impl LibraryIndex {
 
 pub struct ScanProgress {
     pub discovered: Option<usize>,
+    pub processed: usize,
     pub reading: Option<PathBuf>,
     pub summary: Option<(usize, usize, usize, usize)>,
 }
@@ -76,6 +77,7 @@ impl App {
 #[derive(Default)]
 struct Progress {
     discovered: Option<usize>,
+    processed: usize,
     reading: Option<PathBuf>,
     summary: Option<(usize, usize, usize, usize)>,
     preview: Option<LibraryIndex>,
@@ -86,6 +88,10 @@ impl Progress {
         match event {
             SyncEvent::Discovered(count) => self.discovered = Some(count),
             SyncEvent::Reading(path) => self.reading = Some(path),
+            SyncEvent::Processed(count) => {
+                self.processed = count;
+                self.reading = None;
+            }
             SyncEvent::Finished {
                 indexed,
                 unchanged,
@@ -266,6 +272,7 @@ impl Scan {
             .unwrap_or_else(|error| error.into_inner());
         ScanProgress {
             discovered: state.discovered,
+            processed: state.processed,
             reading: state.reading.clone(),
             summary: state.summary,
         }

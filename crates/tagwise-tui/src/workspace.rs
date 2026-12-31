@@ -334,12 +334,20 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
             frame.render_widget(components::progress_meter(apply.ratio(), theme), meter);
         }
     } else if let Some(scan) = scan {
+        let inner = components::draw_panel(frame, activity, theme.panel(" Scan "));
+        let ratio = crate::scan::progress_ratio(scan).filter(|_| inner.height >= 3);
+        let [details, meter] = Layout::vertical([
+            Constraint::Min(1),
+            Constraint::Length(u16::from(ratio.is_some())),
+        ])
+        .areas(inner);
         frame.render_widget(
-            Paragraph::new(crate::scan::view(scan, theme))
-                .block(theme.panel(" Scan "))
-                .wrap(Wrap { trim: false }),
-            activity,
+            Paragraph::new(crate::scan::view(scan, theme)).wrap(Wrap { trim: false }),
+            details,
         );
+        if let Some(ratio) = ratio {
+            frame.render_widget(components::progress_meter(ratio, theme), meter);
+        }
     }
 
     let progress = history.and_then(History::progress_ratio);

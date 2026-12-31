@@ -759,6 +759,7 @@ mod tests {
 pub enum SyncEvent {
     Discovered(usize),
     Reading(std::path::PathBuf),
+    Processed(usize),
     Finished {
         indexed: usize,
         unchanged: usize,
@@ -1361,6 +1362,7 @@ fn synchronize_inner(
             }
             indexed += 1;
         }
+        event(SyncEvent::Processed(indexed + unchanged + failed));
     }
     if added_files && previous_identity == identity {
         reconcile_scanned_moves(&tx, library_id)?;
