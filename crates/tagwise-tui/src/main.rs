@@ -233,6 +233,7 @@ fn run() -> Result<()> {
                     .iter()
                     .chain(background_review.iter())
                     .any(review::Review::running)
+                || review.as_ref().is_some_and(review::Review::opening)
                 || producers
                     .iter()
                     .chain(cached_producers.iter())
@@ -456,7 +457,9 @@ fn run() -> Result<()> {
             let busy_screen = settings.is_none()
                 && (history.as_ref().is_some_and(history::History::running)
                     || apply.as_ref().is_some_and(apply::Apply::running)
-                    || review.as_ref().is_some_and(review::Review::running)
+                    || review
+                        .as_ref()
+                        .is_some_and(|screen| screen.running() || screen.opening())
                     || producers
                         .as_ref()
                         .is_some_and(producers::Producers::loading));
@@ -576,10 +579,11 @@ fn run() -> Result<()> {
                     }
                     KeyCode::Char('3') => {
                         review = welcome.active_library().map(|library| {
-                            review::Review::open_tag_summary(
+                            review::Review::start_opening(
                                 &app,
                                 library.id.clone(),
                                 preferences.initial_review,
+                                true,
                             )
                         });
                     }
@@ -697,6 +701,14 @@ fn run() -> Result<()> {
                     }
                 }
             } else if let Some(screen) = &mut review {
+                if screen.opening() {
+                    match key.code {
+                        KeyCode::Char('q') => break,
+                        KeyCode::Esc | KeyCode::Char('b') => review = None,
+                        _ => {}
+                    }
+                    continue;
+                }
                 if screen.running() {
                     match key.code {
                         KeyCode::F(4) => screen.cancel_generation(),
@@ -925,7 +937,7 @@ fn open_review(
         screen.set_initial_review(initial_review);
         return screen;
     }
-    review::Review::open(app, library.into(), initial_review)
+    review::Review::start_opening(app, library.into(), initial_review, false)
 }
 
 fn open_history(

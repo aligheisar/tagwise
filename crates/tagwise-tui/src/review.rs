@@ -80,6 +80,8 @@ pub struct Review {
     album_counts: HashMap<(String, String), usize>,
     generation: Option<JoinHandle<Result<String>>>,
     generated_review: Option<JoinHandle<Result<Box<Self>>>>,
+    opening: Option<JoinHandle<Result<Box<Self>>>>,
+    opening_tag_summary: bool,
     generation_cancel: Option<Cancel>,
     generation_events: Option<std::sync::mpsc::Receiver<String>>,
     generation_stages: std::collections::VecDeque<String>,
@@ -124,6 +126,8 @@ impl Review {
             album_counts: HashMap::new(),
             generation: None,
             generated_review: None,
+            opening: None,
+            opening_tag_summary: false,
             generation_cancel: None,
             generation_events: None,
             generation_stages: Default::default(),
@@ -157,14 +161,50 @@ impl Review {
         }
     }
 
-    pub fn open(app: &App, library: String, initial_review: InitialReview) -> Self {
+    fn open(app: &App, library: String, initial_review: InitialReview) -> Self {
         let mut screen = Self::new(library);
         screen.initial_review = initial_review;
         screen.load(app, None);
         screen
     }
 
-    pub fn open_tag_summary(app: &App, library: String, initial_review: InitialReview) -> Self {
+    pub fn start_opening(
+        app: &App,
+        library: String,
+        initial_review: InitialReview,
+        tag_summary: bool,
+    ) -> Self {
+        let mut screen = Self::new(library.clone());
+        screen.initial_review = initial_review;
+        screen.opening_tag_summary = tag_summary;
+        match app.start_background("tagwise-open-review", move |app| {
+            Ok(Box::new(if tag_summary {
+                Self::open_tag_summary(app, library, initial_review)
+            } else {
+                Self::open(app, library, initial_review)
+            }))
+        }) {
+            Ok(worker) => screen.opening = Some(worker),
+            Err(error) => screen.open_failed(error.to_string()),
+        }
+        screen
+    }
+
+    pub fn opening(&self) -> bool {
+        self.opening.is_some()
+    }
+
+    fn open_failed(&mut self, message: String) {
+        if std::mem::take(&mut self.opening_tag_summary) {
+            let mut summary = tag_summary::TagSummary::new(self);
+            summary.set_message(Some(message));
+            self.tag_summary = Some(summary);
+        } else {
+            self.message = Some(message);
+        }
+    }
+
+    fn open_tag_summary(app: &App, library: String, initial_review: InitialReview) -> Self {
         let mut screen = Self::new(library);
         screen.initial_review = initial_review;
         if let Err(error) = screen.load_library(app) {
@@ -295,11 +335,12 @@ impl Review {
     }
 
     pub fn in_tag_summary(&self) -> bool {
-        self.tag_summary.is_some()
+        self.opening_tag_summary || self.tag_summary.is_some()
     }
 
     pub fn searchable(&self) -> bool {
-        !self.running()
+        !self.opening()
+            && !self.running()
             && !self.typing()
             && self
                 .tag_summary
@@ -321,6 +362,17 @@ impl Review {
     }
 
     pub fn update(&mut self, app: &App) {
+        if let Some(worker) = &self.opening {
+            if !worker.is_finished() {
+                return;
+            }
+            match self.opening.take().unwrap().join() {
+                Ok(Ok(loaded)) => *self = *loaded,
+                Ok(Err(error)) => self.open_failed(error.to_string()),
+                Err(_) => self.open_failed("Loading stopped unexpectedly".into()),
+            }
+        }
+
         if let Some(events) = &self.generation_events {
             for message in events.try_iter() {
                 if self.generation_stages.len() == 16 {
@@ -461,7 +513,9 @@ impl Review {
     }
 
     pub fn footer_shortcuts(&self) -> Option<&'static str> {
-        if let Some(summary) = &self.tag_summary {
+        if self.opening() {
+            None
+        } else if let Some(summary) = &self.tag_summary {
             summary.footer_shortcuts()
         } else if self.running()
             || self.metadata_editor.is_some()
@@ -486,7 +540,9 @@ impl Review {
     }
 
     pub fn shortcuts(&self) -> std::borrow::Cow<'static, str> {
-        let shortcuts = if self.assistant.focused && self.assistant.suggesting_commands() {
+        let shortcuts = if self.opening() {
+            "Esc/b Back"
+        } else if self.assistant.focused && self.assistant.suggesting_commands() {
             "↑↓/Ctrl+N/P Select  ·  Tab/Enter Complete  ·  Esc Dismiss"
         } else if self.assistant.focused {
             "Enter Send  ·  Tab Review  ·  Esc Hide  ·  F4 Cancel  ·  PgUp/PgDn Conversation"
@@ -1648,6 +1704,14 @@ impl Review {
     }
 
     pub fn view(&self, height: u16, theme: &Theme) -> Text<'static> {
+        if self.opening() {
+            let label = if self.in_tag_summary() {
+                "Loading Tag Summary…"
+            } else {
+                "Loading Review…"
+            };
+            return Text::from(Line::styled(label, theme.accent));
+        }
         if self.running() {
             let title = if self
                 .generation_cancel
@@ -2099,11 +2163,15 @@ impl Review {
         theme: &Theme,
         layout: ReviewDiffLayout,
     ) -> ratatui::widgets::Paragraph<'static> {
+        let lines = if self.opening() {
+            Vec::new()
+        } else if let Some(summary) = &self.tag_summary {
+            summary.details(theme)
+        } else {
+            self.detail_lines(theme, layout)
+        };
         crate::components::scrollable_inspector(
-            Text::from(self.tag_summary.as_ref().map_or_else(
-                || self.detail_lines(theme, layout),
-                |summary| summary.details(theme),
-            )),
+            Text::from(lines),
             theme,
             area,
             &self.details_scroll,
