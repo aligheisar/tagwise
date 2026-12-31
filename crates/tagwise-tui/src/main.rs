@@ -16,6 +16,7 @@ mod settings;
 mod shortcuts;
 mod theme;
 mod tree;
+mod triage;
 mod undo;
 mod welcome;
 mod workspace;
@@ -80,12 +81,13 @@ fn run() -> Result<()> {
         let mut stdout = io::stdout();
         execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
         let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
-        let mut overview = None;
+        let mut overview: Option<overview::Overview> = None;
         let mut scan = welcome
             .startup_library()
             .map(|id| app.scan(id, ScanMode::Scan));
         let mut index_load: Option<Scan> = None;
         let mut overview_requested = false;
+        let mut triage_batch: Option<tagwise_app::TriageBatchWorker> = None;
         let mut queued_scan = None;
         let mut help: Option<workspace::Help> = None;
         let mut search: Option<components::Search> = None;
@@ -104,12 +106,29 @@ fn run() -> Result<()> {
         let folder_check_interval = Duration::from_secs(2);
         let mut next_folder_check = Instant::now() + folder_check_interval;
         loop {
+            if triage_batch
+                .as_ref()
+                .is_some_and(std::thread::JoinHandle::is_finished)
+                && let Some(worker) = triage_batch.take()
+            {
+                let result = worker
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("Repair worker stopped unexpectedly")));
+                if let Some(screen) = &mut overview
+                    && screen.report_triage_batch(result)
+                    && let Some(library) = welcome.active_library()
+                {
+                    overview_requested = true;
+                    index_load = None;
+                    scan = Some(app.scan(library.id.clone(), ScanMode::Refresh));
+                }
+            }
             if Instant::now() >= next_folder_check {
                 welcome.refresh_folders();
                 if let Some(review) = &mut review {
                     review.refresh_folders();
                 }
-                if welcome.active_library().is_none() {
+                if triage_batch.is_none() && welcome.active_library().is_none() {
                     overview = None;
                 }
                 next_folder_check = Instant::now() + folder_check_interval;
@@ -240,12 +259,15 @@ fn run() -> Result<()> {
                     .any(producers::Producers::loading);
             let scan_running = scan.as_ref().is_some_and(Scan::running);
             let until_folder_check = next_folder_check.saturating_duration_since(Instant::now());
-            let timeout =
-                if working || scan_running || index_load.as_ref().is_some_and(Scan::running) {
-                    until_folder_check.min(Duration::from_millis(25))
-                } else {
-                    until_folder_check
-                };
+            let timeout = if working
+                || triage_batch.is_some()
+                || scan_running
+                || index_load.as_ref().is_some_and(Scan::running)
+            {
+                until_folder_check.min(Duration::from_millis(25))
+            } else {
+                until_folder_check
+            };
             if !event::poll(timeout)? {
                 continue;
             }
@@ -276,7 +298,9 @@ fn run() -> Result<()> {
                 }
                 _ => continue,
             };
-            if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+            if triage_batch.is_some()
+                || !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
+            {
                 continue;
             }
             let half_page = shortcuts::half_page_direction(key);
@@ -377,6 +401,9 @@ fn run() -> Result<()> {
                     && producers
                         .as_ref()
                         .is_some_and(producers::Producers::confirming))
+                || overview
+                    .as_ref()
+                    .is_some_and(overview::Overview::triage_confirming)
                 || welcome.confirming()
             {
                 if key.kind != KeyEventKind::Press
@@ -401,6 +428,35 @@ fn run() -> Result<()> {
                             screen.start(&app);
                         }
                         _ => apply = None,
+                    }
+                } else if let Some(screen) = overview
+                    .as_mut()
+                    .filter(|screen| screen.triage_confirming())
+                {
+                    if code == KeyCode::Esc || scan_running || welcome.active_library().is_none() {
+                        screen.close_triage();
+                    } else {
+                        if let Some(library) = welcome.active_library() {
+                            scan = None;
+                            if let Some(batch) = screen.start_triage_batch(&app, library) {
+                                match batch {
+                                    Ok(worker) => triage_batch = Some(worker),
+                                    Err(error) => {
+                                        screen.report_triage_batch(Err(error.into()));
+                                    }
+                                }
+                                continue;
+                            }
+                            match screen.confirm_triage_repair(&app, library) {
+                                Some(true) => {
+                                    overview_requested = true;
+                                    index_load = None;
+                                    scan = Some(app.scan(library.id.clone(), ScanMode::Refresh));
+                                }
+                                Some(false) => {}
+                                None => {}
+                            }
+                        }
                     }
                 } else if let Some(screen) = producers.as_mut().filter(|screen| screen.confirming())
                 {
@@ -845,17 +901,28 @@ fn run() -> Result<()> {
                             progress.cancel();
                         }
                     }
+                    KeyCode::Char('t') if !scan_running && screen.open_triage() => scan = None,
+                    KeyCode::Esc | KeyCode::Char('b') if screen.close_triage() => {}
                     KeyCode::Esc if scan.is_some() => scan = None,
-                    KeyCode::Esc | KeyCode::Char('b') => {
-                        scan.take_if(|worker| !worker.running());
-                        overview_requested = false;
-                        index_load = None;
-                        overview = None;
+                    KeyCode::Enter
+                        if screen.triage_open()
+                            && !scan_running
+                            && !writing_files
+                            && key.kind == KeyEventKind::Press =>
+                    {
+                        screen.key(KeyCode::Enter);
                     }
                     KeyCode::Char('s') if !scan_running => {
                         if let Some(library) = welcome.active_library() {
                             scan = Some(app.scan(library.id.clone(), ScanMode::Refresh));
                         }
+                    }
+                    key if screen.triage_open() => screen.key(key),
+                    KeyCode::Esc | KeyCode::Char('b') => {
+                        scan.take_if(|worker| !worker.running());
+                        overview_requested = false;
+                        index_load = None;
+                        overview = None;
                     }
                     _ => {
                         let movement = tree::navigation_key(key.code);

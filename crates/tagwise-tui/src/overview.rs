@@ -27,6 +27,7 @@ pub struct Overview {
     files: Vec<(IndexedFile, usize)>,
     missing: usize,
     failed: usize,
+    triage: Option<crate::triage::Triage>,
     tree: Tree<usize>,
     rows: Vec<(usize, Row)>,
     filtered: RefCell<Option<FilteredRows>>,
@@ -58,6 +59,7 @@ impl Overview {
             files,
             missing,
             failed,
+            triage: None,
             tree,
             rows: Vec::new(),
             filtered: RefCell::new(None),
@@ -72,6 +74,9 @@ impl Overview {
     }
 
     pub fn retain_selection(&mut self, previous: &Self) {
+        if let Some(triage) = &previous.triage {
+            self.triage = Some(triage.refresh(&self.files));
+        }
         self.collapsed.clone_from(&previous.collapsed);
         self.rebuild();
         if let Some((_, selected)) = previous.rows.get(previous.cursor) {
@@ -128,7 +133,84 @@ impl Overview {
         true
     }
 
+    pub fn open_triage(&mut self) -> bool {
+        if self.failed == 0 || self.error.is_some() || self.triage.is_some() {
+            return false;
+        }
+        self.triage = Some(crate::triage::Triage::new(&self.files));
+        true
+    }
+
+    pub fn has_failures(&self) -> bool {
+        self.failed != 0 && self.error.is_none()
+    }
+
+    pub fn start_triage_batch(
+        &mut self,
+        app: &tagwise_app::App,
+        library: &tagwise_app::RegisteredLibrary,
+    ) -> Option<std::io::Result<tagwise_app::TriageBatchWorker>> {
+        self.triage.as_mut()?.state.start_batch(app, library)
+    }
+
+    pub fn report_triage_batch(
+        &mut self,
+        result: anyhow::Result<tagwise_app::TriageBatchReport>,
+    ) -> bool {
+        self.triage.as_mut().is_some_and(|triage| {
+            triage.reset_details_scroll();
+            triage.state.report_batch(result)
+        })
+    }
+
+    pub fn confirm_triage_repair(
+        &mut self,
+        app: &tagwise_app::App,
+        library: &tagwise_app::RegisteredLibrary,
+    ) -> Option<bool> {
+        let triage = self.triage.as_mut()?;
+        let repaired = triage.state.confirm_repair(app, library)?;
+        triage.reset_details_scroll();
+        Some(repaired)
+    }
+
+    pub fn triage_confirming(&self) -> bool {
+        self.triage
+            .as_ref()
+            .is_some_and(|triage| triage.state.confirming())
+    }
+
+    pub fn triage_confirmation(&self, theme: &Theme) -> Option<Text<'static>> {
+        self.triage.as_ref()?.confirmation(theme)
+    }
+
+    pub fn triage_progress_ratio(&self) -> Option<f64> {
+        self.triage.as_ref()?.state.progress_ratio()
+    }
+
+    pub fn triage_message(&self) -> Option<&str> {
+        self.triage.as_ref()?.state.message()
+    }
+
+    pub fn triage_open(&self) -> bool {
+        self.triage.is_some()
+    }
+
+    pub fn close_triage(&mut self) -> bool {
+        let Some(triage) = &mut self.triage else {
+            return false;
+        };
+        if !triage.back() {
+            self.triage = None;
+        }
+        true
+    }
+
     pub fn key(&mut self, key: KeyCode) {
+        if let Some(triage) = &mut self.triage {
+            triage.key(key);
+            return;
+        }
         match key {
             KeyCode::PageUp => {
                 self.details_scroll
@@ -214,6 +296,9 @@ impl Overview {
     }
 
     pub fn view(&self, height: u16, theme: &Theme) -> Text<'static> {
+        if let Some(triage) = &self.triage {
+            return triage.view(height, theme);
+        }
         self.render(height, theme, &self.rows, self.cursor, None)
     }
 
@@ -328,6 +413,9 @@ impl Overview {
         area: ratatui::layout::Rect,
         theme: &Theme,
     ) -> ratatui::widgets::Paragraph<'static> {
+        if let Some(triage) = &self.triage {
+            return triage.inspector(area, theme);
+        }
         crate::components::scrollable_inspector(
             self.details(theme),
             theme,
