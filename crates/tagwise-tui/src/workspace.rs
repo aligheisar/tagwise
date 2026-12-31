@@ -49,7 +49,12 @@ impl Workspace<'_> {
         } else if self.apply.is_some() {
             ("Apply", false)
         } else if let Some(review) = self.review {
-            ("Review", review.editing())
+            let section = if review.in_tag_summary() {
+                "Tag Summary"
+            } else {
+                "Review"
+            };
+            (section, review.editing())
         } else if let Some(producers) = self.producers {
             ("Producers", producers.editing())
         } else if self.overview.is_some() {

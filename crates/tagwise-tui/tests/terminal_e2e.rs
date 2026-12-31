@@ -555,7 +555,7 @@ fn switches_from_tag_summary_to_producers_and_edits_steps() {
         &library,
         &[
             ("overview", b"3"),
-            ("Space Select", b"4"),
+            ("Tag Summary · artist", b"4"),
             ("Press a to add a producer", b"a"),
             ("Alpha Producer", b"\r"),
             ("1. Alpha Producer", b"ccG\r"),
@@ -861,7 +861,8 @@ fn confirms_and_applies_only_accepted_operations_and_reports_conflict() {
         data.path(),
         &root,
         &[
-            ("\x1b[?25l", b"5\r"),
+            ("\x1b[?25l", b"5"),
+            ("Batch 1/1", b"\r"),
             ("Confirm apply", b"n?"),
             ("Keyboard shortcuts", b"?v"),
             ("Rejected", b"q"),
@@ -879,7 +880,8 @@ fn confirms_and_applies_only_accepted_operations_and_reports_conflict() {
         data.path(),
         &root,
         &[
-            ("\x1b[?25l", b"5\r"),
+            ("\x1b[?25l", b"5"),
+            ("Batch 1/1", b"\r"),
             ("Confirm apply", b"\r"),
             ("Scan complete", b"\r"),
             ("Folder:", b"6\rj"),
