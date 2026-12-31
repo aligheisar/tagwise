@@ -35,7 +35,7 @@ tag can also split values that originally contained a comma.
 ## Library picker
 
 Tagwise remembers the selected library across launches. Number keys
-`1`–`6` open Libraries, Overview, Review, History, Producers, and Tag Summary.
+`1`–`6` open Libraries, Overview, Tag Summary, Producers, Review, and History.
 
 | Key | Action |
 | --- | --- |

@@ -404,7 +404,7 @@ fn run() -> Result<()> {
                 && !scan_running;
             if can_navigate && matches!(key.code, KeyCode::Char('1'..='6')) {
                 let target = key.code;
-                if matches!(target, KeyCode::Char('2'..='4' | '6'))
+                if matches!(target, KeyCode::Char('2' | '3' | '5' | '6'))
                     && welcome.active_library().is_none()
                 {
                     continue;
@@ -424,24 +424,6 @@ fn run() -> Result<()> {
                     }
                     KeyCode::Char('3') => {
                         review = welcome.active_library().map(|library| {
-                            review::Review::open(
-                                &app,
-                                library.id.clone(),
-                                preferences.initial_review,
-                            )
-                        });
-                    }
-                    KeyCode::Char('4') => {
-                        history = welcome.active_library().map(|library| {
-                            history::History::open(
-                                &app,
-                                library.id.clone(),
-                                preferences.history_layout,
-                            )
-                        });
-                    }
-                    KeyCode::Char('6') => {
-                        review = welcome.active_library().map(|library| {
                             review::Review::open_tag_summary(
                                 &app,
                                 library.id.clone(),
@@ -449,12 +431,30 @@ fn run() -> Result<()> {
                             )
                         });
                     }
-                    KeyCode::Char('5') => {
+                    KeyCode::Char('4') => {
                         producers = Some(
                             cached_producers
                                 .take()
                                 .unwrap_or_else(|| producers::Producers::start(&app)),
                         );
+                    }
+                    KeyCode::Char('5') => {
+                        review = welcome.active_library().map(|library| {
+                            review::Review::open(
+                                &app,
+                                library.id.clone(),
+                                preferences.initial_review,
+                            )
+                        });
+                    }
+                    KeyCode::Char('6') => {
+                        history = welcome.active_library().map(|library| {
+                            history::History::open(
+                                &app,
+                                library.id.clone(),
+                                preferences.history_layout,
+                            )
+                        });
                     }
                     _ => unreachable!(),
                 }

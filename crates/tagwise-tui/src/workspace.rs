@@ -77,10 +77,10 @@ impl Workspace<'_> {
 const SCREEN_SHORTCUTS: [(&str, &str); 7] = [
     ("1", "Libraries"),
     ("2", "Overview"),
-    ("3", "Review"),
-    ("4", "History"),
-    ("5", "Producers"),
-    ("6", "Tag Summary"),
+    ("3", "Tag Summary"),
+    ("4", "Producers"),
+    ("5", "Review"),
+    ("6", "History"),
     (",", "Settings"),
 ];
 
