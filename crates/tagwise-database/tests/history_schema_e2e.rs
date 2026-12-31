@@ -19,6 +19,7 @@ fn domain_operation_and_history_survive_reopen_and_library_removal() {
         size: 5,
         modified_unix_nanos: 42,
         content_hash: None,
+        scan_stamp: None,
     };
     let op = Operation {
         id: "op".into(),

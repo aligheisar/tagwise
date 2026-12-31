@@ -307,8 +307,27 @@ impl App {
         {
             let root = database::active_library(&self.conn, library)?
                 .map(|library| PathBuf::from(library.root));
+            let deferred = changes
+                .iter()
+                .filter(|change| change.expected.content_hash.is_none())
+                .map(|change| {
+                    (
+                        change.file_id.as_str(),
+                        change.path.as_str(),
+                        &change.expected,
+                    )
+                })
+                .collect::<Vec<_>>();
+            let mut hashes = database::materialize_content_hashes(&self.conn, library, &deferred)
+                .map_err(|(_, error)| error)?
+                .into_iter();
             let mut ids = self.conn.prepare("SELECT lower(hex(randomblob(16)))")?;
             for change in changes {
+                let mut expected = change.expected;
+                if expected.content_hash.is_none() {
+                    expected.content_hash = Some(hashes.next().unwrap().digest);
+                    expected.scan_stamp = None;
+                }
                 let op = Operation {
                     id: ids.query_row([], |row| row.get(0))?,
                     library_id: library.into(),
@@ -320,7 +339,7 @@ impl App {
                             Tags::from([(change.field, values.clone())])
                         }),
                     },
-                    expected: change.expected,
+                    expected,
                     review: if change.depends_on_pending {
                         ReviewStatus::Pending
                     } else {

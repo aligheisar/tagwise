@@ -3,7 +3,7 @@
 //! Edits are written to a new file, leaving the input untouched. The operation
 //! engine must perform conflict checks, backups and installation separately.
 use std::fs::File;
-use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use lofty::config::{ParseOptions, ParsingMode, WriteOptions};
@@ -157,7 +157,7 @@ fn error_chain(error: &dyn std::error::Error) -> String {
 }
 
 fn parse(file: &mut File) -> Result<TaggedFile, MetadataError> {
-    parse_with_mode(file, ParsingMode::Strict)
+    parse_with_mode(file, ParsingMode::Strict, true)
 }
 
 const ID3V1_YEAR_PARSE_ERROR: &str = "failed to parse Id3v1 tag: expected 4 digit year field";
@@ -238,19 +238,26 @@ fn parse_for_write(
 }
 
 // Allow indexing when the strict parser encounters an invalid ID3v1 year.
-fn parse_for_read(file: &mut File) -> Result<TaggedFile, MetadataError> {
-    match parse(file) {
+fn parse_for_read(
+    file: &mut (impl Read + Seek),
+    properties: bool,
+) -> Result<TaggedFile, MetadataError> {
+    match parse_with_mode(file, ParsingMode::Strict, properties) {
         Err(MetadataError::Parse(message)) if message.contains(ID3V1_YEAR_PARSE_ERROR) => {
-            parse_with_mode(file, ParsingMode::BestAttempt)
+            parse_with_mode(file, ParsingMode::BestAttempt, properties)
         }
         other => other,
     }
 }
 
-fn parse_with_mode(file: &mut File, mode: ParsingMode) -> Result<TaggedFile, MetadataError> {
+fn parse_with_mode(
+    file: &mut (impl Read + Seek),
+    mode: ParsingMode,
+    properties: bool,
+) -> Result<TaggedFile, MetadataError> {
     file.seek(SeekFrom::Start(0))?;
     let mut options = ParseOptions::new();
-    options.parsing_mode(mode);
+    options.parsing_mode(mode).read_properties(properties);
     let tagged = Probe::new(file)
         .options(options)
         .guess_file_type()
@@ -263,9 +270,8 @@ fn parse_with_mode(file: &mut File, mode: ParsingMode) -> Result<TaggedFile, Met
     }
 }
 
-fn snapshot(tag: Option<&Tag>) -> MetadataSnapshot {
+fn snapshot_tags(tag: Option<&Tag>) -> Tags {
     let mut tags = Tags::new();
-    let mut artwork = Vec::new();
     if let Some(tag) = tag {
         for &(name, key) in FIELDS {
             let item_key = format_key(key, tag.tag_type());
@@ -286,20 +292,27 @@ fn snapshot(tag: Option<&Tag>) -> MetadataSnapshot {
                 tags.insert(synced_lyrics::FIELD.into(), values);
             }
         }
-        artwork = tag
-            .pictures()
-            .iter()
-            .map(|p| Artwork {
-                mime_type: p
-                    .mime_type()
-                    .map_or("application/octet-stream", MimeType::as_str)
-                    .to_owned(),
-                description: p.description().map(str::to_owned),
-                data: p.data().to_vec(),
-            })
-            .collect();
     }
-    MetadataSnapshot { tags, artwork }
+    tags
+}
+
+fn snapshot(tag: Option<&Tag>) -> MetadataSnapshot {
+    let artwork = tag
+        .into_iter()
+        .flat_map(Tag::pictures)
+        .map(|p| Artwork {
+            mime_type: p
+                .mime_type()
+                .map_or("application/octet-stream", MimeType::as_str)
+                .to_owned(),
+            description: p.description().map(str::to_owned),
+            data: p.data().to_vec(),
+        })
+        .collect();
+    MetadataSnapshot {
+        tags: snapshot_tags(tag),
+        artwork,
+    }
 }
 
 // Compare as a multiset: container encoders may reorder items, but cannot
@@ -401,9 +414,69 @@ fn key(name: &str) -> Result<ItemKey, MetadataError> {
         .ok_or_else(|| MetadataError::UnsupportedField(name.to_owned()))
 }
 
+// In MPEG files, ID3v2 is the primary tag. Parse a bounded prefix for
+// conventional files that lead with it. Lofty still checks the MPEG frames,
+// and unusual layouts fall back to the whole container.
+fn leading_mpeg_tag(reader: &mut (impl Read + Seek)) -> Option<Tag> {
+    const MAX_TAG_BYTES: u64 = 4 * 1024 * 1024;
+    const AUDIO_PREFIX_BYTES: u64 = 8192;
+    let mut header = [0; 10];
+    reader.read_exact(&mut header).ok()?;
+    if &header[..3] != b"ID3"
+        || !(2..=4).contains(&header[3])
+        || header[6..].iter().any(|byte| byte & 0x80 != 0)
+    {
+        return None;
+    }
+    let tag_size = header[6..]
+        .iter()
+        .fold(0u64, |size, &byte| (size << 7) | u64::from(byte));
+    if tag_size > MAX_TAG_BYTES {
+        return None;
+    }
+    let mut prefix = Vec::with_capacity((10 + tag_size + AUDIO_PREFIX_BYTES) as usize);
+    prefix.extend_from_slice(&header);
+    reader
+        .take(tag_size + AUDIO_PREFIX_BYTES)
+        .read_to_end(&mut prefix)
+        .ok()?;
+    let mut tagged = parse_for_read(&mut Cursor::new(prefix), true).ok()?;
+    if tagged.file_type() != FileType::Mpeg {
+        return None;
+    }
+    tagged.remove(TagType::Id3v2)
+}
+
+impl LoftyMetadata {
+    /// Index the primary tags and count embedded pictures without copying
+    /// artwork into a snapshot or computing playback properties.
+    pub fn read_summary(&self, file: &mut File) -> Result<(Tags, usize), MetadataError> {
+        let mut reader = BufReader::new(file);
+        let tag = match leading_mpeg_tag(&mut reader) {
+            Some(tag) => Some(tag),
+            None => {
+                let mut tagged = parse_for_read(&mut reader, false)?;
+                let tag_type = tagged
+                    .primary_tag()
+                    .or_else(|| tagged.first_tag())
+                    .map(Tag::tag_type);
+                tag_type.and_then(|tag_type| tagged.remove(tag_type))
+            }
+        };
+        let Some(mut tag) = tag else {
+            return Ok((Tags::new(), 0));
+        };
+        let count = tag.pictures().len();
+        for index in (0..count).rev() {
+            tag.remove_picture(index);
+        }
+        Ok((snapshot_tags(Some(&tag)), count))
+    }
+}
+
 impl MetadataStore for LoftyMetadata {
     fn read_artwork_details(&self, path: &Path) -> Result<Vec<ArtworkDetails>, MetadataError> {
-        let tagged = parse_for_read(&mut File::open(path)?)?;
+        let tagged = parse_for_read(&mut File::open(path)?, true)?;
         let tag = tagged.primary_tag().or_else(|| tagged.first_tag());
         Ok(tag
             .into_iter()
@@ -430,7 +503,7 @@ impl MetadataStore for LoftyMetadata {
     }
 
     fn read(&self, path: &Path) -> Result<MetadataSnapshot, MetadataError> {
-        let tagged = parse_for_read(&mut File::open(path)?)?;
+        let tagged = parse_for_read(&mut File::open(path)?, true)?;
         Ok(snapshot(
             tagged.primary_tag().or_else(|| tagged.first_tag()),
         ))
