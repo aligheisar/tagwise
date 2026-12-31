@@ -172,9 +172,8 @@ impl Settings {
             }
             return true;
         }
-        let open = key == KeyCode::Char('i')
-            || self.cursor == SETTINGS.len() - 1
-                && matches!(key, KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Right);
+        let open = self.cursor == SETTINGS.len() - 1
+            && matches!(key, KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Right);
         if open {
             match ai::AiSettings::open(app) {
                 Ok(ai) => {

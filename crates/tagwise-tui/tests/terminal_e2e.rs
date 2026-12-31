@@ -248,7 +248,7 @@ fn discovers_a_custom_project_and_shows_its_manifest_error() {
     run_terminal_steps(
         data.path(),
         None,
-        &[("\x1b[?25l", b"\x1b[Zp"), ("Cargo.toml:1", b"q")],
+        &[("\x1b[?25l", b"\x1b[Z4"), ("Cargo.toml:1", b"q")],
     );
 }
 
@@ -465,7 +465,7 @@ fn can_switch_screens_while_a_library_scan_is_running() {
         None,
         &[
             ("Library selection", b"2"),
-            ("No indexed files yet", b"s"),
+            ("No indexed files yet", b"pHvs"),
             ("Cancel scan", b"4"),
             ("Scan complete", b"q"),
         ],
@@ -525,7 +525,7 @@ fn adds_duplicate_producer_steps_from_an_empty_selection() {
         data.path(),
         None,
         &[
-            ("\x1b[?25l", b"\x1b[Zp"),
+            ("\x1b[?25l", b"\x1b[Z4"),
             ("Discovering producers", b"1"),
             ("Producer work in progress", b"4"),
             ("Press a to add a producer", b"a"),
@@ -610,7 +610,7 @@ fn keeps_confirmed_arguments_when_reopening_a_step() {
         data.path(),
         None,
         &[
-            ("\x1b[?25l", b"\x1b[Zp"),
+            ("\x1b[?25l", b"\x1b[Z4"),
             ("Press a to add a producer", b"a"),
             ("test-category", b"\x1b[6~\x1b[6~\x1b[6~\x1b[6~"),
             ("[default]", b"\r j\r9\r"),
@@ -642,7 +642,7 @@ fn redirects_runs_to_missing_required_arguments() {
         data.path(),
         &library,
         &[
-            ("overview", b"p"),
+            ("overview", b"4"),
             ("Press a to add a producer", b"a"),
             ("Required Argument Producer", b"\r"),
             ("artist*", b"\x1b"),
@@ -705,7 +705,7 @@ fn main() {{
         data.path(),
         &root,
         &[
-            ("\x1b[?25l", b"\rp"),
+            ("\x1b[?25l", b"4"),
             ("Press a to add a producer", b"a"),
             ("Reviewer", b"\r"),
             ("1. Reviewer", b"x"),
@@ -741,7 +741,7 @@ fn main() {{
         data.path(),
         &root,
         &[
-            ("\x1b[?25l", b"\rvv"),
+            ("\x1b[?25l", b"5v"),
             ("Rejected", b"j"),
             ("second.mp3", b"e"),
             ("Destination", b"q"),
@@ -766,7 +766,7 @@ fn main() {{
             data.path(),
             &root,
             &[
-                ("\x1b[?25l", b"\rp"),
+                ("\x1b[?25l", b"4"),
                 ("Press a to add a producer", b"a"),
                 ("Reviewer", b"\r"),
                 ("1. Reviewer", b"x"),
@@ -861,7 +861,7 @@ fn confirms_and_applies_only_accepted_operations_and_reports_conflict() {
         data.path(),
         &root,
         &[
-            ("\x1b[?25l", b"\rv\r"),
+            ("\x1b[?25l", b"5\r"),
             ("Confirm apply", b"n?"),
             ("Keyboard shortcuts", b"?v"),
             ("Rejected", b"q"),
@@ -879,10 +879,10 @@ fn confirms_and_applies_only_accepted_operations_and_reports_conflict() {
         data.path(),
         &root,
         &[
-            ("\x1b[?25l", b"\rv\r"),
+            ("\x1b[?25l", b"5\r"),
             ("Confirm apply", b"\r"),
             ("Scan complete", b"\r"),
-            ("Folder:", b"H\rj"),
+            ("Folder:", b"6\rj"),
             ("exists", b"q"),
         ],
     );
@@ -980,7 +980,7 @@ fn browses_history_and_rolls_back_one_operation_then_the_batch() {
         data.path(),
         &root,
         &[
-            ("\x1b[?25l", b"\rH\ru"),
+            ("\x1b[?25l", b"6\ru"),
             ("Confirm rollback", b"y"),
             ("new-first.mp3", b"q"),
         ],
@@ -992,7 +992,7 @@ fn browses_history_and_rolls_back_one_operation_then_the_batch() {
         data.path(),
         &root,
         &[
-            ("\x1b[?25l", b"\rHj\rU"),
+            ("\x1b[?25l", b"6j\rU"),
             ("Confirm rollback", b"y"),
             ("new-second.mp3", b"q"),
         ],
@@ -1070,7 +1070,7 @@ fn saves_and_reloads_producer_templates_across_sessions() {
         data.path(),
         None,
         &[
-            ("\x1b[?25l", b"\x1b[Zp"),
+            ("\x1b[?25l", b"\x1b[Z4"),
             ("Press a to add a producer", b"t"),
             ("Normalize artist tags", b"\r"),
             ("Run steps", b"s"),
@@ -1082,7 +1082,7 @@ fn saves_and_reloads_producer_templates_across_sessions() {
         data.path(),
         None,
         &[
-            ("\x1b[?25l", b"\x1b[Zp"),
+            ("\x1b[?25l", b"\x1b[Z4"),
             ("Press a to add a producer", b"t"),
             ("My workflow", b"G\r"),
             ("Run steps", b"u"),
@@ -1106,7 +1106,7 @@ fn renames_and_deletes_custom_producer_templates() {
         data.path(),
         None,
         &[
-            ("\x1b[?25l", b"\x1b[Zp"),
+            ("\x1b[?25l", b"\x1b[Z4"),
             ("Press a to add a producer", b"t"),
             ("My workflow", b"Gr"),
             ("Template name:", b"\x1b[3~Renamed workflow\r"),
@@ -1129,7 +1129,7 @@ fn renames_and_deletes_custom_producer_templates() {
         data.path(),
         None,
         &[
-            ("\x1b[?25l", b"\x1b[Zp"),
+            ("\x1b[?25l", b"\x1b[Z4"),
             ("Press a to add a producer", b"t"),
             ("Renamed workflow", b"Gdd"),
             ("Delete template \"Renamed workflow\"?", b"n"),

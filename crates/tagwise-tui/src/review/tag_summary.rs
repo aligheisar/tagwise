@@ -339,7 +339,7 @@ impl TagSummary {
         self.message = None;
         self.mode = match std::mem::take(&mut self.mode) {
             Mode::Groups => {
-                if matches!(key, KeyCode::Esc | KeyCode::Char('b' | 'T')) {
+                if key == KeyCode::Esc {
                     return false;
                 }
                 self.group_key(key, review, app)
