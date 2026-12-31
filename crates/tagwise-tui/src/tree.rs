@@ -156,16 +156,23 @@ pub fn level_cursor<T>(rows: &[(usize, T)], cursor: usize, depth: usize) -> usiz
         .unwrap_or(cursor)
 }
 
+pub fn branch_label(collapsed: bool, theme: &crate::theme::Theme) -> ratatui::text::Span<'static> {
+    ratatui::text::Span::styled(format!("{} ", branch(collapsed)), theme.text)
+}
+
 pub fn folder_label(
     label: &str,
     collapsed: bool,
     suffix: &str,
     theme: &crate::theme::Theme,
-) -> ratatui::text::Span<'static> {
-    ratatui::text::Span::styled(
-        format!("{} {}{suffix}", branch(collapsed), label.escape_debug()),
-        theme.folder,
-    )
+) -> Vec<ratatui::text::Span<'static>> {
+    use ratatui::text::Span;
+
+    vec![
+        branch_label(collapsed, theme),
+        Span::styled(label.escape_debug().to_string(), theme.tree_folder()),
+        Span::styled(suffix.to_owned(), theme.muted),
+    ]
 }
 
 /// Visit the ancestors of a row in the fully expanded tree, nearest first.

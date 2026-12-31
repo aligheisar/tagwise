@@ -14,7 +14,7 @@ pub enum Action {
     Stay,
     Producers,
     History(String),
-    Scan,
+    Scan(tagwise_app::ScanMode),
     Quit,
 }
 
@@ -167,7 +167,7 @@ impl Welcome {
                             self.autocomplete.reset();
                             self.suggestions.clear();
                             self.message.clear();
-                            return Action::Scan;
+                            return Action::Scan(tagwise_app::ScanMode::Scan);
                         }
                         Err(error) => self.message = format!("Could not open folder: {error}"),
                     }
@@ -205,7 +205,7 @@ impl Welcome {
                     return Action::History(library.id.clone());
                 }
             }
-            KeyCode::Enter => {
+            KeyCode::Enter | KeyCode::Char(' ') => {
                 if let Some(library) = self.libraries.get(self.cursor) {
                     if let Some(status) = folder_status(library) {
                         self.unavailable.insert(library.id.clone(), status);
@@ -217,7 +217,11 @@ impl Welcome {
                         Ok(()) => {
                             self.selected = Some(library.id.clone());
                             self.message.clear();
-                            return Action::Scan;
+                            return Action::Scan(if key == KeyCode::Enter {
+                                tagwise_app::ScanMode::Open
+                            } else {
+                                tagwise_app::ScanMode::Scan
+                            });
                         }
                         Err(error) => self.message = format!("Could not select library: {error}"),
                     }
@@ -244,7 +248,7 @@ impl Welcome {
         } else if Some(&library.id) == self.selected.as_ref() {
             "Active library"
         } else {
-            "Enter to make active"
+            "Space or Enter to make active"
         };
         Text::from(vec![
             Line::raw(library.name.escape_debug().to_string()),
@@ -271,7 +275,7 @@ impl Welcome {
         } else if self.input_focused {
             "↑↓/Ctrl+N/P Suggestions  ·  Tab Complete  ·  Enter Scan  ·  Shift+Tab Browse  ·  Esc Cancel"
         } else {
-            "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  Enter Open  ·  H History  ·  a/Tab Add folder  ·  dd/Delete Remove  ·  Esc/q Quit"
+            "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  Space Select and rescan  ·  Enter Rescan and open  ·  H History  ·  a/Tab Add folder  ·  dd/Delete Remove  ·  Esc/q Quit"
         }
     }
 
