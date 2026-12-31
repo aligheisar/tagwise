@@ -190,7 +190,28 @@ struct Mappings {
 
 impl Producer for Instructions {
     fn metadata(&self) -> ProducerMetadata {
+        use tagwise_plugin_protocol::{ProducerChange, ProducerImpact};
         ProducerMetadata {
+            impact: Some(ProducerImpact {
+                uses: [
+                    "Relative file paths",
+                    "Tag fields selected from the library",
+                    "instruction and whole_directories arguments",
+                    "Configured AI provider and model",
+                ]
+                .map(str::to_owned)
+                .into(),
+                changes: vec![
+                    ProducerChange::new(
+                        "Update or clear the tag fields selected by the instruction",
+                    ),
+                    ProducerChange::new("Move or rename files"),
+                    ProducerChange::when_enabled(
+                        "Move or rename whole directories",
+                        "whole_directories",
+                    ),
+                ],
+            }),
             id: ID.into(),
             name: ID.into(),
             title: "AI Instructions".into(),

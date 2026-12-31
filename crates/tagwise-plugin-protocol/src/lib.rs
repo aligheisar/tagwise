@@ -90,6 +90,42 @@ pub struct ProducerMetadata {
     pub tags: Vec<String>,
     /// The optional value in each definition is its default.
     pub arguments: Vec<ProducerArgument>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impact: Option<ProducerImpact>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProducerImpact {
+    #[serde(default)]
+    pub uses: Vec<String>,
+    #[serde(default)]
+    pub changes: Vec<ProducerChange>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProducerChange {
+    pub description: String,
+    /// Name of a Boolean argument that must be true for this change to be possible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled_by: Option<String>,
+}
+
+impl ProducerChange {
+    pub fn new(description: impl Into<String>) -> Self {
+        Self {
+            description: description.into(),
+            enabled_by: None,
+        }
+    }
+
+    pub fn when_enabled(description: impl Into<String>, argument: impl Into<String>) -> Self {
+        Self {
+            description: description.into(),
+            enabled_by: Some(argument.into()),
+        }
+    }
 }
 
 impl ProducerMetadata {
@@ -111,6 +147,17 @@ impl ProducerMetadata {
             let mut default = definition.clone();
             default.required = false;
             validate_argument(&default)?;
+        }
+        for change in self.impact.iter().flat_map(|impact| &impact.changes) {
+            if let Some(name) = &change.enabled_by
+                && !self.arguments.iter().any(|argument| {
+                    argument.name == *name && matches!(argument.kind, ArgumentKind::Boolean)
+                })
+            {
+                return Err(Error::Metadata(format!(
+                    "change requires unknown Boolean argument {name:?}"
+                )));
+            }
         }
         Ok(())
     }

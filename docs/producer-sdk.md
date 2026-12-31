@@ -100,6 +100,39 @@ To run a registered producer against an existing synchronized library, use
 `tagwise run-producer PRODUCER_ID LIBRARY_ID BATCH_ID`. It uses the saved
 arguments and stores a pending batch for review.
 
+## Producer inspector
+
+Declare the inputs your producer consults and the changes it may propose. Use
+specific names such as `artist tag`, `relative file path`, and argument names.
+Describe tag updates, file renames, and directory moves as distinct changes.
+
+With the current SDK source, set `ProducerMetadata::impact` to a
+`ProducerImpact`. Use `ProducerChange::when_enabled(description, argument)`
+for a change gated by a Boolean argument. The picker shows the condition and
+the configured-step inspector shows its status using the current argument
+value or default.
+
+The custom-producer form writes these declarations to
+`tagwise-inspector.json` next to `Cargo.toml`. You can edit that file for any
+installed producer project that supplies its metadata without `impact`,
+including projects using the published SDK. For example:
+
+```json
+{
+  "uses": ["artist tag", "relative file path", "move_files argument"],
+  "changes": [
+    {"description": "Update the artist tag"},
+    {"description": "Move files into artist folders", "enabled_by": "move_files"}
+  ]
+}
+```
+
+Refresh the producer catalog after editing the file. Tagwise shows the latest
+successful run's validated proposal counts for the active library across TUI
+sessions. The configured-step inspector prefers the result for that exact step when it
+has run in the current session, including pipelines with repeated producers.
+For older batches, Tagwise can recover counts from saved proposals.
+
 ## Snapshots and proposals
 
 Metadata declares a producer ID, name, title, description, release version,

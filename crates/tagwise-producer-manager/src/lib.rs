@@ -14,6 +14,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use rusqlite::Connection;
+pub use tagwise_core::ProposalSummary;
 use tagwise_core::{BatchStatus, OperationBatch};
 use tagwise_operations::ProposalPreflight;
 use tagwise_plugin_protocol::{
@@ -58,6 +59,8 @@ pub struct ProducerRun {
     pub diagnostics: Vec<Diagnostic>,
     pub stderr: String,
     pub evidence: Vec<tagwise_core::ProposalEvidence>,
+    /// Validated proposals from each producer, in execution order.
+    pub summaries: Vec<ProposalSummary>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -367,6 +370,7 @@ impl ProducerRunner {
             })
             .collect();
         Ok(ProducerRun {
+            summaries: vec![ProposalSummary::from_operations(&batch.operations)],
             batch,
             evidence,
             diagnostics: output.diagnostics,

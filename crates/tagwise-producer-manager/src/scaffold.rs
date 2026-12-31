@@ -5,6 +5,8 @@ use tagwise_plugin_protocol::ProducerMetadata;
 
 use crate::ProducerManager;
 
+pub(crate) const INSPECTOR_FILE: &str = "tagwise-inspector.json";
+
 impl ProducerManager {
     /// Create a standalone SDK project in the user plugin directory.
     pub fn create_project(
@@ -58,7 +60,7 @@ impl ProducerManager {
         fs::write(
             staging.path().join("Cargo.toml"),
             format!(
-                "[package]\nname = {name:?}\nversion = {:?}\nedition = \"2024\"\n\n[workspace]\n\n[dependencies]\ntagwise-sdk = {sdk_dependency}\n",
+                "[package]\nname = {name:?}\nversion = {:?}\nedition = \"2024\"\n\n[workspace]\n\n[dependencies]\ntagwise-sdk = {sdk_dependency}\nserde_json = \"1\"\n",
                 metadata.version,
             ),
         )?;
@@ -69,15 +71,16 @@ struct CustomProducer;
 
 impl Producer for CustomProducer {{
     fn metadata(&self) -> ProducerMetadata {{
-        ProducerMetadata {{
-            id: {:?}.into(),
-            name: {:?}.into(),
-            title: {:?}.into(),
-            description: {:?}.into(),
-            version: env!("CARGO_PKG_VERSION").into(),
-            tags: {:?}.iter().map(|tag: &&str| (*tag).into()).collect(),
-            arguments: vec![],
-        }}
+        serde_json::from_value(serde_json::json!({{
+            "id": {:?},
+            "name": {:?},
+            "title": {:?},
+            "description": {:?},
+            "version": env!("CARGO_PKG_VERSION"),
+            "tags": {:?},
+            "arguments": [],
+        }}))
+        .expect("valid producer metadata")
     }}
 
     fn run(&self, _library: LibrarySnapshot, _arguments: Arguments) -> Result<ProducerOutput, String> {{
@@ -93,6 +96,10 @@ fn main() -> Result<(), tagwise_sdk::Error> {{
             metadata.id, name, metadata.title, metadata.description, metadata.tags
         );
         fs::write(staging.path().join("src/main.rs"), source)?;
+        fs::write(
+            staging.path().join(INSPECTOR_FILE),
+            serde_json::to_vec_pretty(metadata.impact.as_ref().unwrap_or(&Default::default()))?,
+        )?;
         super::registry::checked(
             Command::new(&self.cargo)
                 .current_dir(staging.path())

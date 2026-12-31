@@ -5,8 +5,8 @@ use std::{
 
 use tagwise_sdk::{
     ArgumentKind, ArgumentValue, Arguments, Diagnostic, FileSnapshot, LibrarySnapshot,
-    OperationKind, PlacementNotice, Producer, ProducerArgument, ProducerMetadata, ProducerOutput,
-    Proposal, ProposalTarget, Severity, Tags,
+    OperationKind, PlacementNotice, Producer, ProducerArgument, ProducerChange, ProducerImpact,
+    ProducerMetadata, ProducerOutput, Proposal, ProposalTarget, Severity, Tags,
 };
 
 const REMIX_SUFFIX: &str = " (Remix)";
@@ -110,7 +110,66 @@ impl Producer for Builtin {
         } else {
             vec![]
         };
+        let (uses, changes): (&[_], &[_]) = match self {
+            SplitArtistTags => (
+                &[
+                    "artist tag",
+                    "album_artist tag",
+                    "file extension",
+                    "separators argument",
+                ],
+                &["Split artist and album_artist tags"],
+            ),
+            CombineArtistTags => (
+                &[
+                    "artist tag",
+                    "album_artist tag",
+                    "file extension",
+                    "separator argument",
+                ],
+                &["Combine artist and album_artist tags"],
+            ),
+            SetAlbumArtist => (
+                &["artist tag", "album_artist tag", "separators argument"],
+                &["Set the album_artist tag from the first artist"],
+            ),
+            RemixTag => (&["title tag"], &["Append (Remix) to the title tag"]),
+            RemoveRemixTag => (
+                &["title tag"],
+                &["Remove a trailing (Remix) from the title tag"],
+            ),
+            Renamer => (
+                &["title tag", "relative file path"],
+                &["Rename files from the title tag"],
+            ),
+            OrganizeByArtist => (
+                &[
+                    "artist tag",
+                    "album_artist tag",
+                    "album tag",
+                    "release_type tag",
+                    "relative file paths",
+                    "skip_single_track_albums argument",
+                    "remove_empty_source_folders argument",
+                ],
+                &["Move files into artist and album folders"],
+            ),
+        };
+        let mut changes: Vec<_> = changes
+            .iter()
+            .map(|&description| ProducerChange::new(description))
+            .collect();
+        if matches!(self, OrganizeByArtist) {
+            changes.push(ProducerChange::when_enabled(
+                "Remove empty source folders after moving files",
+                "remove_empty_source_folders",
+            ));
+        }
         ProducerMetadata {
+            impact: Some(ProducerImpact {
+                uses: uses.iter().map(|&field| field.into()).collect(),
+                changes,
+            }),
             id: name.into(),
             name: name.into(),
             title: title.into(),

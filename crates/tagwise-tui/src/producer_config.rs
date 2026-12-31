@@ -78,7 +78,7 @@ impl Config {
         } else if self.editing() {
             "Enter Set value  ·  Ctrl+Backspace/Ctrl+W Delete word  ·  Delete Clear text  ·  Esc Cancel edit"
         } else {
-            "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  Enter/Space Edit  ·  ←/→ Cycle  ·  d Reset  ·  u/R Undo/redo  ·  Esc Back"
+            "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  Enter/Space Edit  ·  ←/→ Cycle  ·  d Reset  ·  u/R Undo/redo  ·  PgUp/PgDn Scroll details  ·  Esc Back"
         }
     }
 
