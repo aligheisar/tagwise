@@ -17,6 +17,8 @@ use crate::{
     ProducerStep, Template, TemplateStep, logging::timed, new_id, timestamp,
 };
 
+pub type OrderedProducers = (ProducerCatalog, Vec<String>);
+
 #[derive(Default)]
 pub struct ProducerCatalog(Registry);
 
@@ -70,6 +72,16 @@ impl App {
                 let conn = database::open(database)?;
                 Ok(ProducerCatalog(manager.refresh_with_bundled(&conn)))
             })
+    }
+
+    pub fn start_ordered_producer_discovery(
+        &self,
+    ) -> std::io::Result<JoinHandle<Result<OrderedProducers>>> {
+        self.start_background("tagwise-producers", |app| {
+            let catalog = ProducerCatalog(app.manager.refresh_with_bundled(&app.conn));
+            let ids = app.ordered_producer_ids(&catalog)?;
+            Ok((catalog, ids))
+        })
     }
 
     pub fn start_create_producer(

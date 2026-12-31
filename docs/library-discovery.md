@@ -27,25 +27,34 @@ missing files from an incomplete scan.
 `synchronize` discovers a registered library and stores snapshots, file
 attributes, and SHA-256 content hashes in one SQLite transaction. Existing file
 IDs and history survive refreshes and missing files; reappearing paths keep their
-IDs. A discovery or metadata error aborts the entire transaction and emits an
-`Error` event. `Discovered` and `Reading` events describe progress; `Finished`
-means the transaction committed and reports refreshed, unchanged, and newly
-missing counts. An event callback should be quick and must not re-enter the
+IDs. When a discovered file cannot be opened or its metadata cannot be read,
+the scan records its error and continues. Failed files appear in the Library
+Overview, are excluded from producer inputs, and are retried on the next scan.
+Discovery errors that make the inventory incomplete abort the transaction and
+emit an `Error` event. `Discovered` and `Reading` events describe progress.
+`Finished` means the transaction committed and reports refreshed, unchanged,
+newly missing, and failed counts. An event callback should be quick and must not re-enter the
 same database connection. A panic or process interruption before commit rolls
 back the transaction. SQLite migration 3 adds hashes; older indexed rows gain
 hashes and snapshots when next synchronized.
 
-A scan reuses indexed metadata when the file size and nanosecond modification
-time match and the index has a current content hash. A change that preserves
-both attributes can go undetected. The scanner hashes changed and newly
-discovered files before and after reading metadata and aborts if the hashes
-differ. The operation engine performs its own immediate conflict checks.
-Concurrent directory
-or symlink changes may still race traversal; callers should rescan if the
-library is being modified concurrently.
+The application uses `synchronize_library` to index tags and embedded artwork
+counts. The audio files retain the artwork payloads. The index records file
+size, modification time, and a precise filesystem identity when available.
+A proposal for a file with a deferred digest verifies that identity before
+and after hashing, then caches the SHA-256 digest. The operation engine verifies
+the digest before applying an edit. On filesystems without a precise identity,
+the scan hashes the file eagerly. SQLite migration 22 removes artwork payloads
+from redundant snapshots and reclaims space in large databases.
 
-`indexed_files` returns typed snapshots for a single active library, including
-missing files. Entries without snapshots, such as those created by the older
+Unchanged paths reuse cached tags. The compact scan can retain a track's ID
+after a same-filesystem rename when it can match a unique file identity.
+Eager scans can also match files by unique full content hash. Concurrent
+directory or symlink changes may still race traversal.
+
+`indexed_files` returns indexed tags for a single active library, including
+missing files. `indexed_file_summaries` also returns the cached artwork count.
+Entries without snapshots, such as those created by the older
 `record_file` API, are omitted until synchronized. Paths and modification times
 must fit the domain's UTF-8 and signed nanosecond representation. Metadata
 coverage and unsupported formats are described in [metadata.md](metadata.md).
@@ -71,9 +80,9 @@ after the Unix epoch, and at least one supported audio candidate.
 To index and reopen a real library with the end-to-end test:
 
 ```sh
-TAGWISE_E2E_LIBRARY=/path/to/music cargo test -p tagwise-database --test synchronization_e2e real_library_synchronization -- --ignored --nocapture
+TAGWISE_E2E_LIBRARY=/path/to/music cargo test --release -p tagwise-database --test synchronization_e2e real_library_synchronization -- --ignored --nocapture
 ```
 
-This test only reads the library and stores its index in a temporary directory.
-It fails if any discovered candidate cannot be parsed; no partial index is
-committed.
+This test reads the library and stores its index in a temporary directory.
+It reports the initial scan time, rescan time, final index size, and the number
+of files whose metadata was indexed successfully.

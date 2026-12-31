@@ -2,7 +2,7 @@ pub(crate) mod markdown;
 mod question;
 
 use crate::{
-    components::{Autocomplete, Edit, InputKind, TextInput},
+    components::{Autocomplete, Edit, InputKind, TextInput, draw_panel},
     theme::Theme,
 };
 use anyhow::Result;
@@ -444,6 +444,10 @@ impl Panel {
         true
     }
 
+    pub fn scroll_half_page(&self, down: bool) {
+        self.scroll_history(!down, (self.page.get() / 2).max(1));
+    }
+
     fn scroll_history(&self, up: bool, rows: usize) {
         let scroll = self.scroll.get();
         self.scroll.set(if up {
@@ -455,9 +459,7 @@ impl Panel {
 
     pub fn draw(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
         self.area.set(area);
-        let block = theme.panel(" Assistant ");
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
+        let inner = draw_panel(frame, area, theme.panel(" Assistant "));
 
         let composing = self.focused && !self.running();
         let matches = if composing {
@@ -556,14 +558,8 @@ impl Panel {
             );
         }
         if composing {
-            let input = self.prompt.spans(theme);
-            let cursor_end = 2 + input[0].width() + input[1].width();
-            let line = Line::from(
-                [Span::styled("> ", theme.accent)]
-                    .into_iter()
-                    .chain(input)
-                    .collect::<Vec<_>>(),
-            );
+            let line = self.prompt.line(Span::styled("> ", theme.accent), theme);
+            let cursor_end = line.spans.iter().take(3).map(Span::width).sum::<usize>();
             let offset = cursor_end.saturating_sub(usize::from(composer.width));
             frame.render_widget(
                 Paragraph::new(line).scroll((0, offset.min(u16::MAX as usize) as u16)),

@@ -248,7 +248,7 @@ fn discovers_a_custom_project_and_shows_its_manifest_error() {
     run_terminal_steps(
         data.path(),
         None,
-        &[("\x1b[?25l", b"\x1b[Zp"), ("Cargo.toml:1", b"q")],
+        &[("\x1b[?25l", b"\x1b[Z4"), ("Cargo.toml:1", b"q")],
     );
 }
 
@@ -370,6 +370,36 @@ fn opens_indexed_library_browses_files_and_returns_to_picker() {
 }
 
 #[test]
+fn space_selects_and_scans_without_opening_overview() {
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path().join("Music");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(
+        root.join("scanned.mp3"),
+        include_bytes!("../../tagwise-metadata/tests/fixtures/silence.mp3"),
+    )
+    .unwrap();
+    let mut conn = tagwise_database::open(data.path().join("tagwise.sqlite3")).unwrap();
+    tagwise_database::LibraryService::new(&mut conn)
+        .register("music", "Music", &root, "2026-01-01")
+        .unwrap();
+    drop(conn);
+
+    let output = run_terminal_steps(
+        data.path(),
+        None,
+        &[("Library selection", b" "), ("Scan complete", b"q")],
+    );
+    let screen = String::from_utf8_lossy(&output);
+    assert!(!screen.contains("Library overview"), "{screen}");
+    assert_eq!(selected_name(data.path()), "Music");
+    let conn = tagwise_database::open(data.path().join("tagwise.sqlite3")).unwrap();
+    let files = tagwise_database::indexed_files(&conn, "music").unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, "scanned.mp3");
+}
+
+#[test]
 fn scans_audio_and_refreshes_the_overview() {
     let data = tempfile::tempdir().unwrap();
     let root = data.path().join("Music");
@@ -379,12 +409,15 @@ fn scans_audio_and_refreshes_the_overview() {
         include_bytes!("../../tagwise-metadata/tests/fixtures/silence.mp3"),
     )
     .unwrap();
+    std::fs::write(root.join("broken.mp3"), b"not audio").unwrap();
     let output = run_terminal_steps(
         data.path(),
         Some(&root),
-        &[("complete", b"\r"), ("scanned.mp3", b"q")],
+        &[("Library selection", b"\r"), ("Scan error:", b"q")],
     );
     let screen = String::from_utf8_lossy(&output);
+    assert!(screen.contains("[failed]"), "{screen}");
+    assert!(screen.contains("scanned.mp3"), "{screen}");
     assert!(screen.contains("indexed"), "{screen}");
     let mut conn = tagwise_database::open(data.path().join("tagwise.sqlite3")).unwrap();
     let library = tagwise_database::LibraryService::new(&mut conn)
@@ -393,6 +426,58 @@ fn scans_audio_and_refreshes_the_overview() {
         .unwrap();
     let files = tagwise_database::indexed_files(&conn, &library.id).unwrap();
     assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, "scanned.mp3");
+    let overview = tagwise_database::overview_file_summaries(&conn, &library.id).unwrap();
+    let failed = overview
+        .iter()
+        .filter(|(file, _)| file.scan_error.is_some())
+        .collect::<Vec<_>>();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].0.path, "broken.mp3");
+}
+
+#[test]
+fn can_switch_screens_while_a_library_scan_is_running() {
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path().join("Music");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(
+        root.join("scanned.mp3"),
+        include_bytes!("../../tagwise-metadata/tests/fixtures/silence.mp3"),
+    )
+    .unwrap();
+    let db = data.path().join("tagwise.sqlite3");
+    let mut conn = tagwise_database::open(&db).unwrap();
+    let mut service = tagwise_database::LibraryService::new(&mut conn);
+    service
+        .register("music", "Music", &root, "2026-01-01")
+        .unwrap();
+    service.select("music").unwrap();
+
+    // Keep the scan worker waiting for the write lock while navigating.
+    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let unlock = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(2));
+        conn.execute_batch("COMMIT").unwrap();
+    });
+    let output = run_terminal_steps(
+        data.path(),
+        None,
+        &[
+            ("Library selection", b"2"),
+            ("No indexed files yet", b"pHvs"),
+            ("Cancel scan", b"4"),
+            ("Scan complete", b"q"),
+        ],
+    );
+    let screen = String::from_utf8_lossy(&output);
+    assert!(
+        screen.find("Press a to add a producer").unwrap() < screen.find("Scan complete").unwrap(),
+        "{screen}",
+    );
+    unlock.join().unwrap();
+    let conn = tagwise_database::open(&db).unwrap();
+    let files = tagwise_database::indexed_files(&conn, "music").unwrap();
     assert_eq!(files[0].path, "scanned.mp3");
 }
 
@@ -430,11 +515,19 @@ fn adds_duplicate_producer_steps_from_an_empty_selection() {
         "Alpha Producer",
         serde_json::json!([]),
     );
+    let source = data.path().join("plugins/alpha/src/main.rs");
+    let program = std::fs::read_to_string(&source).unwrap().replace(
+        "fn main() {",
+        "fn main() { std::thread::sleep(std::time::Duration::from_secs(1));",
+    );
+    std::fs::write(source, program).unwrap();
     let output = run_terminal_steps(
         data.path(),
         None,
         &[
-            ("\x1b[?25l", b"\x1b[Zp"),
+            ("\x1b[?25l", b"\x1b[Z4"),
+            ("Discovering producers", b"1"),
+            ("Producer work in progress", b"4"),
             ("Press a to add a producer", b"a"),
             ("Alpha Producer", b"\r"),
             ("1. Alpha Producer", b"a"),
@@ -447,6 +540,31 @@ fn adds_duplicate_producer_steps_from_an_empty_selection() {
     let screen = String::from_utf8_lossy(&output);
     assert!(screen.contains("2. Alpha Producer"));
     assert!(!screen.contains("Producer configuration"));
+}
+
+#[test]
+fn switches_from_tag_summary_to_producers_and_edits_steps() {
+    let data = tempfile::tempdir().unwrap();
+    let library = data.path().join("music");
+    std::fs::create_dir(&library).unwrap();
+    for (id, title) in [("alpha", "Alpha Producer"), ("beta", "Beta Producer")] {
+        producer_project(data.path(), id, title, serde_json::json!([]));
+    }
+    run_from_overview(
+        data.path(),
+        &library,
+        &[
+            ("overview", b"3"),
+            ("Space Select", b"4"),
+            ("Press a to add a producer", b"a"),
+            ("Alpha Producer", b"\r"),
+            ("1. Alpha Producer", b"ccG\r"),
+            ("1. Beta Producer", b"u"),
+            ("Alpha", b"R"),
+            ("Beta", b"dd"),
+            ("Press a to add a producer", b"q"),
+        ],
+    );
 }
 
 fn producer_project(data: &std::path::Path, id: &str, title: &str, arguments: serde_json::Value) {
@@ -492,15 +610,14 @@ fn keeps_confirmed_arguments_when_reopening_a_step() {
         data.path(),
         None,
         &[
-            ("\x1b[?25l", b"\x1b[Zp"),
+            ("\x1b[?25l", b"\x1b[Z4"),
             ("Press a to add a producer", b"a"),
             ("test-category", b"\x1b[6~\x1b[6~\x1b[6~\x1b[6~"),
             ("[default]", b"\r j\r9\r"),
             ("constraints", b"\x7f3\rj j\rMix\r"),
-            ("Undo/redo", b"\r"),
-            ("▏", b"extraq"),
+            ("x▏", b"\rextraq"),
             ("q▏", b"\x1b"),
-            ("Undo/redo", b"\x1b"),
+            ("Reset", b"\x1b"),
             ("1. Typed Producer", b"\r"),
             ("Mix", b"q"),
         ],
@@ -525,13 +642,12 @@ fn redirects_runs_to_missing_required_arguments() {
         data.path(),
         &library,
         &[
-            ("overview", b"p"),
+            ("overview", b"4"),
             ("Press a to add a producer", b"a"),
             ("Required Argument Producer", b"\r"),
             ("artist*", b"\x1b"),
             ("[Missing args]", b"x"),
-            ("Required argument", b"\rExample Artist\r"),
-            ("Undo/redo", b"\x1b"),
+            ("Required argument", b"\rExample Artist\r\x1b"),
             ("selection", b"q"),
         ],
     );
@@ -575,7 +691,10 @@ use std::io::Read;
 fn main() {{
     let mut request = String::new();
     std::io::stdin().read_to_string(&mut request).unwrap();
-    if request.contains("\"describe\"") {{ describe(); }} else {{ println!("{{}}", {:?}); }}
+    if request.contains("\"describe\"") {{ describe(); }} else {{
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        println!("{{}}", {:?});
+    }}
 }}
 "#,
         response.to_string()
@@ -586,10 +705,12 @@ fn main() {{
         data.path(),
         &root,
         &[
-            ("\x1b[?25l", b"\rp"),
+            ("\x1b[?25l", b"4"),
             ("Press a to add a producer", b"a"),
             ("Reviewer", b"\r"),
             ("1. Reviewer", b"x"),
+            ("Generating proposals", b"6"),
+            ("Proposal run finished", b"5"),
             ("Pending", b"-"),
             ("▸", b"+"),
             ("Pending", b"j"),
@@ -620,7 +741,7 @@ fn main() {{
         data.path(),
         &root,
         &[
-            ("\x1b[?25l", b"\rvv"),
+            ("\x1b[?25l", b"5v"),
             ("Rejected", b"j"),
             ("second.mp3", b"e"),
             ("Destination", b"q"),
@@ -645,7 +766,7 @@ fn main() {{
             data.path(),
             &root,
             &[
-                ("\x1b[?25l", b"\rp"),
+                ("\x1b[?25l", b"4"),
                 ("Press a to add a producer", b"a"),
                 ("Reviewer", b"\r"),
                 ("1. Reviewer", b"x"),
@@ -740,7 +861,7 @@ fn confirms_and_applies_only_accepted_operations_and_reports_conflict() {
         data.path(),
         &root,
         &[
-            ("\x1b[?25l", b"\rv\r"),
+            ("\x1b[?25l", b"5\r"),
             ("Confirm apply", b"n?"),
             ("Keyboard shortcuts", b"?v"),
             ("Rejected", b"q"),
@@ -758,10 +879,10 @@ fn confirms_and_applies_only_accepted_operations_and_reports_conflict() {
         data.path(),
         &root,
         &[
-            ("\x1b[?25l", b"\rv\r"),
+            ("\x1b[?25l", b"5\r"),
             ("Confirm apply", b"\r"),
             ("Scan complete", b"\r"),
-            ("Folder:", b"H\rj"),
+            ("Folder:", b"6\rj"),
             ("exists", b"q"),
         ],
     );
@@ -859,7 +980,7 @@ fn browses_history_and_rolls_back_one_operation_then_the_batch() {
         data.path(),
         &root,
         &[
-            ("\x1b[?25l", b"\rH\ru"),
+            ("\x1b[?25l", b"6\ru"),
             ("Confirm rollback", b"y"),
             ("new-first.mp3", b"q"),
         ],
@@ -871,7 +992,7 @@ fn browses_history_and_rolls_back_one_operation_then_the_batch() {
         data.path(),
         &root,
         &[
-            ("\x1b[?25l", b"\rHj\rU"),
+            ("\x1b[?25l", b"6j\rU"),
             ("Confirm rollback", b"y"),
             ("new-second.mp3", b"q"),
         ],
@@ -949,22 +1070,22 @@ fn saves_and_reloads_producer_templates_across_sessions() {
         data.path(),
         None,
         &[
-            ("\x1b[?25l", b"\x1b[Zp"),
+            ("\x1b[?25l", b"\x1b[Z4"),
             ("Press a to add a producer", b"t"),
             ("Normalize artist tags", b"\r"),
-            ("s Save template", b"s"),
+            ("Run steps", b"s"),
             ("Template name:", b"My workflow\r"),
-            ("s Save template", b"q"),
+            ("Run steps", b"q"),
         ],
     );
     run_terminal_steps(
         data.path(),
         None,
         &[
-            ("\x1b[?25l", b"\x1b[Zp"),
+            ("\x1b[?25l", b"\x1b[Z4"),
             ("Press a to add a producer", b"t"),
             ("My workflow", b"G\r"),
-            ("s Save template", b"u"),
+            ("Run steps", b"u"),
             ("Press a to add a producer", b"q"),
         ],
     );
@@ -985,7 +1106,7 @@ fn renames_and_deletes_custom_producer_templates() {
         data.path(),
         None,
         &[
-            ("\x1b[?25l", b"\x1b[Zp"),
+            ("\x1b[?25l", b"\x1b[Z4"),
             ("Press a to add a producer", b"t"),
             ("My workflow", b"Gr"),
             ("Template name:", b"\x1b[3~Renamed workflow\r"),
@@ -1008,7 +1129,7 @@ fn renames_and_deletes_custom_producer_templates() {
         data.path(),
         None,
         &[
-            ("\x1b[?25l", b"\x1b[Zp"),
+            ("\x1b[?25l", b"\x1b[Z4"),
             ("Press a to add a producer", b"t"),
             ("Renamed workflow", b"Gdd"),
             ("Delete template \"Renamed workflow\"?", b"n"),

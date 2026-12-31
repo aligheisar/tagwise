@@ -19,6 +19,7 @@ fn operation(id: &str) -> Operation {
             size: 2,
             modified_unix_nanos: 1,
             content_hash: None,
+            scan_stamp: None,
         },
         review: ReviewStatus::Accepted,
         execution: ExecutionStatus::Pending,
@@ -184,7 +185,7 @@ fn version_three_migrates_with_applying_batch_guard() {
     let version: i64 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 20);
+    assert_eq!(version, 22);
     conn.execute("INSERT INTO libraries(id,name,root_path,created_at) VALUES ('lib','Library','/music','now')", []).unwrap();
     conn.execute("INSERT INTO operation_batches(id,library_id,state,created_at) VALUES ('a','lib','applying','now')", []).unwrap();
     assert!(conn.execute("INSERT INTO operation_batches(id,library_id,state,created_at) VALUES ('b','lib','applying','now')", []).is_err());

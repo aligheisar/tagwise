@@ -155,7 +155,7 @@ from the configured plugin directories. The standalone projects under
 
 | Producer ID | Categories | Behavior and arguments |
 | --- | --- | --- |
-| `split-artist-tags` | metadata, artist | Splits artist and album artist on commas in FLAC, M4A, and MP4, preserving order and duplicates. MP3 also splits on semicolons and sorts and deduplicates the result. All formats trim values and discard empty parts. |
+| `split-artist-tags` | metadata, artist | Splits artist and album artist using the optional `separators` selection (comma, semicolon, ampersand, or slash). Defaults to commas and semicolons in all supported formats. MP3 sorts and deduplicates split values. All formats trim values and discard empty parts. |
 | `combine-artist-tags` | metadata, artist | Joins multiple artist or album artist values in FLAC, MP3, M4A, and MP4. The string argument `separator` defaults to comma followed by a space. An empty string joins directly. |
 | `set-album-artist` | metadata, artist | Sets `album_artist` to the first artist segment. The `separators` picker defaults to comma and semicolon and also offers ampersand and slash. |
 | `remove-remix-tag` | metadata, title | Trims the first title value and removes one exact trailing ` (Remix)` when the remaining title is nonempty. |

@@ -12,7 +12,7 @@ use std::path::Path;
 use rusqlite::Connection;
 use tagwise_core::IndexedFile;
 use tagwise_database::{
-    LibraryService, RegisteredLibrary, Result, SyncEvent, indexed_file_summaries,
+    LibraryService, RegisteredLibrary, Result, SyncEvent, overview_file_summaries,
 };
 
 use crate::App;
@@ -25,7 +25,7 @@ pub struct LibraryIndex {
 
 impl LibraryIndex {
     fn load(conn: &Connection, library: RegisteredLibrary) -> Self {
-        let (files, error) = match indexed_file_summaries(conn, &library.id) {
+        let (files, error) = match overview_file_summaries(conn, &library.id) {
             Ok(files) => (files, None),
             Err(error) => (Vec::new(), Some(error.to_string())),
         };
@@ -39,8 +39,9 @@ impl LibraryIndex {
 
 pub struct ScanProgress {
     pub discovered: Option<usize>,
+    pub processed: usize,
     pub reading: Option<PathBuf>,
-    pub summary: Option<(usize, usize, usize)>,
+    pub summary: Option<(usize, usize, usize, usize)>,
 }
 
 impl App {
@@ -76,8 +77,9 @@ impl App {
 #[derive(Default)]
 struct Progress {
     discovered: Option<usize>,
+    processed: usize,
     reading: Option<PathBuf>,
-    summary: Option<(usize, usize, usize)>,
+    summary: Option<(usize, usize, usize, usize)>,
     preview: Option<LibraryIndex>,
 }
 
@@ -86,12 +88,17 @@ impl Progress {
         match event {
             SyncEvent::Discovered(count) => self.discovered = Some(count),
             SyncEvent::Reading(path) => self.reading = Some(path),
+            SyncEvent::Processed(count) => {
+                self.processed = count;
+                self.reading = None;
+            }
             SyncEvent::Finished {
                 indexed,
                 unchanged,
                 missing,
+                failed,
             } => {
-                self.summary = Some((indexed, unchanged, missing));
+                self.summary = Some((indexed, unchanged, missing, failed));
             }
             SyncEvent::Error(_) => {}
         }
@@ -148,7 +155,7 @@ impl Scan {
                         if mode != ScanMode::Load {
                             let concurrency = crate::settings::read_limit(
                                 "TAGWISE_FILESYSTEM_CONCURRENCY",
-                                8,
+                                64,
                                 256,
                             )
                             .map_err(|error| {
@@ -156,28 +163,16 @@ impl Scan {
                             })?;
                             tracing::info!(%library, concurrency, "scan started");
                             let event = |event| shared.lock().unwrap().record(event);
-                            let metadata = &tagwise_metadata::LoftyMetadata;
-                            if matches!(mode, ScanMode::Open | ScanMode::AfterApply) {
-                                let changed = tagwise_database::synchronize_if_stale(
-                                    &mut conn,
-                                    &library,
-                                    metadata,
-                                    concurrency,
-                                    cancelled,
-                                    event,
-                                )?;
-                                if has_preview && !changed {
-                                    return Ok(None);
-                                }
-                            } else {
-                                tagwise_database::synchronize_cancellable(
-                                    &mut conn,
-                                    &library,
-                                    metadata,
-                                    concurrency,
-                                    cancelled,
-                                    event,
-                                )?;
+                            let changed = tagwise_database::synchronize_library(
+                                &mut conn,
+                                &library,
+                                concurrency,
+                                matches!(mode, ScanMode::Open | ScanMode::AfterApply),
+                                cancelled,
+                                event,
+                            )?;
+                            if has_preview && !changed {
+                                return Ok(None);
                             }
                         }
                         if mode == ScanMode::Scan {
@@ -255,6 +250,13 @@ impl Scan {
         self.cancel.store(true, Ordering::Relaxed);
     }
 
+    pub fn cancel_and_wait(mut self) {
+        self.cancel();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+
     pub fn running(&self) -> bool {
         self.worker.is_some()
     }
@@ -270,6 +272,7 @@ impl Scan {
             .unwrap_or_else(|error| error.into_inner());
         ScanProgress {
             discovered: state.discovered,
+            processed: state.processed,
             reading: state.reading.clone(),
             summary: state.summary,
         }
@@ -399,8 +402,9 @@ mod tests {
             indexed: 2,
             unchanged: 1,
             missing: 1,
+            failed: 1,
         });
-        assert_eq!(progress.summary, Some((2, 1, 1)));
+        assert_eq!(progress.summary, Some((2, 1, 1, 1)));
     }
 
     #[cfg(unix)]

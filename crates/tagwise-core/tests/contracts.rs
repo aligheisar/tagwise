@@ -6,6 +6,7 @@ fn state() -> ExpectedFileState {
         size: 12,
         modified_unix_nanos: -1,
         content_hash: Some("sha256:abc".into()),
+        scan_stamp: None,
     }
 }
 fn operation(kind: OperationKind) -> Operation {
@@ -254,6 +255,7 @@ fn snapshots_and_producers_round_trip_and_validate() {
         library_id: "lib".into(),
         path: "a.mp3".into(),
         missing: false,
+        scan_error: None,
         state: state(),
         metadata: MetadataSnapshot {
             tags: BTreeMap::from([("artist".into(), vec!["one".into(), "two".into()])]),

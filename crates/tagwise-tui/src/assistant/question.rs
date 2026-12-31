@@ -1,14 +1,15 @@
 use crate::{
-    components::{Edit, InputKind, TextInput},
+    components::{self, Edit, InputKind, TextInput},
     list,
     theme::Theme,
 };
 use crossterm::event::KeyCode;
 use ratatui::{
     Frame,
-    layout::{Constraint, Flex, Layout},
-    text::{Line, Text},
-    widgets::{Clear, Paragraph, Wrap},
+    layout::{Constraint, Layout},
+    style::Style,
+    text::{Line, Span, Text},
+    widgets::{Paragraph, Wrap},
 };
 use std::cell::Cell;
 use tagwise_app::Question;
@@ -87,15 +88,16 @@ impl Dialog {
 
     pub fn draw(&self, frame: &mut Frame, theme: &Theme) {
         let area = frame.area();
-        let [column] = Layout::horizontal([Constraint::Length(76.min(area.width))])
-            .flex(Flex::Center)
-            .areas(area);
         let options = self.question.choices.len() + usize::from(self.question.allow_other);
-        let [area] = Layout::vertical([Constraint::Length((12 + options as u16).min(area.height))])
-            .flex(Flex::Center)
-            .areas(column);
-        let block = theme.panel(" Assistant question ");
-        let inner = block.inner(area);
+        let inner = components::modal::panel(
+            frame,
+            area,
+            76,
+            12 + options as u16,
+            " Assistant question ",
+            Style::default(),
+            theme,
+        );
         let option_rows = if self.input.is_some() {
             1
         } else {
@@ -107,18 +109,13 @@ impl Dialog {
             Constraint::Length(1),
         ])
         .areas(inner);
-        frame.render_widget(Clear, area);
-        frame.render_widget(block, area);
         let text = Paragraph::new(Text::from(super::markdown::render(&self.text, theme)))
             .wrap(Wrap { trim: true });
-        let max_scroll = text
-            .line_count(prompt.width)
-            .saturating_sub(prompt.height.into());
         self.scroll
-            .set(usize::from(self.scroll.get()).min(max_scroll) as u16);
+            .set(components::clamp_scroll(&text, prompt, self.scroll.get()));
         frame.render_widget(text.scroll((self.scroll.get(), 0)), prompt);
         if let Some(input) = &self.input {
-            let line = crate::components::field_row(
+            let line = components::field_row(
                 "Answer",
                 Some(input.value()),
                 Some((false, input)),
@@ -132,15 +129,14 @@ impl Dialog {
             if self.question.allow_other {
                 labels.push("Other…");
             }
-            let lines = list::visible(&labels, self.cursor, controls.height.into())
-                .map(|(index, label)| {
-                    theme.list_row(
-                        0,
-                        index == self.cursor,
-                        [ratatui::text::Span::raw((*label).to_owned())],
-                    )
-                })
-                .collect::<Vec<_>>();
+            let lines = components::selectable_rows(
+                list::visible(&labels, self.cursor, controls.height.into()),
+                Some(self.cursor),
+                0,
+                theme,
+                |label| [Span::raw((*label).to_owned())],
+            )
+            .collect::<Vec<_>>();
             frame.render_widget(Paragraph::new(Text::from(lines)), controls);
         }
         frame.render_widget(

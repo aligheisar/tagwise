@@ -12,15 +12,15 @@ use tagwise_app::{
 
 pub enum Action {
     Stay,
-    Producers,
     History(String),
-    Scan,
+    Scan(tagwise_app::ScanMode),
     Quit,
 }
 
 pub struct Welcome {
     libraries: Vec<RegisteredLibrary>,
     selected: Option<String>,
+    pending_selection: bool,
     unavailable: HashMap<String, &'static str>,
     cursor: usize,
     input: TextInput,
@@ -45,6 +45,7 @@ impl Welcome {
         let mut screen = Self {
             libraries: Vec::new(),
             selected: None,
+            pending_selection: false,
             unavailable: HashMap::new(),
             cursor: 0,
             input: TextInput::new(String::new(), InputKind::Text),
@@ -167,7 +168,7 @@ impl Welcome {
                             self.autocomplete.reset();
                             self.suggestions.clear();
                             self.message.clear();
-                            return Action::Scan;
+                            return Action::Scan(tagwise_app::ScanMode::Scan);
                         }
                         Err(error) => self.message = format!("Could not open folder: {error}"),
                     }
@@ -187,7 +188,6 @@ impl Welcome {
         }
         match key {
             KeyCode::Esc | KeyCode::Char('q') => return Action::Quit,
-            KeyCode::Char('p') => return Action::Producers,
             KeyCode::Delete => {
                 if let Some(library) = self.libraries.get(self.cursor) {
                     self.removing = true;
@@ -205,27 +205,50 @@ impl Welcome {
                     return Action::History(library.id.clone());
                 }
             }
-            KeyCode::Enter => {
-                if let Some(library) = self.libraries.get(self.cursor) {
-                    if let Some(status) = folder_status(library) {
-                        self.unavailable.insert(library.id.clone(), status);
-                        self.message = format!("Library folder {status}. Press H for history.");
-                        return Action::Stay;
-                    }
-                    self.unavailable.remove(&library.id);
-                    match app.select_library(&library.id) {
-                        Ok(()) => {
-                            self.selected = Some(library.id.clone());
-                            self.message.clear();
-                            return Action::Scan;
-                        }
-                        Err(error) => self.message = format!("Could not select library: {error}"),
-                    }
-                }
-            }
+            KeyCode::Enter | KeyCode::Char(' ') => return self.select_highlighted(app, key, false),
             _ => {}
         }
         Action::Stay
+    }
+
+    pub fn select_highlighted(&mut self, app: &mut App, key: KeyCode, scanning: bool) -> Action {
+        let Some(library) = self.libraries.get(self.cursor) else {
+            return Action::Stay;
+        };
+        if let Some(status) = folder_status(library) {
+            self.unavailable.insert(library.id.clone(), status);
+            self.message = format!("Library folder {status}. Press H for history.");
+            return Action::Stay;
+        }
+        self.unavailable.remove(&library.id);
+        if scanning {
+            // The scan holds SQLite's write lock. Browse the selected library now
+            // and save the selection once that transaction is finished.
+            self.pending_selection |= self.selected.as_ref() != Some(&library.id);
+        } else if let Err(error) = app.select_library(&library.id) {
+            self.message = format!("Could not select library: {error}");
+            return Action::Stay;
+        }
+        self.selected = Some(library.id.clone());
+        self.message.clear();
+        Action::Scan(if key == KeyCode::Enter {
+            tagwise_app::ScanMode::Open
+        } else {
+            tagwise_app::ScanMode::Scan
+        })
+    }
+
+    pub fn selection_pending(&self) -> bool {
+        self.pending_selection
+    }
+
+    pub fn save_pending_selection(&mut self, app: &mut App) {
+        if std::mem::take(&mut self.pending_selection)
+            && let Some(id) = &self.selected
+            && let Err(error) = app.select_library(id)
+        {
+            self.message = format!("Could not save library selection: {error}");
+        }
     }
 
     pub fn active_library(&self) -> Option<&RegisteredLibrary> {
@@ -244,7 +267,7 @@ impl Welcome {
         } else if Some(&library.id) == self.selected.as_ref() {
             "Active library"
         } else {
-            "Enter to make active"
+            "Space or Enter to make active"
         };
         Text::from(vec![
             Line::raw(library.name.escape_debug().to_string()),
@@ -271,7 +294,7 @@ impl Welcome {
         } else if self.input_focused {
             "↑↓/Ctrl+N/P Suggestions  ·  Tab Complete  ·  Enter Scan  ·  Shift+Tab Browse  ·  Esc Cancel"
         } else {
-            "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  Enter Open  ·  H History  ·  a/Tab Add folder  ·  dd/Delete Remove  ·  Esc/q Quit"
+            "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  Space Select and rescan  ·  Enter Rescan and open  ·  H History  ·  a/Tab Add folder  ·  dd/Delete Remove  ·  Esc/q Quit"
         }
     }
 
@@ -340,29 +363,29 @@ impl Welcome {
             lines.push(crate::components::Status::Muted.line("No libraries registered", theme));
         } else {
             let count = usize::from(height).saturating_sub(lines.len()).max(1);
-            for (index, library) in crate::list::visible(&self.libraries, self.cursor, count) {
-                let active = if Some(&library.id) == self.selected.as_ref() {
-                    " [selected]"
-                } else {
-                    ""
-                };
-                lines.push(
-                    theme.list_row(
-                        0,
-                        index == self.cursor && !self.input_focused,
-                        [
-                            Span::raw(library.name.escape_debug().to_string()),
-                            Span::styled(active, theme.success),
-                            Span::styled(
-                                self.unavailable
-                                    .get(&library.id)
-                                    .map_or_else(String::new, |status| format!(" [{status}]")),
-                                theme.warning,
-                            ),
-                        ],
-                    ),
-                );
-            }
+            lines.extend(crate::components::selectable_rows(
+                crate::list::visible(&self.libraries, self.cursor, count),
+                (!self.input_focused).then_some(self.cursor),
+                0,
+                theme,
+                |library| {
+                    let active = if Some(&library.id) == self.selected.as_ref() {
+                        " [selected]"
+                    } else {
+                        ""
+                    };
+                    [
+                        Span::raw(library.name.escape_debug().to_string()),
+                        Span::styled(active, theme.success),
+                        Span::styled(
+                            self.unavailable
+                                .get(&library.id)
+                                .map_or_else(String::new, |status| format!(" [{status}]")),
+                            theme.warning,
+                        ),
+                    ]
+                },
+            ));
         }
         Text::from(lines)
     }

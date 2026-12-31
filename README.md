@@ -67,7 +67,7 @@ tag can also split values that originally contained a comma.
 ## Library picker
 
 Tagwise remembers the selected library across launches. Number keys
-`1`–`5` open Libraries, Overview, Review, History, and Producers.
+`1`–`6` open Libraries, Overview, Tag Summary, Producers, Review, and History.
 
 | Key | Action |
 | --- | --- |
@@ -96,7 +96,8 @@ producer. Producers with arguments open their configuration page. You can add th
 times and give each step its own arguments.
 
 Use `↑`/`↓` or `j`/`k` to browse steps, uppercase `J`/`K` to reorder them,
-`Enter` to reopen configuration, and `Delete` to remove a step. Use `r` to
+`Enter` to reopen configuration, `cc` to replace the selected step, and
+`dd` or `Delete` to remove a step. Use `r` to
 refresh discovery. In the picker, press `Delete` on a custom producer, then
 `Enter` to confirm removal or `Esc` to cancel.
 Press `Esc` or `b` to go back. Tagwise keeps the step list for the current session.
@@ -241,7 +242,7 @@ The [AI integration design](docs/ai-integration-design.md) describes the archite
 | `TAGWISE_DATA_DIR` | `${XDG_DATA_HOME:-~/.local/share}/tagwise` | Directory containing `tagwise.sqlite3` and the plugin build cache. |
 | `TAGWISE_CONFIG_DIR` | `${XDG_CONFIG_HOME:-~/.config}/tagwise` | Base configuration directory. |
 | `TAGWISE_PLUGIN_DIR` | `plugins` under the configuration directory | Custom Cargo producer projects. |
-| `TAGWISE_FILESYSTEM_CONCURRENCY` | `8` | Maximum concurrent metadata reads during scans (1–256). |
+| `TAGWISE_FILESYSTEM_CONCURRENCY` | `64` | Maximum concurrent metadata reads during scans (1–256). |
 | `TAGWISE_TAG_WRITE_CONCURRENCY` | `8` | Maximum parallel tag writes within a batch (1–256). |
 | `TAGWISE_TAG_WRITE_BATCH_SIZE` | `128` | Maximum number of tag writes per batch (1–4096). |
 
@@ -277,15 +278,16 @@ Timing records use `duration_ms` and cover library scans, directory discovery,
 indexing, producer discovery and execution, proposal validation, batch
 persistence, review loading, and applying changes.
 
-Interactive proposal generation uses indexed content hashes and checks file
-attributes and paths. Accepting a proposal verifies the file contents, and
-applying changes verifies them again. Directory proposals still capture a
+Interactive proposal generation captures SHA-256 for proposed files whose
+index deferred hashing. The proposal uses the file identity recorded at scan
+time. Accepting a proposal verifies the file contents, and applying changes
+verifies them again. Directory proposals still capture a
 complete tree baseline during generation.
 
 To time a fresh Rust index and an unchanged rescan against a real library,
 run the existing integration test with a temporary database:
 
 ```bash
-TAGWISE_E2E_LIBRARY=/path/to/music cargo test -p tagwise-database \
+TAGWISE_E2E_LIBRARY=/path/to/music cargo test --release -p tagwise-database \
   --test synchronization_e2e real_library_synchronization -- --ignored --nocapture
 ```

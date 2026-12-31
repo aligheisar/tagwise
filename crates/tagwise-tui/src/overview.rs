@@ -26,6 +26,7 @@ pub struct Overview {
     root: String,
     files: Vec<(IndexedFile, usize)>,
     missing: usize,
+    failed: usize,
     tree: Tree<usize>,
     rows: Vec<(usize, Row)>,
     filtered: RefCell<Option<FilteredRows>>,
@@ -44,6 +45,10 @@ impl Overview {
             error,
         } = index;
         let missing = files.iter().filter(|(file, _)| file.missing).count();
+        let failed = files
+            .iter()
+            .filter(|(file, _)| !file.missing && file.scan_error.is_some())
+            .count();
         let mut tree = Tree::default();
         for (index, (file, _)) in files.iter().enumerate() {
             tree.push(&file.path, index);
@@ -52,6 +57,7 @@ impl Overview {
             root: library.root.clone(),
             files,
             missing,
+            failed,
             tree,
             rows: Vec::new(),
             filtered: RefCell::new(None),
@@ -191,11 +197,20 @@ impl Overview {
     }
 
     fn matches(&self, query: &SearchQuery, row: &Row) -> bool {
-        let path = match row {
-            Row::Folder(path) => path,
-            Row::File(index) => &self.files[*index].0.path,
-        };
-        query.matches(&[path])
+        match row {
+            Row::Folder(path) => query.matches(&[path]),
+            Row::File(index) => {
+                let file = &self.files[*index].0;
+                let status = if file.missing {
+                    "missing"
+                } else if file.scan_error.is_some() {
+                    "failed"
+                } else {
+                    ""
+                };
+                query.matches(&[&file.path, status])
+            }
+        }
     }
 
     pub fn view(&self, height: u16, theme: &Theme) -> Text<'static> {
@@ -242,7 +257,7 @@ impl Overview {
             ),
             Line::from(vec![
                 Span::styled(
-                    format!("{} indexed", self.files.len() - self.missing),
+                    format!("{} indexed", self.files.len() - self.missing - self.failed),
                     theme.success,
                 ),
                 Span::styled("  ·  ", theme.muted),
@@ -252,6 +267,15 @@ impl Overview {
                         theme.muted
                     } else {
                         theme.warning
+                    },
+                ),
+                Span::styled("  ·  ", theme.muted),
+                Span::styled(
+                    format!("{} failed", self.failed),
+                    if self.failed == 0 {
+                        theme.muted
+                    } else {
+                        theme.danger
                     },
                 ),
             ]),
@@ -269,12 +293,12 @@ impl Overview {
         };
         for (index, (depth, row)) in visible {
             let content = match row {
-                Row::Folder(path) => vec![tree::folder_label(
+                Row::Folder(path) => tree::folder_label(
                     tree::name(path),
                     !filtering && self.collapsed.contains(path),
                     "/",
                     theme,
-                )],
+                ),
                 Row::File(index) => {
                     let (file, _) = &self.files[*index];
                     let mut spans = vec![Span::styled(
@@ -283,15 +307,18 @@ impl Overview {
                     )];
                     if file.missing {
                         spans.push(Span::styled(" [missing]", theme.warning));
+                    } else if file.scan_error.is_some() {
+                        spans.push(Span::styled(" [failed]", theme.danger));
                     }
                     spans
                 }
             };
-            let mut line = theme.list_row(*depth, !filtering && index == cursor, content);
-            if query.is_some_and(|query| self.matches(query, row)) {
-                line.style = line.style.patch(theme.search_match);
-            }
-            lines.push(line);
+            lines.push(theme.tree_row(
+                *depth,
+                !filtering && index == cursor,
+                query.is_some_and(|query| self.matches(query, row)),
+                content,
+            ));
         }
         Text::from(lines)
     }
@@ -324,17 +351,16 @@ impl Overview {
                 theme.muted,
             ),
         ];
-        for (key, values) in &file.metadata.tags {
-            if key.eq_ignore_ascii_case("lyrics") {
-                lines.push(Line::from(theme.key_label("Lyrics")));
-                lines.extend(Text::raw(crate::components::inspector_lyrics(values)).lines);
-                continue;
-            }
-            lines.push(Line::from_iter(theme.key_value(
-                key.escape_debug(),
-                values.join(", ").escape_debug().to_string(),
-            )));
+        if let Some(error) = &file.scan_error {
+            lines.push(Line::styled(
+                format!("Scan error: {}", error.escape_debug()),
+                theme.danger,
+            ));
         }
+        lines.extend(crate::components::inspector_tags(
+            &file.metadata.tags,
+            theme,
+        ));
         Text::from(lines)
     }
 }
@@ -386,10 +412,12 @@ mod tests {
             library_id: library.id,
             path: "track.mp3".into(),
             missing: false,
+            scan_error: None,
             state: tagwise_core::ExpectedFileState {
                 size: 12,
                 modified_unix_nanos: 0,
                 content_hash: None,
+                scan_stamp: None,
             },
             metadata: tagwise_core::MetadataSnapshot {
                 tags: [("artist".into(), vec!["Example".into()])].into(),

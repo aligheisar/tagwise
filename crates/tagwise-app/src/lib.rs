@@ -28,7 +28,7 @@ pub use library::{
     FolderState, LibraryIndex, Scan, ScanMode, ScanProgress, folder_completions, folder_state,
     folder_status, resolve_folder_input,
 };
-pub use producers::{ProducerCatalog, RunEstimate};
+pub use producers::{OrderedProducers, ProducerCatalog, RunEstimate};
 pub use review::{
     ApplyOutcome, BatchDetail, HistorySummary, ReviewBatch, ReviewDecision, ReviewLibrary,
     StagedReview, TagChange, has_accepted_operations, rollback_available,
@@ -139,6 +139,26 @@ impl App {
             ));
         }
         Ok(self.database.clone())
+    }
+
+    /// Run a background task with a separate connection to this workspace.
+    pub fn start_background<T: Send + 'static>(
+        &self,
+        name: &str,
+        task: impl FnOnce(&Self) -> Result<T> + Send + 'static,
+    ) -> std::io::Result<std::thread::JoinHandle<Result<T>>> {
+        let database = self.worker_database()?;
+        let manager = self.manager.clone();
+        std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                let conn = tagwise_database::open(&database)?;
+                task(&Self {
+                    conn,
+                    database,
+                    manager,
+                })
+            })
     }
 
     pub fn load_presentation_preferences<T: serde::de::DeserializeOwned>(

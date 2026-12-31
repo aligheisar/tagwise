@@ -1,8 +1,8 @@
 use ratatui::{
     Frame,
-    layout::{Constraint, Flex, Layout},
+    layout::{Constraint, Layout},
     text::{Line, Span},
-    widgets::{Clear, Paragraph, Wrap},
+    widgets::{Paragraph, Wrap},
 };
 
 use tagwise_app::Scan;
@@ -34,6 +34,10 @@ pub struct Workspace<'a> {
     pub help: Option<&'a mut u16>,
     pub search: Option<&'a Search>,
     pub last_find: Option<&'a SearchQuery>,
+    pub background_review: Option<&'a Review>,
+    pub background_apply: Option<&'a Apply>,
+    pub background_history: Option<&'a History>,
+    pub background_producers: Option<&'a Producers>,
 }
 
 impl Workspace<'_> {
@@ -64,8 +68,6 @@ impl Workspace<'_> {
             !screen.running() && !screen.confirming()
         } else if let Some(screen) = self.review {
             screen.searchable()
-        } else if self.scan.is_some_and(Scan::running) {
-            false
         } else if let Some(screen) = self.producers {
             screen.searchable()
         } else {
@@ -74,7 +76,17 @@ impl Workspace<'_> {
     }
 }
 
-pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
+const SCREEN_SHORTCUTS: [(&str, &str); 7] = [
+    ("1", "Libraries"),
+    ("2", "Overview"),
+    ("3", "Tag Summary"),
+    ("4", "Producers"),
+    ("5", "Review"),
+    ("6", "History"),
+    (",", "Settings"),
+];
+
+pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) -> u16 {
     let Workspace {
         theme,
         welcome,
@@ -90,6 +102,10 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         help,
         search,
         last_find,
+        background_review,
+        background_apply,
+        background_history,
+        background_producers,
     } = workspace;
     let area = frame.area();
     if let Some(chat) = review.and_then(Review::assistant_panel) {
@@ -129,14 +145,14 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         shortcuts
     } else if let Some(producers) = producers {
         if producers.loading() {
-            "Discovering producers…"
+            "Esc/b Back"
         } else if producers.editing() {
             producers.edit_shortcuts()
         } else {
-            "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  PgUp/PgDn Scroll details  ·  J/K Reorder  ·  a Add producer  ·  t Templates  ·  s Save template  ·  Enter Configure  ·  x Run steps  ·  X Run selected  ·  n Create custom  ·  dd/Delete Remove step  ·  u/R Undo/redo  ·  r Refresh  ·  Esc/b Back"
+            "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  PgUp/PgDn Scroll details  ·  J/K Reorder  ·  a Add producer  ·  cc Replace producer  ·  t Templates  ·  s Save template  ·  Enter Configure  ·  x Run steps  ·  X Run selected  ·  n Create custom  ·  dd/Delete Remove step  ·  u/R Undo/redo  ·  r Refresh  ·  Esc/b Back"
         }
     } else if overview.is_some() && scan.is_some_and(Scan::running) {
-        "↑↓ j/k Browse  ·  Home/gg and End/G First/last  ·  -/+ Collapse/expand  ·  PgUp/PgDn Scroll details  ·  Esc Cancel scan"
+        "↑↓ j/k Browse  ·  Home/gg and End/G First/last  ·  -/+ Collapse/expand  ·  PgUp/PgDn Scroll details  ·  Esc Cancel scan  ·  b Libraries"
     } else if overview.is_some() && scan.is_some() {
         "↑↓ j/k Browse  ·  Home/gg and End/G First/last  ·  -/+ Collapse/expand  ·  PgUp/PgDn Scroll details  ·  s Scan  ·  Esc Dismiss scan  ·  b Libraries"
     } else if overview.is_some() {
@@ -154,20 +170,67 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         } else {
             shortcuts
         };
-    let hints = footer_shortcuts
-        .split("  ·  ")
-        .filter(|hint| {
-            !matches!(
-                *hint,
-                "↑↓ j/k Move"
-                    | "↑↓ j/k Browse"
-                    | "Home/gg and End/G First/last"
-                    | "q Quit"
-                    | "Esc/q Quit"
-                    | "Ctrl+Backspace/Ctrl+W Delete word"
-                    | "Delete Clear text"
-            )
-        })
+    let background_status = [
+        scan.filter(|worker| worker.running() && worker.mode() != tagwise_app::ScanMode::Load)
+            .map(|_| "F6 Cancel scan"),
+        background_review.map(|screen| {
+            if screen.running() {
+                "5 Generating proposals…"
+            } else {
+                "5 Proposal run finished"
+            }
+        }),
+        background_apply.map(|screen| {
+            if screen.running() {
+                "F5 Applying…"
+            } else {
+                "F5 Apply result"
+            }
+        }),
+        background_history.map(|screen| {
+            if screen.running() {
+                "6 Rolling back…"
+            } else {
+                "6 Rollback result"
+            }
+        }),
+        background_producers
+            .filter(|screen| screen.loading())
+            .map(|_| "4 Producer work in progress…"),
+    ];
+    let hints = background_status
+        .into_iter()
+        .flatten()
+        .chain(
+            footer_shortcuts
+                .split("  ·  ")
+                .filter(|hint| {
+                    !matches!(
+                        *hint,
+                        "↑↓ j/k Move"
+                            | "↑↓ j/k Browse"
+                            | "Home/gg and End/G First/last"
+                            | "q Quit"
+                            | "Esc/q Quit"
+                            | "Ctrl+Backspace/Ctrl+W Delete word"
+                            | "Delete Clear text"
+                    )
+                })
+                .filter(|hint| {
+                    section != "Producers"
+                        || !matches!(
+                            *hint,
+                            "PgUp/PgDn Scroll details"
+                                | "J/K Reorder"
+                                | "cc Replace producer"
+                                | "s Save template"
+                                | "X Run selected"
+                                | "n Create custom"
+                                | "u/R Undo/redo"
+                                | "r Refresh"
+                        )
+                }),
+        )
         .collect::<Vec<_>>()
         .join("  ·  ");
     let help_hint = "? Help";
@@ -192,8 +255,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         header,
     );
     if status_lines > usize::from(footer.height) && footer.height > 0 {
-        let [hints_area, help_area] =
-            Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(footer);
+        let [hints_area, help_area] = components::split_footer(footer, 1);
         frame.render_widget(
             Paragraph::new(hints)
                 .style(theme.muted)
@@ -214,67 +276,22 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
     .areas(body);
 
     if rail_visible {
-        let nav = vec![
-            Line::styled(
-                " 1 Libraries",
-                if section == "Libraries" {
+        let nav: Vec<_> = SCREEN_SHORTCUTS
+            .into_iter()
+            .map(|(key, name)| {
+                let style = if name == section {
                     theme.accent
                 } else {
                     theme.muted
-                },
-            ),
-            Line::styled(
-                " 2 Overview",
-                if section == "Overview" {
-                    theme.accent
-                } else {
-                    theme.muted
-                },
-            ),
-            Line::styled(
-                " 3 Review",
-                if section == "Review" {
-                    theme.accent
-                } else {
-                    theme.muted
-                },
-            ),
-            Line::styled(
-                " 4 History",
-                if section == "History" {
-                    theme.accent
-                } else {
-                    theme.muted
-                },
-            ),
-            Line::styled(
-                " 5 Producers",
-                if section == "Producers" {
-                    theme.accent
-                } else {
-                    theme.muted
-                },
-            ),
-            Line::styled(
-                " 6 Tag Summary",
-                if section == "Tag Summary" {
-                    theme.accent
-                } else {
-                    theme.muted
-                },
-            ),
-            Line::styled(
-                " , Settings",
-                if settings.is_some() {
-                    theme.accent
-                } else {
-                    theme.muted
-                },
-            ),
-            Line::default(),
-            Line::styled(" Active library", theme.heading),
-            Line::raw(format!(" {active}")),
-        ];
+                };
+                Line::styled(format!(" {key} {name}"), style)
+            })
+            .chain([
+                Line::default(),
+                Line::styled(" Active library", theme.heading),
+                Line::raw(format!(" {active}")),
+            ])
+            .collect();
         frame.render_widget(
             Paragraph::new(nav)
                 .block(theme.panel(" Navigate "))
@@ -297,13 +314,13 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         Constraint::Length(activity_height.min(workspace.height.saturating_sub(1))),
     ])
     .areas(workspace);
+    let mut apply_height = None;
     if let Some(apply) = active_apply {
-        let panel = theme.panel(" Apply ");
-        let inner = panel.inner(activity);
-        frame.render_widget(panel, activity);
+        let inner = components::draw_panel(frame, activity, theme.panel(" Apply "));
         let meter_height = u16::from(apply.running() && activity.height >= 5);
         let [details, meter] =
             Layout::vertical([Constraint::Min(1), Constraint::Length(meter_height)]).areas(inner);
+        apply_height = Some(details.height);
         let mut text = apply.view(scan, theme);
         if let Some(query) = &live_query {
             text = query.filter_text(text, details.height, theme);
@@ -319,12 +336,20 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
             frame.render_widget(components::progress_meter(apply.ratio(), theme), meter);
         }
     } else if let Some(scan) = scan {
+        let inner = components::draw_panel(frame, activity, theme.panel(" Scan "));
+        let ratio = crate::scan::progress_ratio(scan).filter(|_| inner.height >= 3);
+        let [details, meter] = Layout::vertical([
+            Constraint::Min(1),
+            Constraint::Length(u16::from(ratio.is_some())),
+        ])
+        .areas(inner);
         frame.render_widget(
-            Paragraph::new(crate::scan::view(scan, theme))
-                .block(theme.panel(" Scan "))
-                .wrap(Wrap { trim: false }),
-            activity,
+            Paragraph::new(crate::scan::view(scan, theme)).wrap(Wrap { trim: false }),
+            details,
         );
+        if let Some(ratio) = ratio {
+            frame.render_widget(components::progress_meter(ratio, theme), meter);
+        }
     }
 
     let progress = history.and_then(History::progress_ratio);
@@ -362,12 +387,11 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
     } else {
         Layout::vertical([Constraint::Min(0), Constraint::Length(0)]).areas(workspace)
     };
-    let [content_area, meter] = Layout::vertical([
-        Constraint::Min(0),
-        Constraint::Length(u16::from(progress.is_some() && workspace.height >= 8)),
-    ])
-    .areas(block.inner(workspace));
-    frame.render_widget(block.style(theme.text), workspace);
+    let inner = components::draw_panel(frame, workspace, block.style(theme.text));
+    let [content_area, meter] = components::split_footer(
+        inner,
+        u16::from(progress.is_some() && workspace.height >= 8),
+    );
     let mut content_area = content_area;
     if settings.is_none()
         && history.is_none()
@@ -428,9 +452,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         }
         .min(height);
         if panel_height >= 4 {
-            let [list, panel] =
-                Layout::vertical([Constraint::Min(0), Constraint::Length(panel_height)])
-                    .areas(content_area);
+            let [list, panel] = components::split_footer(content_area, panel_height);
             chat.draw(frame, panel, theme);
             content_area = list;
         }
@@ -510,7 +532,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
             })
         })
         .or_else(|| {
-            producers.and_then(|screen| {
+            producers.filter(|_| settings.is_none()).and_then(|screen| {
                 screen.confirmation(theme).map(|text| {
                     let title = if screen.has_run_preview() {
                         " AI run preview "
@@ -529,28 +551,12 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
                 .map(|text| (" Remove library ", text))
         });
     if let Some((title, text)) = dialog {
-        let [overlay] = Layout::horizontal([Constraint::Length(64.min(area.width))])
-            .flex(Flex::Center)
-            .areas(area);
         let height = if producers.is_some_and(Producers::has_run_preview) {
             13
         } else {
             9
         };
-        let [overlay] = Layout::vertical([Constraint::Length(height.min(area.height))])
-            .flex(Flex::Center)
-            .areas(overlay);
-        let panel = theme.panel(title);
-        let [message, buttons] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)])
-            .areas(panel.inner(overlay));
-        frame.render_widget(Clear, overlay);
-        frame.buffer_mut().set_style(overlay, theme.background);
-        frame.render_widget(panel, overlay);
-        frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }), message);
-        frame.render_widget(
-            Paragraph::new(Line::styled("[y] OK    [n] No", theme.accent)).centered(),
-            buttons,
-        );
+        components::modal::confirmation(frame, title, text, height, theme);
     }
     if settings.is_none()
         && apply.is_none()
@@ -561,15 +567,16 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         chat.draw_question(frame, theme);
     }
     if let Some(scroll) = help {
-        let [overlay] = Layout::horizontal([Constraint::Length(body.width.min(76))])
-            .flex(Flex::Center)
-            .areas(body);
-        let [overlay] = Layout::vertical([Constraint::Length(body.height.saturating_sub(2))])
-            .flex(Flex::Center)
-            .areas(overlay);
-        let panel = theme.panel(" Keyboard shortcuts ");
-        let [inner, controls] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)])
-            .areas(panel.inner(overlay));
+        let panel = components::modal::panel(
+            frame,
+            body,
+            76,
+            body.height.saturating_sub(2),
+            " Keyboard shortcuts ",
+            theme.background,
+            theme,
+        );
+        let [inner, controls] = components::split_footer(panel, 1);
         let mut lines = vec![Line::styled(section.to_owned(), theme.heading)];
         lines.extend(shortcuts.split("  ·  ").map(|hint| {
             if let Some((keys, action)) = hint.split_once(' ').filter(|_| !hint.ends_with('…')) {
@@ -578,24 +585,17 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
                 Line::raw(hint)
             }
         }));
+        let screen_bindings: Vec<_> = SCREEN_SHORTCUTS
+            .into_iter()
+            .chain([("q", "Quit")])
+            .collect();
         for (heading, bindings) in [
-            (
-                "Switch screens",
-                &[
-                    ("1", "Libraries"),
-                    ("2", "Overview"),
-                    ("3", "Review"),
-                    ("4", "History"),
-                    ("5", "Producers"),
-                    ("6", "Tag Summary"),
-                    (",", "Settings"),
-                    ("q", "Quit"),
-                ][..],
-            ),
+            ("Switch screens", screen_bindings.as_slice()),
             (
                 "Lists and trees",
                 &[
                     ("↑↓ / j/k", "Move through rows"),
+                    ("Ctrl+d / Ctrl+u", "Move down or up half a page"),
                     ("Home / gg", "First row"),
                     ("End / G", "Last row"),
                     ("← / h", "Collapse or move to parent"),
@@ -637,22 +637,18 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         let paragraph = Paragraph::new(lines)
             .style(theme.text)
             .wrap(Wrap { trim: true });
-        let max_scroll = paragraph
-            .line_count(inner.width)
-            .saturating_sub(usize::from(inner.height));
-        *scroll = (*scroll).min(max_scroll.try_into().unwrap_or(u16::MAX));
-        frame.render_widget(Clear, overlay);
-        frame.buffer_mut().set_style(overlay, theme.background);
-        frame.render_widget(panel, overlay);
+        *scroll = components::clamp_scroll(&paragraph, inner, *scroll);
         frame.render_widget(paragraph.scroll((*scroll, 0)), inner);
         frame.render_widget(
             Paragraph::new(Line::styled(
-                "↑↓ Scroll  ·  PgUp/PgDn  ·  Esc/? Close",
+                "↑↓ Scroll  ·  Ctrl+d/u  ·  PgUp/PgDn  ·  Esc/? Close",
                 theme.muted,
             )),
             controls,
         );
+        return inner.height;
     }
+    apply_height.unwrap_or(height)
 }
 
 fn help_row(keys: &str, action: &str, theme: &Theme) -> Line<'static> {

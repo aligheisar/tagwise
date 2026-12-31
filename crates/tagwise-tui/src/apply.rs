@@ -139,7 +139,7 @@ impl Apply {
         if self.confirming() {
             "y OK  ·  n No"
         } else if self.running() {
-            "Applying accepted operations…"
+            "Applying accepted operations…  ·  Esc/b Back"
         } else {
             "↑↓ j/k Scroll issues  ·  Home/gg and End/G First/last issue  ·  Enter/Esc Overview  ·  q Quit"
         }
@@ -285,6 +285,7 @@ mod tests {
                 size: 10,
                 modified_unix_nanos: 0,
                 content_hash: None,
+                scan_stamp: None,
             },
             review: ReviewStatus::Accepted,
             execution: ExecutionStatus::Pending,

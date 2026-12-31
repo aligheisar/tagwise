@@ -79,6 +79,7 @@ pub struct Review {
     missing_paths: HashSet<String>,
     album_counts: HashMap<(String, String), usize>,
     generation: Option<JoinHandle<Result<String>>>,
+    generated_review: Option<JoinHandle<Result<Box<Self>>>>,
     generation_cancel: Option<Cancel>,
     generation_events: Option<std::sync::mpsc::Receiver<String>>,
     generation_stages: std::collections::VecDeque<String>,
@@ -122,6 +123,7 @@ impl Review {
             missing_paths: HashSet::new(),
             album_counts: HashMap::new(),
             generation: None,
+            generated_review: None,
             generation_cancel: None,
             generation_events: None,
             generation_stages: Default::default(),
@@ -253,13 +255,27 @@ impl Review {
     }
 
     pub fn running(&self) -> bool {
-        self.generation.is_some()
+        self.generation.is_some() || self.generated_review.is_some()
+    }
+
+    pub fn library(&self) -> &str {
+        &self.library
     }
     pub fn editing(&self) -> bool {
         self.tag_summary.is_some()
             || self.editing_proposal()
             || self.revision_menu.is_some()
             || self.assistant.focused
+    }
+
+    pub fn blocks_navigation(&self) -> bool {
+        self.editing_proposal()
+            || self.revision_menu.is_some()
+            || self.assistant.focused
+            || self
+                .tag_summary
+                .as_ref()
+                .is_some_and(|summary| !summary.searchable())
     }
 
     pub fn editing_proposal(&self) -> bool {
@@ -314,7 +330,23 @@ impl Review {
             }
         }
 
-        self.ai_enabled = app.ai_config().is_ok_and(|config| config.enabled);
+        if self
+            .generated_review
+            .as_ref()
+            .is_some_and(|worker| worker.is_finished())
+        {
+            match self.generated_review.take().unwrap().join() {
+                Ok(Ok(mut loaded)) => {
+                    loaded.initial_review = self.initial_review;
+                    *self = *loaded;
+                }
+                Ok(Err(error)) => self.message = Some(error.to_string()),
+                Err(_) => self.message = Some("Review loading stopped unexpectedly".into()),
+            }
+        }
+        if !self.running() {
+            self.ai_enabled = app.ai_config().is_ok_and(|config| config.enabled);
+        }
         if self.assistant.poll() && !self.historical {
             self.reload_active(app);
             self.focus_assistant_proposal();
@@ -328,7 +360,19 @@ impl Review {
             self.generation_cancel = None;
             self.generation_events = None;
             match self.generation.take().unwrap().join() {
-                Ok(Ok(id)) => self.load(app, Some(&id)),
+                Ok(Ok(id)) => {
+                    self.generation_stages
+                        .push_back("Loading proposals for review".into());
+                    let library = self.library.clone();
+                    match app.start_background("tagwise-load-generated-review", move |app| {
+                        let mut screen = Box::new(Self::new(library));
+                        screen.load(app, Some(&id));
+                        Ok(screen)
+                    }) {
+                        Ok(worker) => self.generated_review = Some(worker),
+                        Err(error) => self.message = Some(error.to_string()),
+                    }
+                }
                 Ok(Err(error)) => {
                     tracing::warn!(library = %self.library, %error, "proposal generation failed");
                     self.message = Some(error.to_string());
@@ -463,7 +507,7 @@ impl Review {
             )
             .into();
         } else if self.running() {
-            "Generating proposals…  ·  F4 Cancel"
+            "Generating proposals…  ·  F4 Cancel  ·  Esc/b Back"
         } else if let Some(summary) = &self.tag_summary {
             summary.shortcuts()
         } else if let Some(editor) = &self.metadata_editor {
@@ -493,6 +537,21 @@ impl Review {
     }
 
     pub fn key(&mut self, key: KeyCode, app: &mut App) {
+        if self.tag_summary.is_some() {
+            match key {
+                KeyCode::PageUp => {
+                    self.details_scroll
+                        .set(self.details_scroll.get().saturating_sub(1));
+                    return;
+                }
+                KeyCode::PageDown => {
+                    self.details_scroll
+                        .set(self.details_scroll.get().saturating_add(1));
+                    return;
+                }
+                _ => self.details_scroll.set(0),
+            }
+        }
         if let Some(mut summary) = self.tag_summary.take() {
             if summary.key(key, self, app) && self.revision_menu.is_none() {
                 self.tag_summary = Some(summary);
@@ -503,6 +562,7 @@ impl Review {
             if self.assistant.running() {
                 self.message = Some("Finish the assistant turn before opening Tag Summary".into());
             } else {
+                self.details_scroll.set(0);
                 self.tag_summary = Some(tag_summary::TagSummary::new(self));
             }
             return;
@@ -611,9 +671,7 @@ impl Review {
             } else {
                 match key {
                     KeyCode::Esc => self.file_editor_cursor = None,
-                    KeyCode::Enter | KeyCode::Tab => {
-                        self.edit_file_row(&rows, cursor, KeyCode::Enter)
-                    }
+                    KeyCode::Enter => self.edit_file_row(&rows, cursor, key),
                     KeyCode::Char('+') => self.edit_file_row(&rows, cursor, key),
                     KeyCode::Delete => {
                         self.message = self
@@ -1153,7 +1211,11 @@ impl Review {
 
     pub fn find(&mut self, query: &crate::components::SearchQuery) -> bool {
         if let Some(summary) = &mut self.tag_summary {
-            return summary.find(query);
+            let found = summary.find(query);
+            if found {
+                self.details_scroll.set(0);
+            }
+            return found;
         }
         if let Some(editor) = &mut self.metadata_editor {
             return editor.find(query);
@@ -1471,7 +1533,7 @@ impl Review {
             self.revision_menu = Some(next);
         } else {
             match key {
-                KeyCode::Esc | KeyCode::F(2) => self.revision_menu = None,
+                KeyCode::Esc => self.revision_menu = None,
                 KeyCode::Char('c' | 's') if self.archived => {}
                 KeyCode::Enter | KeyCode::Char('c' | 's') => {
                     let revision_id = self.revisions[cursor].id;
@@ -1528,6 +1590,14 @@ impl Review {
     }
 
     pub fn assistant_key(&mut self, event: crossterm::event::KeyEvent, app: &mut App) -> bool {
+        if let Some(down) = crate::shortcuts::half_page_direction(event)
+            && (self.assistant.focused || self.assistant.question_open())
+        {
+            if !self.assistant.question_open() {
+                self.assistant.scroll_half_page(down);
+            }
+            return true;
+        }
         let key = self.assistant.navigation_key(event);
         if self.archived {
             if key == KeyCode::F(3) && !self.editing() {
@@ -1816,20 +1886,14 @@ impl Review {
         };
         for (index, (depth, row)) in visible {
             let content = match row {
-                Row::Folder(path) => vec![tree::folder_label(
+                Row::Folder(path) => tree::folder_label(
                     tree::name(path),
                     !filtering && self.collapsed_folders.contains(path),
                     &self.folder_summary(path),
                     theme,
-                )],
+                ),
                 Row::File(path) => vec![
-                    Span::styled(
-                        format!(
-                            "{} ",
-                            tree::branch(!filtering && self.collapsed_files.contains(path))
-                        ),
-                        theme.muted,
-                    ),
+                    tree::branch_label(!filtering && self.collapsed_files.contains(path), theme),
                     Span::styled(tree::name(path).escape_debug().to_string(), theme.file),
                 ],
                 Row::Diagnostics => vec![Span::styled(
@@ -1905,11 +1969,12 @@ impl Review {
                     spans
                 }
             };
-            let mut line = theme.list_row(*depth, !filtering && index == cursor, content);
-            if query.is_some_and(|query| self.matches(query, batch, row)) {
-                line.style = line.style.patch(theme.search_match);
-            }
-            lines.push(line);
+            lines.push(theme.tree_row(
+                *depth,
+                !filtering && index == cursor,
+                query.is_some_and(|query| self.matches(query, batch, row)),
+                content,
+            ));
         }
         Text::from(lines)
     }
@@ -2289,16 +2354,15 @@ impl Review {
             if let Some(title_index) = self.title_inputs.get(&index) {
                 let title = &batch.operations[*title_index];
                 lines.push(title_read(title, theme));
-                lines.push(Line::from(vec![
-                    Span::raw(format!(
+                lines.push(title_rename_flow(
+                    format!(
                         "Proposed title ({}, ",
                         self.proposal_source(title).escape_debug()
-                    )),
-                    apply_status(title, theme),
-                    Span::styled(") → Rename (", theme.muted),
-                    apply_status(op, theme),
-                    Span::raw(")"),
-                ]));
+                    ),
+                    title,
+                    op,
+                    theme,
+                ));
                 lines.push(Line::styled("An accepted rename uses the reviewed destination even if the title edit is skipped.", theme.muted));
             }
             let mut renames: Vec<_> = self
@@ -2308,13 +2372,12 @@ impl Review {
                 .collect();
             renames.sort_unstable();
             for rename in renames {
-                lines.push(Line::from(vec![
-                    Span::raw("Title ("),
-                    apply_status(op, theme),
-                    Span::styled(") → Rename (", theme.muted),
-                    apply_status(&batch.operations[rename], theme),
-                    Span::raw(")"),
-                ]));
+                lines.push(title_rename_flow(
+                    "Title (",
+                    op,
+                    &batch.operations[rename],
+                    theme,
+                ));
             }
         }
         let projected = self
@@ -2380,6 +2443,21 @@ fn title_read(input: &Operation, theme: &Theme) -> Line<'static> {
     ))
 }
 
+fn title_rename_flow(
+    label: impl Into<std::borrow::Cow<'static, str>>,
+    title: &Operation,
+    rename: &Operation,
+    theme: &Theme,
+) -> Line<'static> {
+    Line::from(vec![
+        Span::raw(label),
+        apply_status(title, theme),
+        Span::styled(") → Rename (", theme.muted),
+        apply_status(rename, theme),
+        Span::raw(")"),
+    ])
+}
+
 fn apply_status(operation: &Operation, theme: &Theme) -> Span<'static> {
     let style = match operation.review {
         ReviewStatus::Accepted => theme.success,
@@ -2404,53 +2482,46 @@ fn tag_diff(
     theme: &Theme,
     layout: ReviewDiffLayout,
 ) -> Text<'static> {
-    let after_style = if values.is_empty() {
-        theme.danger
+    let lyrics = field.eq_ignore_ascii_case("lyrics");
+    let display = if lyrics {
+        crate::components::inspector_lyrics
     } else {
-        theme.success
+        display_tag_values
     };
-    if field.eq_ignore_ascii_case("lyrics") {
-        let old = match before {
-            Some(tags) => tags.get(field).map_or_else(
-                || "(unset)".into(),
-                |values| crate::components::inspector_lyrics(values),
-            ),
-            None => "(unavailable)".into(),
-        };
-        let after = if values.is_empty() {
-            "(remove)".into()
-        } else {
-            crate::components::inspector_lyrics(values)
-        };
-        let mut lines = vec![Line::from(theme.key_label("Previous lyrics"))];
-        lines.extend(
-            Text::raw(old)
-                .lines
-                .into_iter()
-                .map(|line| line.style(theme.danger)),
-        );
-        lines.push(Line::default());
-        lines.push(Line::from(theme.key_label("Proposed lyrics")));
-        lines.extend(
-            Text::raw(after)
-                .lines
-                .into_iter()
-                .map(|line| line.style(after_style)),
-        );
-        return Text::from(lines);
-    }
     let old = match before {
         Some(tags) => tags
             .get(field)
-            .map_or_else(|| "(unset)".into(), |values| display_tag_values(values)),
+            .map_or_else(|| "(unset)".into(), |values| display(values)),
         None => "(unavailable)".into(),
     };
-    let after = if values.is_empty() {
+    let removed = values.is_empty();
+    let after = if removed {
         "(remove)".into()
     } else {
-        display_tag_values(values)
+        display(values)
     };
-    value_diff(field, old, after, values.is_empty(), theme, layout)
+    if lyrics {
+        let after_style = if removed { theme.danger } else { theme.success };
+        let mut lines = Vec::new();
+        for (heading, value, style) in [
+            ("Previous lyrics", old, theme.danger),
+            ("Proposed lyrics", after, after_style),
+        ] {
+            if !lines.is_empty() {
+                lines.push(Line::default());
+            }
+            lines.push(Line::from(theme.key_label(heading)));
+            lines.extend(
+                Text::raw(value)
+                    .lines
+                    .into_iter()
+                    .map(|line| line.style(style)),
+            );
+        }
+        Text::from(lines)
+    } else {
+        value_diff(field, old, after, removed, theme, layout)
+    }
 }
 
 fn location_diff(
@@ -2693,7 +2764,7 @@ mod tests {
         assert!(view(&review).contains("bpm  128"));
 
         review.key(KeyCode::Home, &mut app);
-        review.key(KeyCode::Tab, &mut app);
+        review.key(KeyCode::Enter, &mut app);
         for (old, new, confirm) in [
             ("First", "Edited artist", KeyCode::Tab),
             ("128", "130", KeyCode::Enter),
@@ -2808,6 +2879,7 @@ mod tests {
                     size: 0,
                     modified_unix_nanos: 0,
                     content_hash: None,
+                    scan_stamp: None,
                 },
                 review: ReviewStatus::Pending,
                 execution: tagwise_core::ExecutionStatus::Pending,
@@ -2860,6 +2932,7 @@ mod tests {
             size: 0,
             modified_unix_nanos: 0,
             content_hash: None,
+            scan_stamp: None,
         };
         let operation = |producer: &str, kind| Operation {
             id: producer.into(),

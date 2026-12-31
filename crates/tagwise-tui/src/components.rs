@@ -1,7 +1,12 @@
+pub mod modal;
+
 use crossterm::event::KeyCode;
 use ratatui::{
+    Frame,
+    layout::{Constraint, Layout, Rect},
     style::{Color, Modifier},
     text::{Line, Span, Text},
+    widgets::{Block, Paragraph},
 };
 
 use crate::{
@@ -115,6 +120,10 @@ impl TextInput {
         }
     }
 
+    pub fn line(&self, prefix: Span<'static>, theme: &Theme) -> Line<'static> {
+        Line::from_iter(std::iter::once(prefix).chain(self.spans(theme)))
+    }
+
     pub fn spans(&self, theme: &Theme) -> [Span<'static>; 4] {
         let display = Span::raw(self.value.escape_debug().to_string());
         let cursor: usize = self.value[..self.cursor]
@@ -146,6 +155,26 @@ impl TextInput {
     }
 }
 
+/// Draw the frame and return the space available for its child widgets.
+pub fn draw_panel(frame: &mut Frame, area: Rect, panel: Block<'_>) -> Rect {
+    let inner = panel.inner(area);
+    frame.render_widget(panel, area);
+    inner
+}
+
+/// Reserve rows at the bottom of a panel for controls or status.
+pub fn split_footer(area: Rect, height: u16) -> [Rect; 2] {
+    Layout::vertical([Constraint::Min(0), Constraint::Length(height)]).areas(area)
+}
+
+/// Clamp a top-relative scroll offset to the rendered paragraph.
+pub fn clamp_scroll(paragraph: &Paragraph<'_>, area: Rect, offset: u16) -> u16 {
+    let bottom = paragraph
+        .line_count(area.width)
+        .saturating_sub(area.height.into());
+    usize::from(offset).min(bottom) as u16
+}
+
 pub fn field_row(
     field: &str,
     value: Option<&str>,
@@ -167,6 +196,20 @@ pub fn field_row(
         }
     }
     theme.list_row(depth, selected, row)
+}
+
+/// Render visible list entries with a shared selection marker and indentation.
+pub fn selectable_rows<T, C>(
+    entries: impl Iterator<Item = (usize, T)>,
+    selected: Option<usize>,
+    depth: usize,
+    theme: &Theme,
+    mut content: impl FnMut(T) -> C,
+) -> impl Iterator<Item = Line<'static>>
+where
+    C: IntoIterator<Item = Span<'static>>,
+{
+    entries.map(move |(index, item)| theme.list_row(depth, selected == Some(index), content(item)))
 }
 
 /// Tracks the highlighted item in an autocomplete list.
@@ -217,9 +260,14 @@ impl Autocomplete {
         label: impl Fn(&T) -> Span<'static>,
     ) -> Vec<Line<'static>> {
         let selected = self.index.min(items.len().saturating_sub(1));
-        list::visible(items, selected, height)
-            .map(|(index, item)| theme.list_row(depth, index == selected, [label(item)]))
-            .collect()
+        selectable_rows(
+            list::visible(items, selected, height),
+            Some(selected),
+            depth,
+            theme,
+            |item| [label(item)],
+        )
+        .collect()
     }
 }
 
@@ -273,12 +321,13 @@ impl Search {
     }
 
     pub fn line(&self, theme: &Theme) -> Line<'static> {
-        let mut spans = vec![Span::styled(" Find / ", theme.accent)];
-        spans.extend(self.input.spans(theme));
+        let mut line = self
+            .input
+            .line(Span::styled(" Find / ", theme.accent), theme);
         if self.no_match {
-            spans.push(Span::styled("  No matches", theme.warning));
+            line.spans.push(Span::styled("  No matches", theme.warning));
         }
-        Line::from(spans)
+        line
     }
 }
 
@@ -435,24 +484,30 @@ impl<T: Clone + PartialEq> MultiSelect<T> {
         theme: &Theme,
         label: impl Fn(&T) -> String,
     ) -> impl Iterator<Item = Line<'static>> {
-        list::visible(choices, self.cursor, height).map(move |(index, choice)| {
-            theme.list_row(
-                0,
-                index == self.cursor,
+        selectable_rows(
+            list::visible(choices, self.cursor, height),
+            Some(self.cursor),
+            0,
+            theme,
+            move |choice| {
                 [checkbox(
                     self.selected.contains(choice),
                     label(choice),
                     theme,
-                )],
-            )
-        })
+                )]
+            },
+        )
     }
 }
 
+pub fn checkbox_marker(checked: bool) -> &'static str {
+    if checked { "[x]" } else { "[ ]" }
+}
+
 pub fn checkbox(checked: bool, label: String, theme: &Theme) -> Span<'static> {
-    let marker = if checked { "x" } else { " " };
+    let marker = checkbox_marker(checked);
     let style = if checked { theme.success } else { theme.text };
-    Span::styled(format!("[{marker}] {label}"), style)
+    Span::styled(format!("{marker} {label}"), style)
 }
 
 pub fn confirmation(prompt: String, detail: Option<&str>, theme: &Theme) -> Text<'static> {
@@ -467,6 +522,7 @@ pub enum Status {
     Muted,
     Working,
     Success,
+    Warning,
     Error,
 }
 
@@ -474,7 +530,7 @@ impl Status {
     pub fn style(&self, theme: &Theme) -> ratatui::style::Style {
         match self {
             Self::Muted => theme.muted,
-            Self::Working => theme.warning,
+            Self::Working | Self::Warning => theme.warning,
             Self::Success => theme.success,
             Self::Error => theme.danger,
         }
@@ -497,6 +553,22 @@ pub fn inspector<'a>(mut details: Text<'a>, theme: &Theme) -> ratatui::widgets::
         .style(theme.text)
         .block(theme.panel(" Inspector "))
         .wrap(ratatui::widgets::Wrap { trim: true })
+}
+
+pub fn inspector_tags(tags: &tagwise_app::domain::Tags, theme: &Theme) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    for (key, values) in tags {
+        if key.eq_ignore_ascii_case("lyrics") {
+            lines.push(Line::from(theme.key_label("Lyrics")));
+            lines.extend(Text::raw(inspector_lyrics(values)).lines);
+            continue;
+        }
+        lines.push(Line::from_iter(theme.key_value(
+            key.escape_debug(),
+            values.join(", ").escape_debug().to_string(),
+        )));
+    }
+    lines
 }
 
 pub fn inspector_lyrics(values: &[String]) -> String {
@@ -528,12 +600,8 @@ pub fn scrollable_inspector(
     }
     let width = theme.panel(" Inspector ").inner(area).width;
     // line_count includes the panel's vertical borders and takes the inner width.
-    let max_scroll = paragraph
-        .line_count(width)
-        .saturating_sub(usize::from(area.height));
-    let offset = usize::from(scroll.get())
-        .min(max_scroll)
-        .min(usize::from(u16::MAX - area.height)) as u16;
+    let offset =
+        clamp_scroll(&paragraph, Rect { width, ..area }, scroll.get()).min(u16::MAX - area.height);
     scroll.set(offset);
     paragraph.scroll((offset, 0))
 }
