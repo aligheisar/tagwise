@@ -178,6 +178,20 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
                     | "Delete Clear text"
             )
         })
+        .filter(|hint| {
+            section != "Producers"
+                || !matches!(
+                    *hint,
+                    "PgUp/PgDn Scroll details"
+                        | "J/K Reorder"
+                        | "cc Replace producer"
+                        | "s Save template"
+                        | "X Run selected"
+                        | "n Create custom"
+                        | "u/R Undo/redo"
+                        | "r Refresh"
+                )
+        })
         .collect::<Vec<_>>()
         .join("  ·  ");
     let help_hint = "? Help";

@@ -5,6 +5,8 @@ use ratatui::{
 };
 use serde::{Deserialize, Serialize};
 
+const CLASSIC_TREE_FOLDER: Color = Color::Rgb(41, 118, 194);
+
 pub struct Theme {
     pub background: Style,
     pub text: Style,
@@ -203,6 +205,51 @@ impl Theme {
 
     pub fn key_label<'a>(&self, label: impl Into<std::borrow::Cow<'a, str>>) -> Span<'a> {
         Span::styled(label, self.accent.remove_modifier(Modifier::BOLD))
+    }
+
+    pub fn tree_folder(&self) -> Style {
+        if self.text.fg == Some(Color::Reset) {
+            self.accent.fg(CLASSIC_TREE_FOLDER)
+        } else {
+            self.accent
+        }
+    }
+
+    pub fn tree_row(
+        &self,
+        depth: usize,
+        selected: bool,
+        matched: bool,
+        content: impl IntoIterator<Item = Span<'static>>,
+    ) -> Line<'static> {
+        let mut row = self.list_row(depth, selected, content);
+        if matched {
+            if selected {
+                row.style = row.style.add_modifier(Modifier::UNDERLINED);
+            } else {
+                row.style = row.style.patch(self.search_match);
+            }
+        }
+        let foreground = if matched || selected {
+            self.selection.fg
+        } else {
+            self.text.fg.filter(|color| *color == Color::Reset)
+        };
+        if let Some(foreground) = foreground {
+            for span in &mut row.spans {
+                let color = if span.style.fg == Some(CLASSIC_TREE_FOLDER) {
+                    if selected || matched {
+                        Color::Rgb(155, 203, 255)
+                    } else {
+                        CLASSIC_TREE_FOLDER
+                    }
+                } else {
+                    foreground
+                };
+                span.style = span.style.fg(color);
+            }
+        }
+        row
     }
 
     pub fn list_row(

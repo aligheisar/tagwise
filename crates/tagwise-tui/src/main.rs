@@ -84,7 +84,6 @@ fn run() -> Result<()> {
         let mut scan = welcome
             .startup_library()
             .map(|id| app.scan(id, ScanMode::Scan));
-        let mut scanned_library = None;
         let mut help: Option<u16> = None;
         let mut search: Option<components::Search> = None;
         let mut last_find = None;
@@ -148,8 +147,6 @@ fn run() -> Result<()> {
                             if !refreshing && apply.is_none() {
                                 scan = None;
                             }
-                        } else if overview.is_none() {
-                            scanned_library = Some(worker.library.clone());
                         } else if worker.opening() {
                             scan = None;
                         }
@@ -683,12 +680,16 @@ fn run() -> Result<()> {
                             continue;
                         }
                         KeyCode::Enter if scan_running => continue,
-                        KeyCode::Char('p' | 'H') if scan_running && !welcome.editing() => continue,
+                        KeyCode::Char(' ' | 'p' | 'H') if scan_running && !welcome.editing() => {
+                            continue;
+                        }
                         _ => {}
                     }
                 }
-                let opening_row = !welcome.editing() && key.code == KeyCode::Enter;
-                if opening_row && key.kind == KeyEventKind::Repeat {
+                if !welcome.editing()
+                    && matches!(key.code, KeyCode::Enter | KeyCode::Char(' '))
+                    && key.kind == KeyEventKind::Repeat
+                {
                     continue;
                 }
                 match welcome.key(
@@ -709,16 +710,8 @@ fn run() -> Result<()> {
                         history =
                             Some(history::History::open(&app, id, preferences.history_layout));
                     }
-                    welcome::Action::Scan => {
+                    welcome::Action::Scan(mode) => {
                         if let Some(library) = welcome.active_library() {
-                            let mode = if !opening_row {
-                                ScanMode::Scan
-                            } else if scanned_library.as_ref() == Some(&library.id) {
-                                ScanMode::Load
-                            } else {
-                                ScanMode::Open
-                            };
-                            scanned_library = None;
                             scan = Some(app.scan(library.id.clone(), mode));
                         }
                     }

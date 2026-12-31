@@ -269,12 +269,12 @@ impl Overview {
         };
         for (index, (depth, row)) in visible {
             let content = match row {
-                Row::Folder(path) => vec![tree::folder_label(
+                Row::Folder(path) => tree::folder_label(
                     tree::name(path),
                     !filtering && self.collapsed.contains(path),
                     "/",
                     theme,
-                )],
+                ),
                 Row::File(index) => {
                     let (file, _) = &self.files[*index];
                     let mut spans = vec![Span::styled(
@@ -287,11 +287,12 @@ impl Overview {
                     spans
                 }
             };
-            let mut line = theme.list_row(*depth, !filtering && index == cursor, content);
-            if query.is_some_and(|query| self.matches(query, row)) {
-                line.style = line.style.patch(theme.search_match);
-            }
-            lines.push(line);
+            lines.push(theme.tree_row(
+                *depth,
+                !filtering && index == cursor,
+                query.is_some_and(|query| self.matches(query, row)),
+                content,
+            ));
         }
         Text::from(lines)
     }
