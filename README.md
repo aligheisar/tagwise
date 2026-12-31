@@ -24,6 +24,38 @@ Append `-- ~/Music` to register, select, and scan that folder on startup.
 To install the binary with Cargo, run
 `cargo install --locked --path crates/tagwise-tui`, then launch `tagwise`.
 
+## Desktop interface
+
+Build and launch the desktop app from the repository root. It uses
+[GPUI](https://gpui.rs/) and [GPUI Component](https://gpui-kit.com/component/).
+
+```bash
+cargo run --locked -p tagwise-gui
+```
+
+On Linux, build with the [GPUI system packages](https://gpui.rs/docs/platforms/linux/)
+and launch from an X11 or Wayland session. The folder picker uses the desktop
+portal on Linux. You can also enter a folder path directly.
+
+The desktop and terminal apps share registered folders, producer templates,
+proposal batches, and operation history. In the desktop app, add a music
+folder, browse or search indexed tracks, and assemble a producer pipeline.
+Library and Review open in **Tree** view. Switch to **Table** to sort using the
+header controls, drag headers to reorder columns, or show and hide fields
+from **Columns**. History uses the same table controls.
+Generate proposals, inspect and approve the changes, then confirm **Apply**.
+**Organize tags** groups values across tracks so you can stage replacements,
+copies, removals, and artist folder moves. **Revisions** shows the history of a
+review and lets you continue from an earlier point. **History** shows recorded
+outcomes and lets you undo eligible operations or batches.
+
+The Producers workspace manages templates and custom producer projects.
+Use **Settings** to configure review defaults and an AI provider. Enter a
+model name directly or use **Browse models** after testing the connection.
+Open **Assistant** from a prepared review batch. Under **Settings → General**,
+choose Default, Ayu, or Catppuccin and set the appearance to Follow system,
+Light, or Dark. Tagwise saves both choices.
+
 ## Built-in producers
 
 Tagwise includes Split Artist Tags, Combine Artist Tags, Set Album Artist,
