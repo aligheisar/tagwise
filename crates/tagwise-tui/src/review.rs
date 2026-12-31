@@ -1592,6 +1592,14 @@ impl Review {
     }
 
     pub fn assistant_key(&mut self, event: crossterm::event::KeyEvent, app: &mut App) -> bool {
+        if let Some(down) = crate::shortcuts::half_page_direction(event)
+            && (self.assistant.focused || self.assistant.question_open())
+        {
+            if !self.assistant.question_open() {
+                self.assistant.scroll_half_page(down);
+            }
+            return true;
+        }
         let key = self.assistant.navigation_key(event);
         if self.archived {
             if key == KeyCode::F(3) && !self.editing() {
