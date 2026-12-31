@@ -537,6 +537,21 @@ impl Review {
     }
 
     pub fn key(&mut self, key: KeyCode, app: &mut App) {
+        if self.tag_summary.is_some() {
+            match key {
+                KeyCode::PageUp => {
+                    self.details_scroll
+                        .set(self.details_scroll.get().saturating_sub(1));
+                    return;
+                }
+                KeyCode::PageDown => {
+                    self.details_scroll
+                        .set(self.details_scroll.get().saturating_add(1));
+                    return;
+                }
+                _ => self.details_scroll.set(0),
+            }
+        }
         if let Some(mut summary) = self.tag_summary.take() {
             if summary.key(key, self, app) && self.revision_menu.is_none() {
                 self.tag_summary = Some(summary);
@@ -547,6 +562,7 @@ impl Review {
             if self.assistant.running() {
                 self.message = Some("Finish the assistant turn before opening Tag Summary".into());
             } else {
+                self.details_scroll.set(0);
                 self.tag_summary = Some(tag_summary::TagSummary::new(self));
             }
             return;
@@ -1197,7 +1213,11 @@ impl Review {
 
     pub fn find(&mut self, query: &crate::components::SearchQuery) -> bool {
         if let Some(summary) = &mut self.tag_summary {
-            return summary.find(query);
+            let found = summary.find(query);
+            if found {
+                self.details_scroll.set(0);
+            }
+            return found;
         }
         if let Some(editor) = &mut self.metadata_editor {
             return editor.find(query);
