@@ -74,12 +74,98 @@ impl Sort {
 enum Mode {
     #[default]
     Groups,
-    Tracks(usize),
+    Tracks(Box<TrackTree>),
     Destination(TextInput, Vec<usize>),
     Copy(usize),
     Preview {
         changes: Vec<Change>,
     },
+}
+
+#[derive(PartialEq, Eq)]
+enum TrackRow {
+    Folder(String),
+    File(usize),
+}
+
+struct TrackTree {
+    group: usize,
+    tree: Tree<usize>,
+    collapsed: HashSet<String>,
+    rows: Vec<(usize, TrackRow)>,
+    cursor: usize,
+}
+
+impl TrackTree {
+    fn new(group: usize, tracks: &[Track], indices: &[usize]) -> Self {
+        let mut tree = Tree::default();
+        for &index in indices {
+            tree.push(&tracks[index].path, index);
+        }
+        let collapsed = HashSet::new();
+        let rows = Self::rows(&tree, &collapsed);
+        Self {
+            group,
+            tree,
+            collapsed,
+            rows,
+            cursor: 0,
+        }
+    }
+
+    fn rows(tree: &Tree<usize>, collapsed: &HashSet<String>) -> Vec<(usize, TrackRow)> {
+        let mut rows = Vec::new();
+        tree.visit(collapsed, |depth, entry| {
+            let row = match entry {
+                Entry::Folder(path) => TrackRow::Folder(path.into()),
+                Entry::File(index) => TrackRow::File(*index),
+            };
+            rows.push((depth, row));
+        });
+        rows
+    }
+
+    fn key(&mut self, key: KeyCode) {
+        let key = tree::navigation_key(key);
+        if let Some(cursor) = list::navigate(self.cursor, key, self.rows.len()) {
+            self.cursor = cursor;
+        } else if let TrackRow::Folder(path) = &self.rows[self.cursor].1
+            && tree::update_branch(key, path, &mut self.collapsed)
+        {
+            self.rows = Self::rows(&self.tree, &self.collapsed);
+        } else if key == KeyCode::Left
+            && let Some(parent) = tree::parent(&self.rows, self.cursor)
+        {
+            self.cursor = parent;
+        }
+    }
+
+    fn find(&mut self, query: &crate::components::SearchQuery, tracks: &[Track]) -> bool {
+        let rows = Self::rows(&self.tree, &HashSet::new());
+        let focused = &self.rows[self.cursor].1;
+        let cursor = rows
+            .iter()
+            .position(|(_, row)| row == focused)
+            .unwrap_or_default();
+        let Some(found) = query.find(cursor, rows.len(), |index| match rows[index].1 {
+            TrackRow::File(track) => query.matches(&[&tracks[track].path]),
+            TrackRow::Folder(_) => false,
+        }) else {
+            return false;
+        };
+        for ancestor in tree::ancestors(&rows, found) {
+            if let TrackRow::Folder(path) = ancestor {
+                self.collapsed.remove(path);
+            }
+        }
+        self.rows = Self::rows(&self.tree, &self.collapsed);
+        self.cursor = self
+            .rows
+            .iter()
+            .position(|(_, row)| row == &rows[found].1)
+            .unwrap_or_default();
+        true
+    }
 }
 
 pub(super) struct TagSummary {
@@ -204,22 +290,14 @@ impl TagSummary {
     }
 
     pub(super) fn find(&mut self, query: &crate::components::SearchQuery) -> bool {
-        let (found, cursor) = match self.mode {
+        let (found, cursor) = match &mut self.mode {
             Mode::Groups => (
                 query.find(self.cursor, self.groups.len(), |index| {
                     query.matches(&[&self.groups[index].key.label()])
                 }),
                 &mut self.cursor,
             ),
-            Mode::Tracks(index) => {
-                let tracks = &self.groups[index].tracks;
-                (
-                    query.find(self.detail_cursor, tracks.len(), |index| {
-                        query.matches(&[&self.tracks[tracks[index]].path])
-                    }),
-                    &mut self.detail_cursor,
-                )
-            }
+            Mode::Tracks(tree) => return tree.find(query, &self.tracks),
             _ => return false,
         };
         if let Some(found) = found {
@@ -233,8 +311,11 @@ impl TagSummary {
     }
 
     pub(super) fn footer_shortcuts(&self) -> Option<&'static str> {
-        matches!(self.mode, Mode::Groups)
-            .then_some("[/] Fields  ·  / Search  ·  Enter Tracks  ·  Space Select")
+        match self.mode {
+            Mode::Groups => Some("[/] Fields  ·  / Search  ·  Enter Tracks  ·  Space Select"),
+            Mode::Tracks(_) => Some(self.shortcuts()),
+            _ => None,
+        }
     }
 
     pub(super) fn shortcuts(&self) -> &'static str {
@@ -245,7 +326,9 @@ impl TagSummary {
             Mode::Groups => {
                 "[/] or ←→/Tab Field  ·  ↑↓ Move  ·  s Sort  ·  Enter Tracks  ·  Space Select  ·  r Rename/set  ·  m Merge  ·  D Find duplicates  ·  c Copy into missing  ·  dd/Delete Remove value  ·  / Search  ·  u/R Undo/redo  ·  Esc Review"
             }
-            Mode::Tracks(_) => "↑↓ Move  ·  / Search  ·  Esc Groups",
+            Mode::Tracks(_) => {
+                "↑↓ Move  ·  ←→ Collapse/expand  ·  PgUp/PgDn Details  ·  / Search  ·  Esc Groups"
+            }
             Mode::Copy(_) => "↑↓ Source field  ·  Enter Preview  ·  Esc Cancel",
             Mode::Destination(..) => "Enter Preview  ·  Esc Cancel",
             Mode::Preview { .. } => "↑↓ Navigate  ·  Enter Stage changes  ·  Esc Cancel",
@@ -261,16 +344,12 @@ impl TagSummary {
                 }
                 self.group_key(key, review, app)
             }
-            Mode::Tracks(index) => {
+            Mode::Tracks(mut tree) => {
                 if key == KeyCode::Esc {
                     Mode::Groups
                 } else {
-                    if let Some(cursor) =
-                        list::navigate(self.detail_cursor, key, self.groups[index].tracks.len())
-                    {
-                        self.detail_cursor = cursor;
-                    }
-                    Mode::Tracks(index)
+                    tree.key(key);
+                    Mode::Tracks(tree)
                 }
             }
             Mode::Copy(cursor) => {
@@ -455,8 +534,11 @@ impl TagSummary {
                         .unwrap_or_default();
                 }
                 KeyCode::Enter if self.cursor < self.groups.len() => {
-                    self.detail_cursor = 0;
-                    return Mode::Tracks(self.cursor);
+                    return Mode::Tracks(Box::new(TrackTree::new(
+                        self.cursor,
+                        &self.tracks,
+                        &self.groups[self.cursor].tracks,
+                    )));
                 }
                 KeyCode::Char(' ') if let Some(group) = self.groups.get(self.cursor) => {
                     if !self.selected.remove(&group.key) {
@@ -680,28 +762,32 @@ impl TagSummary {
                     },
                 ));
             }
-            Mode::Tracks(index) => {
-                let group = &self.groups[*index];
+            Mode::Tracks(track_tree) => {
+                let group = &self.groups[track_tree.group];
                 lines.push(Line::raw(format!(
                     "{}  ·  {} tracks",
                     group.key.label(),
                     group.tracks.len()
                 )));
-                lines.extend(selectable_rows(
-                    self.viewport.visible(
-                        &group.tracks,
-                        self.detail_cursor,
-                        height.saturating_sub(lines.len()),
-                    ),
-                    Some(self.detail_cursor),
-                    0,
-                    theme,
-                    |track| {
-                        [Span::raw(
-                            self.tracks[*track].path.escape_debug().to_string(),
-                        )]
-                    },
-                ));
+                for (index, (depth, row)) in self.viewport.visible(
+                    &track_tree.rows,
+                    track_tree.cursor,
+                    height.saturating_sub(lines.len()),
+                ) {
+                    let content = match row {
+                        TrackRow::Folder(path) => tree::folder_label(
+                            tree::name(path),
+                            track_tree.collapsed.contains(path),
+                            "/",
+                            theme,
+                        ),
+                        TrackRow::File(track) => vec![Span::styled(
+                            format!("  {}", tree::name(&self.tracks[*track].path).escape_debug()),
+                            theme.file,
+                        )],
+                    };
+                    lines.push(theme.tree_row(*depth, index == track_tree.cursor, false, content));
+                }
             }
             Mode::Copy(cursor) => {
                 lines.push(Line::raw("Copy from another field into missing tags"));
@@ -775,19 +861,15 @@ impl TagSummary {
                 Line::raw("Counts include indexed tracks and pending or accepted tag proposals."),
                 Line::raw("Bulk edits are added to the current review batch."),
             ],
-            Mode::Tracks(group) => {
-                let track = &self.tracks[self.groups[*group].tracks[self.detail_cursor]];
-                let mut lines = vec![Line::styled(
-                    track.path.escape_debug().to_string(),
-                    theme.heading,
-                )];
-                for field in ["title", "artist", "album", "album_artist", "date"] {
-                    lines.push(Line::raw(format!(
-                        "{}  {}",
-                        field.replace('_', " "),
-                        display_tag_values(values(&track.projected, field))
-                    )));
-                }
+            Mode::Tracks(tree) => {
+                let track = match &tree.rows[tree.cursor].1 {
+                    TrackRow::Folder(path) => {
+                        return vec![Line::raw(format!("{}/", path.escape_debug()))];
+                    }
+                    TrackRow::File(index) => &self.tracks[*index],
+                };
+                let mut lines = vec![Line::raw(track.path.escape_debug().to_string())];
+                lines.extend(crate::components::inspector_tags(&track.projected, theme));
                 lines
             }
             Mode::Preview { changes } => {
@@ -824,6 +906,36 @@ fn values_for_album_artist(tags: &Tags) -> BTreeSet<String> {
 mod tests {
     use super::*;
     use tagwise_database::{indexed_files_for_tags, operation_store};
+
+    #[test]
+    fn track_search_expands_only_the_matching_branch() {
+        let tracks: Vec<_> = ["Artist/Album/one.mp3", "Other/two.mp3", "loose.mp3"]
+            .map(|path| Track {
+                id: path.into(),
+                path: path.into(),
+                projected: Tags::default(),
+                accepted: Tags::default(),
+            })
+            .into();
+        let mut tree = TrackTree::new(0, &tracks, &[0, 1, 2]);
+        assert!(matches!(tree.rows[2], (2, TrackRow::File(0))));
+        tree.key(KeyCode::Left);
+        tree.key(KeyCode::Down);
+        tree.key(KeyCode::Left);
+        assert_eq!(tree.rows.len(), 3);
+
+        let mut search = crate::components::Search::new();
+        for ch in "Album/one".chars() {
+            search.key(KeyCode::Char(ch), |_| false);
+        }
+        assert!(search.key(KeyCode::Enter, |query| tree.find(query, &tracks)));
+        assert!(matches!(tree.rows[tree.cursor], (2, TrackRow::File(0))));
+        assert!(tree.collapsed.contains("Other"));
+        tree.key(KeyCode::Left);
+        assert!(
+            matches!(&tree.rows[tree.cursor], (1, TrackRow::Folder(path)) if path == "Artist/Album")
+        );
+    }
 
     #[test]
     fn merge_previews_and_persists_multiple_tracks_as_one_undo_action() {

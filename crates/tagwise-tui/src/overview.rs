@@ -357,17 +357,10 @@ impl Overview {
                 theme.danger,
             ));
         }
-        for (key, values) in &file.metadata.tags {
-            if key.eq_ignore_ascii_case("lyrics") {
-                lines.push(Line::from(theme.key_label("Lyrics")));
-                lines.extend(Text::raw(crate::components::inspector_lyrics(values)).lines);
-                continue;
-            }
-            lines.push(Line::from_iter(theme.key_value(
-                key.escape_debug(),
-                values.join(", ").escape_debug().to_string(),
-            )));
-        }
+        lines.extend(crate::components::inspector_tags(
+            &file.metadata.tags,
+            theme,
+        ));
         Text::from(lines)
     }
 }

@@ -555,6 +555,22 @@ pub fn inspector<'a>(mut details: Text<'a>, theme: &Theme) -> ratatui::widgets::
         .wrap(ratatui::widgets::Wrap { trim: true })
 }
 
+pub fn inspector_tags(tags: &tagwise_app::domain::Tags, theme: &Theme) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    for (key, values) in tags {
+        if key.eq_ignore_ascii_case("lyrics") {
+            lines.push(Line::from(theme.key_label("Lyrics")));
+            lines.extend(Text::raw(inspector_lyrics(values)).lines);
+            continue;
+        }
+        lines.push(Line::from_iter(theme.key_value(
+            key.escape_debug(),
+            values.join(", ").escape_debug().to_string(),
+        )));
+    }
+    lines
+}
+
 pub fn inspector_lyrics(values: &[String]) -> String {
     let lyrics = values
         .join("\n\n")
