@@ -86,7 +86,7 @@ const SCREEN_SHORTCUTS: [(&str, &str); 7] = [
     (",", "Settings"),
 ];
 
-pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
+pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) -> u16 {
     let Workspace {
         theme,
         welcome,
@@ -314,11 +314,13 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         Constraint::Length(activity_height.min(workspace.height.saturating_sub(1))),
     ])
     .areas(workspace);
+    let mut apply_height = None;
     if let Some(apply) = active_apply {
         let inner = components::draw_panel(frame, activity, theme.panel(" Apply "));
         let meter_height = u16::from(apply.running() && activity.height >= 5);
         let [details, meter] =
             Layout::vertical([Constraint::Min(1), Constraint::Length(meter_height)]).areas(inner);
+        apply_height = Some(details.height);
         let mut text = apply.view(scan, theme);
         if let Some(query) = &live_query {
             text = query.filter_text(text, details.height, theme);
@@ -593,6 +595,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
                 "Lists and trees",
                 &[
                     ("↑↓ / j/k", "Move through rows"),
+                    ("Ctrl+d / Ctrl+u", "Move down or up half a page"),
                     ("Home / gg", "First row"),
                     ("End / G", "Last row"),
                     ("← / h", "Collapse or move to parent"),
@@ -638,12 +641,14 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         frame.render_widget(paragraph.scroll((*scroll, 0)), inner);
         frame.render_widget(
             Paragraph::new(Line::styled(
-                "↑↓ Scroll  ·  PgUp/PgDn  ·  Esc/? Close",
+                "↑↓ Scroll  ·  Ctrl+d/u  ·  PgUp/PgDn  ·  Esc/? Close",
                 theme.muted,
             )),
             controls,
         );
+        return inner.height;
     }
+    apply_height.unwrap_or(height)
 }
 
 fn help_row(keys: &str, action: &str, theme: &Theme) -> Line<'static> {

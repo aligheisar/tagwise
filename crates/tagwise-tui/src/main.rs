@@ -219,7 +219,8 @@ fn run() -> Result<()> {
             }
             let searchable = workspace.searchable();
             workspace.last_find = last_find.as_ref().filter(|_| searchable);
-            terminal.draw(|frame| workspace::draw(frame, workspace))?;
+            let mut navigation_height = 0;
+            terminal.draw(|frame| navigation_height = workspace::draw(frame, workspace))?;
             let working = history
                 .iter()
                 .chain(background_history.iter())
@@ -277,7 +278,17 @@ fn run() -> Result<()> {
             if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
                 continue;
             }
+            let half_page = shortcuts::half_page_direction(key);
+            let half_page_rows = shortcuts::half_page_rows(navigation_height);
             if let Some(scroll) = &mut help {
+                if let Some(down) = half_page {
+                    *scroll = if down {
+                        scroll.saturating_add(half_page_rows)
+                    } else {
+                        scroll.saturating_sub(half_page_rows)
+                    };
+                    continue;
+                }
                 match key.code {
                     KeyCode::Esc | KeyCode::Char('?') if key.kind == KeyEventKind::Press => {
                         help = None;
@@ -449,6 +460,47 @@ fn run() -> Result<()> {
                     || producers
                         .as_ref()
                         .is_some_and(producers::Producers::loading));
+            if let Some(down) = half_page {
+                shortcuts.clear();
+                if let Some(screen) = review.as_mut().filter(|_| {
+                    settings.is_none() && history.is_none() && apply.is_none() && !busy_screen
+                }) && screen.assistant_key(key, &mut app)
+                {
+                    continue;
+                }
+                if typing || busy_screen {
+                    continue;
+                }
+                let code = if down { KeyCode::Down } else { KeyCode::Up };
+                let movement = KeyEvent::new(code, crossterm::event::KeyModifiers::NONE);
+                for _ in 0..half_page_rows {
+                    if let Some(screen) = &mut settings {
+                        if !screen.ai_key(movement, &app) {
+                            screen.key(code, &app, &mut preferences);
+                        }
+                    } else if let Some(screen) = &mut history {
+                        screen.key(code, &app);
+                    } else if let Some(screen) = &mut apply {
+                        screen.scroll(down);
+                    } else if let Some(screen) = &mut review {
+                        screen.key(code, &mut app);
+                    } else if let Some(screen) = &mut producers {
+                        if screen.editing() {
+                            screen.edit(code, &mut app);
+                        } else {
+                            screen.key(code);
+                        }
+                    } else if let Some(screen) = &mut overview {
+                        if !scan_running {
+                            scan = None;
+                        }
+                        screen.key(code);
+                    } else {
+                        welcome.key(code, &mut app);
+                    }
+                }
+                continue;
+            }
             let Some(code) = shortcuts.key(key, typing, remove, busy_screen, replace_producer)
             else {
                 continue;
