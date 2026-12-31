@@ -413,10 +413,9 @@ fn scans_audio_and_refreshes_the_overview() {
     let output = run_terminal_steps(
         data.path(),
         Some(&root),
-        &[("1 failed", b"\r"), ("Scan error:", b"q")],
+        &[("Library selection", b"\r"), ("Scan error:", b"q")],
     );
     let screen = String::from_utf8_lossy(&output);
-    assert!(screen.contains("1 failed"), "{screen}");
     assert!(screen.contains("[failed]"), "{screen}");
     assert!(screen.contains("scanned.mp3"), "{screen}");
     assert!(screen.contains("indexed"), "{screen}");
@@ -428,6 +427,13 @@ fn scans_audio_and_refreshes_the_overview() {
     let files = tagwise_database::indexed_files(&conn, &library.id).unwrap();
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].path, "scanned.mp3");
+    let overview = tagwise_database::overview_file_summaries(&conn, &library.id).unwrap();
+    let failed = overview
+        .iter()
+        .filter(|(file, _)| file.scan_error.is_some())
+        .collect::<Vec<_>>();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].0.path, "broken.mp3");
 }
 
 #[test]
