@@ -12,7 +12,6 @@ use tagwise_app::{
 
 pub enum Action {
     Stay,
-    Producers,
     History(String),
     Scan(tagwise_app::ScanMode),
     Quit,
@@ -189,7 +188,6 @@ impl Welcome {
         }
         match key {
             KeyCode::Esc | KeyCode::Char('q') => return Action::Quit,
-            KeyCode::Char('p') => return Action::Producers,
             KeyCode::Delete => {
                 if let Some(library) = self.libraries.get(self.cursor) {
                     self.removing = true;

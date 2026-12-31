@@ -808,36 +808,6 @@ fn run() -> Result<()> {
                         index_load = None;
                         overview = None;
                     }
-                    KeyCode::Char('p') => {
-                        scan.take_if(|worker| !worker.running());
-                        producers = Some(
-                            cached_producers
-                                .take()
-                                .unwrap_or_else(|| producers::Producers::start(&app)),
-                        );
-                    }
-                    KeyCode::Char('H') => {
-                        scan.take_if(|worker| !worker.running());
-                        if let Some(library) = welcome.active_library() {
-                            history = Some(open_history(
-                                &app,
-                                &library.id,
-                                preferences.history_layout,
-                                &mut background_history,
-                            ));
-                        }
-                    }
-                    KeyCode::Char('v') => {
-                        scan.take_if(|worker| !worker.running());
-                        if let Some(library) = welcome.active_library() {
-                            review = Some(open_review(
-                                &app,
-                                &library.id,
-                                preferences.initial_review,
-                                &mut background_review,
-                            ));
-                        }
-                    }
                     KeyCode::Char('s') if !scan_running => {
                         if let Some(library) = welcome.active_library() {
                             scan = Some(app.scan(library.id.clone(), ScanMode::Refresh));
@@ -890,14 +860,6 @@ fn run() -> Result<()> {
                 match action {
                     welcome::Action::Quit if writing_files => {}
                     welcome::Action::Quit => break,
-                    welcome::Action::Producers => {
-                        scan.take_if(|worker| !worker.running());
-                        producers = Some(
-                            cached_producers
-                                .take()
-                                .unwrap_or_else(|| producers::Producers::start(&app)),
-                        );
-                    }
                     welcome::Action::History(id) => {
                         scan.take_if(|worker| !worker.running());
                         history = Some(open_history(

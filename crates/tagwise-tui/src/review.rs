@@ -671,9 +671,7 @@ impl Review {
             } else {
                 match key {
                     KeyCode::Esc => self.file_editor_cursor = None,
-                    KeyCode::Enter | KeyCode::Tab => {
-                        self.edit_file_row(&rows, cursor, KeyCode::Enter)
-                    }
+                    KeyCode::Enter => self.edit_file_row(&rows, cursor, key),
                     KeyCode::Char('+') => self.edit_file_row(&rows, cursor, key),
                     KeyCode::Delete => {
                         self.message = self
@@ -1535,7 +1533,7 @@ impl Review {
             self.revision_menu = Some(next);
         } else {
             match key {
-                KeyCode::Esc | KeyCode::F(2) => self.revision_menu = None,
+                KeyCode::Esc => self.revision_menu = None,
                 KeyCode::Char('c' | 's') if self.archived => {}
                 KeyCode::Enter | KeyCode::Char('c' | 's') => {
                     let revision_id = self.revisions[cursor].id;
@@ -2766,7 +2764,7 @@ mod tests {
         assert!(view(&review).contains("bpm  128"));
 
         review.key(KeyCode::Home, &mut app);
-        review.key(KeyCode::Tab, &mut app);
+        review.key(KeyCode::Enter, &mut app);
         for (old, new, confirm) in [
             ("First", "Edited artist", KeyCode::Tab),
             ("128", "130", KeyCode::Enter),

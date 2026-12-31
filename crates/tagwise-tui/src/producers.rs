@@ -269,7 +269,8 @@ impl Producers {
                 }
                 _ => {
                     self.message = None;
-                    *cursor = destination(*cursor, templates.len(), key);
+                    *cursor =
+                        crate::list::navigate(*cursor, key, templates.len()).unwrap_or(*cursor);
                 }
             }
         }
@@ -477,7 +478,10 @@ impl Producers {
                         }
                     }
                 }
-                _ => self.picker = Some(destination(cursor, self.ids.len(), key)),
+                _ => {
+                    self.picker =
+                        Some(crate::list::navigate(cursor, key, self.ids.len()).unwrap_or(cursor))
+                }
             }
         }
     }
