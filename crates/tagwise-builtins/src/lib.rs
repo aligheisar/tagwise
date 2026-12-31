@@ -79,7 +79,7 @@ impl Producer for Builtin {
                 kind: ArgumentKind::String { choices: None },
                 value: Some(ArgumentValue::String(DEFAULT_SEPARATOR.into())),
             }]
-        } else if matches!(self, SetAlbumArtist) {
+        } else if matches!(self, SplitArtistTags | SetAlbumArtist) {
             vec![ProducerArgument {
                 name: "separators".into(),
                 description: "Characters used to split combined artist names.".into(),
@@ -152,19 +152,17 @@ impl Producer for Builtin {
         if separator.contains('\0') {
             return Err("separator must not contain NUL".into());
         }
+        let separators = match arguments.get("separators") {
+            Some(ArgumentValue::MultiSelect(separators)) => separators.as_slice(),
+            _ => &[],
+        };
         let mut proposals = Vec::new();
         for file in library.files {
             let kind = match self {
                 Self::SplitArtistTags | Self::CombineArtistTags => {
-                    self.artist_changes(&file, separator)
+                    self.artist_changes(&file, separator, separators)
                 }
-                Self::SetAlbumArtist => {
-                    let Some(ArgumentValue::MultiSelect(separators)) = arguments.get("separators")
-                    else {
-                        return Err("missing artist separators".into());
-                    };
-                    album_artist(&file, separators)
-                }
+                Self::SetAlbumArtist => album_artist(&file, separators),
                 _ => self.title_change(&file),
             };
             if let Some(kind) = kind {
@@ -184,7 +182,12 @@ impl Producer for Builtin {
 }
 
 impl Builtin {
-    fn artist_changes(self, file: &FileSnapshot, separator: &str) -> Option<OperationKind> {
+    fn artist_changes(
+        self,
+        file: &FileSnapshot,
+        separator: &str,
+        separators: &[String],
+    ) -> Option<OperationKind> {
         let extension = Path::new(&file.path)
             .extension()
             .and_then(|ext| ext.to_str())
@@ -199,7 +202,7 @@ impl Builtin {
                 continue;
             };
             let next = match self {
-                Self::SplitArtistTags => split(values, extension == "mp3"),
+                Self::SplitArtistTags => split(values, extension == "mp3", separators),
                 Self::CombineArtistTags if values.len() > 1 => {
                     let joined = values.join(separator);
                     if joined.is_empty() {
@@ -212,6 +215,15 @@ impl Builtin {
             };
             if &next == values {
                 continue;
+            }
+            if matches!(self, Self::SplitArtistTags) && next.len() == values.len() {
+                let mut current: Vec<_> = values.iter().collect();
+                let mut proposed: Vec<_> = next.iter().collect();
+                current.sort_unstable();
+                proposed.sort_unstable();
+                if current == proposed {
+                    continue;
+                }
             }
             tags.insert(field.into(), next);
         }
@@ -259,12 +271,17 @@ fn trim(value: &str) -> &str {
     value.trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
 }
 
-fn split(values: &[String], mp3: bool) -> Vec<String> {
+fn split(values: &[String], mp3: bool, separators: &[String]) -> Vec<String> {
+    let is_separator = |character: char| {
+        separators
+            .iter()
+            .any(|separator| separator.starts_with(character))
+    };
     let mut result: Vec<_> = values
         .iter()
         .flat_map(|value| {
             value
-                .split(|c| c == ',' || (mp3 && c == ';'))
+                .split(is_separator)
                 .map(trim)
                 .filter(|part| !part.is_empty())
                 .map(str::to_owned)
@@ -575,7 +592,7 @@ mod tests {
                     input,
                     Arguments::new()
                 ),
-                [update("artist", &["B; A", "B", "C"])]
+                [update("artist", &["B", "A", "B", "C"])]
             );
         }
         assert_eq!(
@@ -609,11 +626,51 @@ mod tests {
             run(
                 Builtin::SplitArtistTags,
                 "song.mp3",
-                &[("artist", &["A", "B"])],
+                &[("artist", &["B", "A"]), ("album_artist", &["D", "C"])],
                 Arguments::new()
             )
             .is_empty()
         );
+        assert_eq!(
+            run(
+                Builtin::SplitArtistTags,
+                "song.mp3",
+                &[("artist", &["B", "A", "B"])],
+                Arguments::new()
+            ),
+            [update("artist", &["A", "B"])]
+        );
+    }
+
+    #[test]
+    fn splits_both_artist_fields_on_selected_separators() {
+        let tags = [
+            ("artist", &["B, C & A"] as &[_]),
+            ("album_artist", &["D / E; F"] as &[_]),
+        ];
+        for (path, artist, album_artist) in [
+            ("song.flac", ["B, C", "A"], ["D", "E; F"]),
+            ("song.mp3", ["A", "B, C"], ["D", "E; F"]),
+        ] {
+            let arguments = [(
+                "separators".into(),
+                ArgumentValue::MultiSelect(vec!["&".into(), "/".into()]),
+            )]
+            .into();
+            assert_eq!(
+                run(Builtin::SplitArtistTags, path, &tags, arguments),
+                [OperationKind::UpdateTags {
+                    tags: [
+                        ("artist".into(), artist.map(str::to_owned).into()),
+                        (
+                            "album_artist".into(),
+                            album_artist.map(str::to_owned).into()
+                        ),
+                    ]
+                    .into(),
+                }]
+            );
+        }
     }
 
     #[test]
