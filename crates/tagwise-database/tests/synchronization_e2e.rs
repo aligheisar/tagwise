@@ -54,6 +54,10 @@ fn indexes_readable_files_and_retries_failed_files() {
         ),
         "{events:?}"
     );
+    assert!(matches!(
+        events.as_slice(),
+        [.., SyncEvent::Processed(2), SyncEvent::Finished { .. }]
+    ));
     drop(conn);
 
     let mut conn = tagwise_database::open(&db).unwrap();
@@ -424,6 +428,7 @@ fn conditional_scan_reuses_the_index_and_restores_unchanged_returning_tracks() {
         events.as_slice(),
         [
             SyncEvent::Discovered(1),
+            SyncEvent::Processed(1),
             SyncEvent::Finished {
                 indexed: 0,
                 unchanged: 1,

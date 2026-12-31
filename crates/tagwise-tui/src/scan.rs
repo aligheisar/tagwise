@@ -1,6 +1,18 @@
 use ratatui::text::Text;
 use tagwise_app::{Scan, ScanMode};
 
+pub fn progress_ratio(scan: &Scan) -> Option<f64> {
+    if !scan.running() || scan.cancellation_requested() {
+        return None;
+    }
+    let state = scan.progress();
+    let total = state.discovered?;
+    if total == 0 || state.summary.is_some() {
+        return None;
+    }
+    Some(state.processed.min(total) as f64 / total as f64)
+}
+
 pub fn view(scan: &Scan, theme: &crate::theme::Theme) -> Text<'static> {
     use crate::components::{Status, progress};
     if scan.cancelled() {
@@ -54,7 +66,13 @@ pub fn view(scan: &Scan, theme: &crate::theme::Theme) -> Text<'static> {
         return progress("Loading indexed files…", Status::Working, [], theme);
     }
     let activity = state.reading.as_ref().map_or_else(
-        || "Checking the library index…".into(),
+        || {
+            if state.processed == count && count > 0 {
+                "Finalizing the library index…".into()
+            } else {
+                "Checking the library index…".into()
+            }
+        },
         |path| format!("Reading {}", path.to_string_lossy().escape_debug()),
     );
     progress(
