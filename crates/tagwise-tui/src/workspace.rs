@@ -9,7 +9,7 @@ use tagwise_app::Scan;
 
 use crate::{
     apply::Apply,
-    components::{self, Search, SearchQuery},
+    components::{self, Search, SearchQuery, TextInput},
     history::History,
     overview::Overview,
     producers::Producers,
@@ -18,6 +18,12 @@ use crate::{
     theme::Theme,
     welcome::Welcome,
 };
+
+#[derive(Default)]
+pub struct Help {
+    pub scroll: u16,
+    pub search: Option<TextInput>,
+}
 
 pub struct Workspace<'a> {
     pub theme: &'a Theme,
@@ -31,7 +37,7 @@ pub struct Workspace<'a> {
     pub settings: Option<&'a Settings>,
     pub show_inspector: bool,
     pub review_diff_layout: crate::settings::ReviewDiffLayout,
-    pub help: Option<&'a mut u16>,
+    pub help: Option<&'a mut Help>,
     pub search: Option<&'a Search>,
     pub last_find: Option<&'a SearchQuery>,
     pub background_review: Option<&'a Review>,
@@ -571,7 +577,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) -> u16 {
     {
         chat.draw_question(frame, theme);
     }
-    if let Some(scroll) = help {
+    if let Some(help) = help {
         let panel = components::modal::panel(
             frame,
             body,
@@ -581,7 +587,8 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) -> u16 {
             theme.background,
             theme,
         );
-        let [inner, controls] = components::split_footer(panel, 1);
+        let [inner, controls] =
+            components::split_footer(panel, 1 + u16::from(help.search.is_some()));
         let mut lines = vec![Line::styled(section.to_owned(), theme.heading)];
         lines.extend(shortcuts.split("  ·  ").map(|hint| {
             if let Some((keys, action)) = hint.split_once(' ').filter(|_| !hint.ends_with('…')) {
@@ -639,18 +646,36 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) -> u16 {
                     .map(|(keys, action)| help_row(keys, action, theme)),
             );
         }
+        if let Some(query) = help.search.as_ref().map(|input| input.value().trim())
+            && !query.is_empty()
+        {
+            lines = filter_help(lines, &query.to_lowercase());
+            if lines.is_empty() {
+                lines.push(Line::styled("No matching shortcuts", theme.muted));
+            }
+        }
         let paragraph = Paragraph::new(lines)
             .style(theme.text)
             .wrap(Wrap { trim: true });
+        let scroll = &mut help.scroll;
         *scroll = components::clamp_scroll(&paragraph, inner, *scroll);
         frame.render_widget(paragraph.scroll((*scroll, 0)), inner);
-        frame.render_widget(
-            Paragraph::new(Line::styled(
-                "↑↓ Scroll  ·  Ctrl+d/u  ·  PgUp/PgDn  ·  Esc/? Close",
-                theme.muted,
-            )),
-            controls,
-        );
+        let controls = if let Some(input) = &help.search {
+            let [prompt, footer] = components::split_footer(controls, 1);
+            frame.render_widget(
+                Paragraph::new(input.line(Span::styled(" Find / ", theme.accent), theme)),
+                prompt,
+            );
+            footer
+        } else {
+            controls
+        };
+        let hints = if help.search.is_some() {
+            "↑↓ Scroll  ·  Ctrl+d/u  ·  PgUp/PgDn  ·  Esc Clear search"
+        } else {
+            "/ Search  ·  ↑↓ Scroll  ·  Ctrl+d/u  ·  PgUp/PgDn  ·  Esc/? Close"
+        };
+        frame.render_widget(Paragraph::new(hints).style(theme.muted), controls);
         return inner.height;
     }
     apply_height.unwrap_or(height)
@@ -662,4 +687,28 @@ fn help_row(keys: &str, action: &str, theme: &Theme) -> Line<'static> {
         Span::raw("  "),
         Span::raw(action.to_owned()),
     ])
+}
+
+fn filter_help<'a>(lines: Vec<Line<'a>>, query: &str) -> Vec<Line<'a>> {
+    let matches = |line: &Line<'_>| line.to_string().to_lowercase().contains(query);
+    let mut filtered = Vec::new();
+    for group in lines.split(|line| line.width() == 0) {
+        let Some((heading, rows)) = group.split_first() else {
+            continue;
+        };
+        let heading_matches = matches(heading);
+        let rows: Vec<_> = rows
+            .iter()
+            .filter(|row| heading_matches || matches(row))
+            .cloned()
+            .collect();
+        if heading_matches || !rows.is_empty() {
+            if !filtered.is_empty() {
+                filtered.push(Line::raw(""));
+            }
+            filtered.push(heading.clone());
+            filtered.extend(rows);
+        }
+    }
+    filtered
 }
