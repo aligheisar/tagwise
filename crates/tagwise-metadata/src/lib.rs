@@ -16,6 +16,7 @@ use tagwise_core::{Artwork, MetadataSnapshot, Tags};
 use tempfile::NamedTempFile;
 use thiserror::Error;
 
+pub mod repair;
 mod synced_lyrics;
 
 /// Errors surfaced by the metadata adapter without exposing Lofty types.

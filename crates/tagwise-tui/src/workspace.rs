@@ -63,6 +63,8 @@ impl Workspace<'_> {
             (section, review.editing())
         } else if let Some(producers) = self.producers {
             ("Producers", producers.editing())
+        } else if self.overview.is_some_and(Overview::triage_open) {
+            ("Triage", false)
         } else if self.overview.is_some() {
             ("Overview", false)
         } else {
@@ -81,8 +83,10 @@ impl Workspace<'_> {
             screen.searchable()
         } else if let Some(screen) = self.producers {
             screen.searchable()
+        } else if let Some(overview) = self.overview {
+            !overview.triage_open()
         } else {
-            self.overview.is_some() || !self.welcome.editing()
+            !self.welcome.editing()
         }
     }
 }
@@ -133,6 +137,8 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) -> u16 {
         "Review"
     } else if producers.is_some() {
         "Producers"
+    } else if overview.is_some_and(Overview::triage_open) {
+        "Triage"
     } else if overview.is_some() {
         "Overview"
     } else {
@@ -162,8 +168,12 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) -> u16 {
         } else {
             "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  PgUp/PgDn Scroll details  ·  J/K Reorder  ·  a Add producer  ·  cc Replace producer  ·  t Templates  ·  s Save template  ·  Enter Configure  ·  x Run steps  ·  X Run selected  ·  n Create custom  ·  dd/Delete Remove step  ·  u/R Undo/redo  ·  r Refresh  ·  Esc/b Back"
         }
+    } else if overview.is_some_and(Overview::triage_open) {
+        "↑↓ j/k Move  ·  Enter Browse/repair  ·  B Repair group  ·  PgUp/PgDn Scroll details  ·  s Rescan  ·  Esc/b Back"
     } else if overview.is_some() && scan.is_some_and(Scan::running) {
         "↑↓ j/k Browse  ·  Home/gg and End/G First/last  ·  -/+ Collapse/expand  ·  PgUp/PgDn Scroll details  ·  Esc Cancel scan  ·  b Libraries"
+    } else if overview.is_some_and(Overview::has_failures) {
+        "↑↓ j/k Browse  ·  t Triage failed files  ·  s Scan  ·  Esc/b Back"
     } else if overview.is_some() && scan.is_some() {
         "↑↓ j/k Browse  ·  Home/gg and End/G First/last  ·  -/+ Collapse/expand  ·  PgUp/PgDn Scroll details  ·  s Scan  ·  Esc Dismiss scan  ·  b Libraries"
     } else if overview.is_some() {
@@ -313,9 +323,13 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) -> u16 {
 
     let live_query = search.and_then(Search::query);
     let active_apply = apply.filter(|screen| !screen.confirming());
+    let repair_message = overview
+        .filter(|_| section == "Triage")
+        .filter(|_| scan.is_none())
+        .and_then(Overview::triage_message);
     let activity_height = if active_apply.is_some() {
         (workspace.height / 3).clamp(7, 12) + 2 * u16::from(scan.is_some())
-    } else if scan.is_some() {
+    } else if scan.is_some() || repair_message.is_some() {
         5
     } else {
         0
@@ -345,6 +359,25 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) -> u16 {
         frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), details);
         if meter_height > 0 {
             frame.render_widget(components::progress_meter(apply.ratio(), theme), meter);
+        }
+    } else if let Some(message) = repair_message
+        && activity.height >= 3
+    {
+        let inner = components::draw_panel(frame, activity, theme.panel(" Repair "));
+        let ratio = overview
+            .and_then(Overview::triage_progress_ratio)
+            .filter(|_| inner.height >= 2);
+        let [details, meter] = Layout::vertical([
+            Constraint::Min(1),
+            Constraint::Length(u16::from(ratio.is_some())),
+        ])
+        .areas(inner);
+        frame.render_widget(
+            Paragraph::new(message.escape_debug().to_string()).wrap(Wrap { trim: false }),
+            details,
+        );
+        if let Some(ratio) = ratio {
+            frame.render_widget(components::progress_meter(ratio, theme), meter);
         }
     } else if let Some(scan) = scan {
         let inner = components::draw_panel(frame, activity, theme.panel(" Scan "));
@@ -380,6 +413,8 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) -> u16 {
         " Producer configuration "
     } else if producers.is_some() {
         " Producer selection "
+    } else if overview.is_some_and(Overview::triage_open) {
+        " File triage "
     } else if overview.is_some() {
         " Library overview "
     } else {
@@ -555,6 +590,11 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) -> u16 {
                     (title, text)
                 })
             })
+        })
+        .or_else(|| {
+            overview?
+                .triage_confirmation(theme)
+                .map(|text| (" Confirm repair ", text))
         })
         .or_else(|| {
             welcome

@@ -385,6 +385,185 @@ pub fn folder_completions(input: &str) -> Vec<String> {
     matches
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScanRepair {
+    RemoveFrame(&'static str),
+    RemuxMp3,
+}
+
+impl ScanRepair {
+    pub fn for_failure(path: &str, error: &str) -> Option<Self> {
+        if !Path::new(path)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("mp3"))
+        {
+            return None;
+        }
+        let frame = error
+            .split_once("failed to parse frame '")
+            .and_then(|(_, rest)| rest.split_once('\''))
+            .map(|(name, _)| name);
+        if let Some(frame) = ["TIPL", "TYER", "TDEN", "TDRC", "TDRL", "UFID"]
+            .into_iter()
+            .find(|name| Some(*name) == frame)
+        {
+            return Some(Self::RemoveFrame(frame));
+        }
+        if error.contains("no format could be determined")
+            || error.contains(
+                "failed to parse Aac file: file contains an invalid sample frequency index",
+            )
+        {
+            return Some(Self::RemuxMp3);
+        }
+        None
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Self::RemoveFrame(frame) => format!("Remove {frame} frame"),
+            Self::RemuxMp3 => "Remux MP3 without re-encoding".into(),
+        }
+    }
+}
+
+fn remux_mp3(source: &Path, destination: &Path) -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+    use std::process::Command;
+
+    fn ffmpeg(input: &Path) -> Command {
+        let mut command = Command::new("ffmpeg");
+        command
+            .args(["-nostdin", "-v", "error", "-xerror", "-i"])
+            .arg(input)
+            .args(["-map", "0", "-c", "copy"]);
+        command
+    }
+
+    fn checked_output(command: &mut Command) -> anyhow::Result<Vec<u8>> {
+        let output = command
+            .output()
+            .context("Could not run ffmpeg. Install ffmpeg to remux MP3 files")?;
+        ensure!(
+            output.status.success(),
+            "ffmpeg failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        Ok(output.stdout)
+    }
+
+    checked_output(
+        ffmpeg(source)
+            .args(["-id3v2_version", "3", "-f", "mp3", "-y"])
+            .arg(destination),
+    )?;
+    let stream_hashes = |path| checked_output(ffmpeg(path).args(["-f", "streamhash", "-"]));
+    let original = stream_hashes(source)?;
+    ensure!(
+        !original.is_empty() && original == stream_hashes(destination)?,
+        "MP3 remux did not preserve every audio and artwork stream"
+    );
+    Ok(())
+}
+
+impl App {
+    /// Stage and verify a targeted repair before replacing the scanned file.
+    /// Keep an exact backup beside the file for manual restoration.
+    pub fn repair_scan_failure(
+        &self,
+        library: &RegisteredLibrary,
+        relative: &str,
+        expected_error: &str,
+        repair: ScanRepair,
+    ) -> anyhow::Result<PathBuf> {
+        use anyhow::{Context, ensure};
+        use std::{fs, io, io::Seek, path::Component};
+        use tagwise_metadata::LoftyMetadata;
+        use tagwise_operations::capture_state;
+
+        ensure!(
+            ScanRepair::for_failure(relative, expected_error) == Some(repair),
+            "This scan failure requires manual repair"
+        );
+        let transaction = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let available: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM libraries WHERE id=?1 AND root_path=?2 AND active=1)
+             AND NOT EXISTS(SELECT 1 FROM operation_batches WHERE library_id=?1 AND state='applying')",
+            [&library.id, &library.root],
+            |row| row.get(0),
+        )?;
+        ensure!(available, "Library is unavailable for repair");
+        let relative = Path::new(relative);
+        ensure!(
+            relative
+                .components()
+                .all(|part| matches!(part, Component::Normal(_))),
+            "Invalid indexed path"
+        );
+        let root = Path::new(&library.root);
+        let source = root.join(relative);
+        ensure!(source.canonicalize()? == source, "File path has changed");
+        let parent = source.parent().context("File has no parent directory")?;
+        let before = capture_state(&source, true)?;
+        let mut input = fs::File::open(&source)?;
+        let metadata = input.metadata()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            ensure!(metadata.nlink() == 1, "File has multiple hard links");
+        }
+        let actual_error = LoftyMetadata.read_summary(&mut input).err();
+        ensure!(
+            actual_error
+                .as_ref()
+                .is_some_and(|error| error.to_string() == expected_error),
+            "Scan failure changed. Rescan before repairing"
+        );
+        let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+        match repair {
+            ScanRepair::RemoveFrame(frame) => {
+                tagwise_metadata::repair::stage_id3_frame_removal(
+                    &mut input,
+                    staged.as_file_mut(),
+                    frame,
+                )?;
+            }
+            ScanRepair::RemuxMp3 => {
+                remux_mp3(&source, staged.path())?;
+                LoftyMetadata.read_summary(&mut fs::File::open(staged.path())?)?;
+            }
+        }
+        staged.as_file().set_permissions(metadata.permissions())?;
+        staged.as_file().sync_all()?;
+
+        let mut backup = tempfile::Builder::new()
+            .prefix(".tagwise-repair-")
+            .suffix(".backup")
+            .tempfile_in(parent)?;
+        input.rewind()?;
+        io::copy(&mut input, backup.as_file_mut())?;
+        backup.as_file().set_permissions(metadata.permissions())?;
+        backup.as_file().sync_all()?;
+        ensure!(
+            capture_state(backup.path(), true)?.content_hash == before.content_hash
+                && capture_state(&source, true)? == before
+                && source.canonicalize()? == source,
+            "File changed while preparing repair"
+        );
+        let (_, backup_path) = backup.keep()?;
+        staged.persist(&source).with_context(|| {
+            format!(
+                "Could not install repair. Original backup: {}",
+                backup_path.display()
+            )
+        })?;
+        Ok(backup_path)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -20,5 +20,4 @@ tagwise-producer-manager = { path = "../tagwise-producer-manager" }
 tagwise-review = { path = "../tagwise-review" }
 tracing.workspace = true
 
-[dev-dependencies]
 tempfile = "3"

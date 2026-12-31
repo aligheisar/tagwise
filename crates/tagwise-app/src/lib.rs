@@ -15,6 +15,7 @@ mod review;
 mod settings;
 mod tags;
 mod templates;
+mod triage;
 
 use std::path::{Path, PathBuf};
 
@@ -26,8 +27,8 @@ pub use tagwise_producer_manager::{ProducerRun, ProposalSummary};
 
 pub use assistant::{AssistantEvent, ModelDiscovery, set_ai_endpoint};
 pub use library::{
-    FolderState, LibraryIndex, Scan, ScanMode, ScanProgress, folder_completions, folder_state,
-    folder_status, resolve_folder_input,
+    FolderState, LibraryIndex, Scan, ScanMode, ScanProgress, ScanRepair, folder_completions,
+    folder_state, folder_status, resolve_folder_input,
 };
 pub use producers::{OrderedProducers, ProducerCatalog, ProducerRunHistory, RunEstimate};
 pub use review::{
@@ -41,6 +42,10 @@ pub use tags::{
     tag_values,
 };
 pub use templates::{Template, TemplateStep};
+pub use triage::{
+    BatchReport as TriageBatchReport, BatchWorker as TriageBatchWorker, TriageFailure, TriageGroup,
+    TriageState,
+};
 
 pub use tagwise_builtins::organization_tags;
 pub use tagwise_core as domain;
