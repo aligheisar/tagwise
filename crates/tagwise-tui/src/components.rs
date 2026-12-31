@@ -522,6 +522,7 @@ pub enum Status {
     Muted,
     Working,
     Success,
+    Warning,
     Error,
 }
 
@@ -529,7 +530,7 @@ impl Status {
     pub fn style(&self, theme: &Theme) -> ratatui::style::Style {
         match self {
             Self::Muted => theme.muted,
-            Self::Working => theme.warning,
+            Self::Working | Self::Warning => theme.warning,
             Self::Success => theme.success,
             Self::Error => theme.danger,
         }

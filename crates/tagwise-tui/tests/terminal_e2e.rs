@@ -409,12 +409,16 @@ fn scans_audio_and_refreshes_the_overview() {
         include_bytes!("../../tagwise-metadata/tests/fixtures/silence.mp3"),
     )
     .unwrap();
+    std::fs::write(root.join("broken.mp3"), b"not audio").unwrap();
     let output = run_terminal_steps(
         data.path(),
         Some(&root),
-        &[("complete", b"\r"), ("scanned.mp3", b"q")],
+        &[("1 failed", b"\r"), ("Scan error:", b"q")],
     );
     let screen = String::from_utf8_lossy(&output);
+    assert!(screen.contains("1 failed"), "{screen}");
+    assert!(screen.contains("[failed]"), "{screen}");
+    assert!(screen.contains("scanned.mp3"), "{screen}");
     assert!(screen.contains("indexed"), "{screen}");
     let mut conn = tagwise_database::open(data.path().join("tagwise.sqlite3")).unwrap();
     let library = tagwise_database::LibraryService::new(&mut conn)
@@ -423,6 +427,51 @@ fn scans_audio_and_refreshes_the_overview() {
         .unwrap();
     let files = tagwise_database::indexed_files(&conn, &library.id).unwrap();
     assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, "scanned.mp3");
+}
+
+#[test]
+fn can_switch_screens_while_a_library_scan_is_running() {
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path().join("Music");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(
+        root.join("scanned.mp3"),
+        include_bytes!("../../tagwise-metadata/tests/fixtures/silence.mp3"),
+    )
+    .unwrap();
+    let db = data.path().join("tagwise.sqlite3");
+    let mut conn = tagwise_database::open(&db).unwrap();
+    let mut service = tagwise_database::LibraryService::new(&mut conn);
+    service
+        .register("music", "Music", &root, "2026-01-01")
+        .unwrap();
+    service.select("music").unwrap();
+
+    // Keep the scan worker waiting for the write lock while navigating.
+    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let unlock = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(2));
+        conn.execute_batch("COMMIT").unwrap();
+    });
+    let output = run_terminal_steps(
+        data.path(),
+        None,
+        &[
+            ("Library selection", b"2"),
+            ("No indexed files yet", b"s"),
+            ("Cancel scan", b"5"),
+            ("Scan complete", b"q"),
+        ],
+    );
+    let screen = String::from_utf8_lossy(&output);
+    assert!(
+        screen.find("Press a to add a producer").unwrap() < screen.find("Scan complete").unwrap(),
+        "{screen}",
+    );
+    unlock.join().unwrap();
+    let conn = tagwise_database::open(&db).unwrap();
+    let files = tagwise_database::indexed_files(&conn, "music").unwrap();
     assert_eq!(files[0].path, "scanned.mp3");
 }
 
@@ -460,11 +509,19 @@ fn adds_duplicate_producer_steps_from_an_empty_selection() {
         "Alpha Producer",
         serde_json::json!([]),
     );
+    let source = data.path().join("plugins/alpha/src/main.rs");
+    let program = std::fs::read_to_string(&source).unwrap().replace(
+        "fn main() {",
+        "fn main() { std::thread::sleep(std::time::Duration::from_secs(1));",
+    );
+    std::fs::write(source, program).unwrap();
     let output = run_terminal_steps(
         data.path(),
         None,
         &[
             ("\x1b[?25l", b"\x1b[Zp"),
+            ("Discovering producers", b"1"),
+            ("Producer work in progress", b"5"),
             ("Press a to add a producer", b"a"),
             ("Alpha Producer", b"\r"),
             ("1. Alpha Producer", b"a"),
@@ -628,7 +685,10 @@ use std::io::Read;
 fn main() {{
     let mut request = String::new();
     std::io::stdin().read_to_string(&mut request).unwrap();
-    if request.contains("\"describe\"") {{ describe(); }} else {{ println!("{{}}", {:?}); }}
+    if request.contains("\"describe\"") {{ describe(); }} else {{
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        println!("{{}}", {:?});
+    }}
 }}
 "#,
         response.to_string()
@@ -643,6 +703,8 @@ fn main() {{
             ("Press a to add a producer", b"a"),
             ("Reviewer", b"\r"),
             ("1. Reviewer", b"x"),
+            ("Generating proposals", b"4"),
+            ("Proposal run finished", b"3"),
             ("Pending", b"-"),
             ("▸", b"+"),
             ("Pending", b"j"),

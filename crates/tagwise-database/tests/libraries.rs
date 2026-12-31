@@ -58,6 +58,15 @@ fn upgrades_version_one_database() {
     conn.execute_batch(
         "CREATE TABLE libraries(id TEXT PRIMARY KEY, name TEXT NOT NULL, root_path TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL);
          INSERT INTO libraries VALUES('x','X','/x','now');
+         CREATE TABLE files(
+             id TEXT PRIMARY KEY,
+             library_id TEXT NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+             path TEXT NOT NULL,
+             size INTEGER NOT NULL,
+             modified_at TEXT,
+             missing INTEGER NOT NULL DEFAULT 0 CHECK(missing IN (0,1)),
+             UNIQUE(library_id,path)
+         );
          CREATE TABLE operation_batches(id TEXT PRIMARY KEY, library_id TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL);
          CREATE TABLE operations (
              id TEXT PRIMARY KEY,

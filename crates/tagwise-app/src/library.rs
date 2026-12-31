@@ -12,7 +12,7 @@ use std::path::Path;
 use rusqlite::Connection;
 use tagwise_core::IndexedFile;
 use tagwise_database::{
-    LibraryService, RegisteredLibrary, Result, SyncEvent, indexed_file_summaries,
+    LibraryService, RegisteredLibrary, Result, SyncEvent, overview_file_summaries,
 };
 
 use crate::App;
@@ -25,7 +25,7 @@ pub struct LibraryIndex {
 
 impl LibraryIndex {
     fn load(conn: &Connection, library: RegisteredLibrary) -> Self {
-        let (files, error) = match indexed_file_summaries(conn, &library.id) {
+        let (files, error) = match overview_file_summaries(conn, &library.id) {
             Ok(files) => (files, None),
             Err(error) => (Vec::new(), Some(error.to_string())),
         };
@@ -40,7 +40,7 @@ impl LibraryIndex {
 pub struct ScanProgress {
     pub discovered: Option<usize>,
     pub reading: Option<PathBuf>,
-    pub summary: Option<(usize, usize, usize)>,
+    pub summary: Option<(usize, usize, usize, usize)>,
 }
 
 impl App {
@@ -77,7 +77,7 @@ impl App {
 struct Progress {
     discovered: Option<usize>,
     reading: Option<PathBuf>,
-    summary: Option<(usize, usize, usize)>,
+    summary: Option<(usize, usize, usize, usize)>,
     preview: Option<LibraryIndex>,
 }
 
@@ -90,8 +90,9 @@ impl Progress {
                 indexed,
                 unchanged,
                 missing,
+                failed,
             } => {
-                self.summary = Some((indexed, unchanged, missing));
+                self.summary = Some((indexed, unchanged, missing, failed));
             }
             SyncEvent::Error(_) => {}
         }
@@ -255,6 +256,13 @@ impl Scan {
         self.cancel.store(true, Ordering::Relaxed);
     }
 
+    pub fn cancel_and_wait(mut self) {
+        self.cancel();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+
     pub fn running(&self) -> bool {
         self.worker.is_some()
     }
@@ -399,8 +407,9 @@ mod tests {
             indexed: 2,
             unchanged: 1,
             missing: 1,
+            failed: 1,
         });
-        assert_eq!(progress.summary, Some((2, 1, 1)));
+        assert_eq!(progress.summary, Some((2, 1, 1, 1)));
     }
 
     #[cfg(unix)]

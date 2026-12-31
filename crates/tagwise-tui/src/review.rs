@@ -79,6 +79,7 @@ pub struct Review {
     missing_paths: HashSet<String>,
     album_counts: HashMap<(String, String), usize>,
     generation: Option<JoinHandle<Result<String>>>,
+    generated_review: Option<JoinHandle<Result<Box<Self>>>>,
     generation_cancel: Option<Cancel>,
     generation_events: Option<std::sync::mpsc::Receiver<String>>,
     generation_stages: std::collections::VecDeque<String>,
@@ -122,6 +123,7 @@ impl Review {
             missing_paths: HashSet::new(),
             album_counts: HashMap::new(),
             generation: None,
+            generated_review: None,
             generation_cancel: None,
             generation_events: None,
             generation_stages: Default::default(),
@@ -253,7 +255,11 @@ impl Review {
     }
 
     pub fn running(&self) -> bool {
-        self.generation.is_some()
+        self.generation.is_some() || self.generated_review.is_some()
+    }
+
+    pub fn library(&self) -> &str {
+        &self.library
     }
     pub fn editing(&self) -> bool {
         self.tag_summary.is_some()
@@ -263,8 +269,7 @@ impl Review {
     }
 
     pub fn blocks_navigation(&self) -> bool {
-        self.running()
-            || self.editing_proposal()
+        self.editing_proposal()
             || self.revision_menu.is_some()
             || self.assistant.focused
             || self
@@ -325,7 +330,23 @@ impl Review {
             }
         }
 
-        self.ai_enabled = app.ai_config().is_ok_and(|config| config.enabled);
+        if self
+            .generated_review
+            .as_ref()
+            .is_some_and(|worker| worker.is_finished())
+        {
+            match self.generated_review.take().unwrap().join() {
+                Ok(Ok(mut loaded)) => {
+                    loaded.initial_review = self.initial_review;
+                    *self = *loaded;
+                }
+                Ok(Err(error)) => self.message = Some(error.to_string()),
+                Err(_) => self.message = Some("Review loading stopped unexpectedly".into()),
+            }
+        }
+        if !self.running() {
+            self.ai_enabled = app.ai_config().is_ok_and(|config| config.enabled);
+        }
         if self.assistant.poll() && !self.historical {
             self.reload_active(app);
             self.focus_assistant_proposal();
@@ -339,7 +360,19 @@ impl Review {
             self.generation_cancel = None;
             self.generation_events = None;
             match self.generation.take().unwrap().join() {
-                Ok(Ok(id)) => self.load(app, Some(&id)),
+                Ok(Ok(id)) => {
+                    self.generation_stages
+                        .push_back("Loading proposals for review".into());
+                    let library = self.library.clone();
+                    match app.start_background("tagwise-load-generated-review", move |app| {
+                        let mut screen = Box::new(Self::new(library));
+                        screen.load(app, Some(&id));
+                        Ok(screen)
+                    }) {
+                        Ok(worker) => self.generated_review = Some(worker),
+                        Err(error) => self.message = Some(error.to_string()),
+                    }
+                }
                 Ok(Err(error)) => {
                     tracing::warn!(library = %self.library, %error, "proposal generation failed");
                     self.message = Some(error.to_string());
@@ -474,7 +507,7 @@ impl Review {
             )
             .into();
         } else if self.running() {
-            "Generating proposals…  ·  F4 Cancel"
+            "Generating proposals…  ·  F4 Cancel  ·  Esc/b Back"
         } else if let Some(summary) = &self.tag_summary {
             summary.shortcuts()
         } else if let Some(editor) = &self.metadata_editor {

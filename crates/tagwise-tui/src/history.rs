@@ -90,6 +90,10 @@ impl History {
             .position(|&(index, _)| self.batches[index].0 == id)
     }
 
+    pub fn library(&self) -> &str {
+        &self.library
+    }
+
     pub fn running(&self) -> bool {
         self.worker.is_some()
     }
@@ -191,7 +195,7 @@ impl History {
 
     pub fn shortcuts(&self) -> &'static str {
         if self.running() {
-            "Rolling back…"
+            "Rolling back…  ·  Esc/b Back"
         } else if self.confirming() {
             "y OK  ·  n No"
         } else if self.detail.is_some() {

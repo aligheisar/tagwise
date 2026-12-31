@@ -5,8 +5,8 @@ use crossterm::event::KeyCode;
 use ratatui::text::{Line, Span, Text};
 use tagwise_app::domain::{ArgumentKind, ArgumentValue, ProducerArgument};
 use tagwise_app::{
-    AI_INSTRUCTION_PRESETS, AI_INSTRUCTIONS_ID, App, ProducerCatalog, ProducerMetadata,
-    ProducerStep, Template,
+    AI_INSTRUCTION_PRESETS, AI_INSTRUCTIONS_ID, App, OrderedProducers, ProducerCatalog,
+    ProducerMetadata, ProducerStep, RunEstimate, Template,
 };
 
 use crate::{
@@ -27,11 +27,13 @@ pub struct PendingRun {
 pub struct Producers {
     config: Option<Config>,
     pending_run: Option<PendingRun>,
+    estimating: Option<JoinHandle<Result<PendingRun>>>,
     removing: Option<String>,
     creation: Option<Config>,
     creating: Option<JoinHandle<Result<()>>>,
-    worker: Option<JoinHandle<Result<ProducerCatalog>>>,
+    worker: Option<JoinHandle<Result<OrderedProducers>>>,
     catalog: Arc<ProducerCatalog>,
+    catalog_invalidated: bool,
     ids: Vec<String>,
     cursor: usize,
     details_scroll: Cell<u16>,
@@ -55,7 +57,7 @@ fn destination(cursor: usize, len: usize, key: KeyCode) -> usize {
 
 impl Producers {
     pub fn start(app: &App) -> Self {
-        let spawn = app.start_producer_discovery();
+        let spawn = app.start_ordered_producer_discovery();
         let (worker, message) = match spawn {
             Ok(worker) => (Some(worker), None),
             Err(error) => (None, Some(error.to_string())),
@@ -63,11 +65,13 @@ impl Producers {
         Self {
             config: None,
             pending_run: None,
+            estimating: None,
             removing: None,
             creation: None,
             creating: None,
             worker,
             catalog: Arc::new(ProducerCatalog::default()),
+            catalog_invalidated: false,
             ids: Vec::new(),
             cursor: 0,
             details_scroll: Cell::new(0),
@@ -515,17 +519,31 @@ impl Producers {
         catalog: Arc<ProducerCatalog>,
         steps: Vec<ProducerStep>,
     ) -> Result<Option<PendingRun>> {
-        let estimate = app.estimate_run(library, &steps)?;
-        let mut run = PendingRun {
+        let run = PendingRun {
             library: library.into(),
             catalog,
             steps,
             detail: String::new(),
             estimated_scope: String::new(),
         };
-        let Some(estimate) = estimate else {
+        if !run
+            .steps
+            .iter()
+            .any(|step| step.producer_id == AI_INSTRUCTIONS_ID)
+        {
             return Ok(Some(run));
-        };
+        }
+        self.estimating = Some(app.start_background("tagwise-run-estimate", move |app| {
+            let mut run = run;
+            if let Some(estimate) = app.estimate_run(&run.library, &run.steps)? {
+                Self::describe_estimate(&mut run, estimate);
+            }
+            Ok(run)
+        })?);
+        Ok(None)
+    }
+
+    fn describe_estimate(run: &mut PendingRun, estimate: RunEstimate) {
         run.detail = format!(
             "{} indexed tracks in {} folders · {} · {}",
             estimate.tracks,
@@ -542,8 +560,6 @@ impl Producers {
             "Track-page estimate {} model requests · Maximum {}. The planner may choose another mode. Evidence may include {evidence}.",
             estimate.estimated_requests, estimate.max_requests
         );
-        self.pending_run = Some(run);
-        Ok(None)
     }
 
     pub fn has_run_preview(&self) -> bool {
@@ -558,6 +574,10 @@ impl Producers {
         self.message = Some(message.into());
     }
 
+    pub fn invalidate_catalog(&mut self) {
+        self.catalog_invalidated = true;
+    }
+
     pub fn refresh(&mut self, app: &App) {
         let mut refreshed = Self::start(app);
         refreshed.steps = std::mem::take(&mut self.steps);
@@ -569,10 +589,32 @@ impl Producers {
     }
 
     pub fn loading(&self) -> bool {
-        self.worker.is_some() || self.creating.is_some()
+        self.worker.is_some() || self.creating.is_some() || self.estimating.is_some()
     }
 
-    pub fn update(&mut self, app: &App) {
+    pub fn update(&mut self, app: &App, active_library: Option<&str>) {
+        if self
+            .estimating
+            .as_ref()
+            .is_some_and(|worker| worker.is_finished())
+        {
+            match self.estimating.take().unwrap().join() {
+                Ok(Ok(run)) if Some(run.library.as_str()) == active_library => {
+                    self.pending_run = Some(run)
+                }
+                Ok(Ok(_)) => self
+                    .show_message("Active library changed. Run the steps again to preview them."),
+                Ok(Err(error)) => self.show_message(&error.to_string()),
+                Err(_) => self.show_message("Run estimate stopped unexpectedly"),
+            }
+        }
+        if self
+            .pending_run
+            .as_ref()
+            .is_some_and(|run| Some(run.library.as_str()) != active_library)
+        {
+            self.pending_run = None;
+        }
         if self
             .creating
             .as_ref()
@@ -600,21 +642,19 @@ impl Producers {
             .is_some_and(|worker| worker.is_finished())
         {
             match self.worker.take().unwrap().join() {
-                Ok(Ok(catalog)) => {
-                    match app.ordered_producer_ids(&catalog) {
-                        Ok(ids) => {
-                            self.ids = ids;
-                            if let Some(cursor) = &mut self.picker {
-                                *cursor = (*cursor).min(self.ids.len().saturating_sub(1));
-                            }
-                        }
-                        Err(error) => self.message = Some(error.to_string()),
+                Ok(Ok((catalog, ids))) => {
+                    self.ids = ids;
+                    if let Some(cursor) = &mut self.picker {
+                        *cursor = (*cursor).min(self.ids.len().saturating_sub(1));
                     }
                     self.catalog = Arc::new(catalog);
                 }
                 Ok(Err(error)) => self.message = Some(error.to_string()),
                 Err(_) => self.message = Some("Producer discovery stopped unexpectedly".into()),
             }
+        }
+        if self.catalog_invalidated && !self.loading() && !self.editing() {
+            self.refresh(app);
         }
     }
 
@@ -730,6 +770,9 @@ impl Producers {
     }
 
     pub fn view(&self, height: u16, theme: &crate::theme::Theme) -> Text<'static> {
+        if self.estimating.is_some() {
+            return Text::from("Estimating AI run…");
+        }
         if self.creating.is_some() {
             return Text::from("Creating custom producer…");
         }

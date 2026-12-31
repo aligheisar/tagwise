@@ -2,7 +2,7 @@ use tagwise_database::{LibraryService, SyncEvent, synchronize};
 use tagwise_metadata::LoftyMetadata;
 
 #[test]
-fn indexes_refreshes_and_preserves_state_on_failure() {
+fn indexes_readable_files_and_retries_failed_files() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("index.sqlite");
     let music = dir.path().join("music");
@@ -26,36 +26,76 @@ fn indexes_refreshes_and_preserves_state_on_failure() {
         Some(SyncEvent::Finished { unchanged: 1, .. })
     ));
     std::fs::write(music.join("bad.mp3"), b"not audio").unwrap();
+    std::fs::write(
+        music.join("new.flac"),
+        include_bytes!("../../tagwise-metadata/tests/fixtures/silence.flac"),
+    )
+    .unwrap();
     std::fs::remove_file(music.join("a.mp3")).unwrap();
-    assert!(synchronize(&mut conn, "one", &LoftyMetadata, |_| {}).is_err());
-    let missing: bool = conn
-        .query_row(
-            "SELECT missing FROM files WHERE library_id='one'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert!(!missing);
-    std::fs::remove_file(music.join("bad.mp3")).unwrap();
-    synchronize(&mut conn, "one", &LoftyMetadata, |_| {}).unwrap();
+    events.clear();
+    tagwise_database::synchronize_cancellable(
+        &mut conn,
+        "one",
+        &LoftyMetadata,
+        4,
+        || false,
+        |e| events.push(e),
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            events.last(),
+            Some(SyncEvent::Finished {
+                indexed: 1,
+                unchanged: 0,
+                missing: 1,
+                failed: 1
+            })
+        ),
+        "{events:?}"
+    );
     drop(conn);
-    let conn = tagwise_database::open(&db).unwrap();
-    let missing: bool = conn
-        .query_row(
-            "SELECT missing FROM files WHERE library_id='one'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert!(missing);
-    drop(conn);
-    std::fs::write(music.join("a.mp3"), fixture).unwrap();
-    std::fs::write(music.join("new.mp3"), fixture).unwrap();
+
     let mut conn = tagwise_database::open(&db).unwrap();
+    let overview = tagwise_database::overview_file_summaries(&conn, "one").unwrap();
+    assert_eq!(overview.len(), 3);
+    assert!(overview[0].0.missing);
+    let failed = &overview[1].0;
+    assert_eq!(failed.path, "bad.mp3");
+    assert!(!failed.missing);
+    assert!(failed.scan_error.as_deref().unwrap().contains("parse"));
+    assert!(failed.metadata.tags.is_empty());
+    assert!(failed.state.content_hash.is_none());
+    assert_eq!(
+        tagwise_database::indexed_files_for_tags(&conn, "one")
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        tagwise_database::indexed_files(&conn, "one").unwrap().len(),
+        2
+    );
+
+    std::fs::write(music.join("bad.mp3"), fixture).unwrap();
     synchronize(&mut conn, "one", &LoftyMetadata, |_| {}).unwrap();
-    let files = tagwise_database::indexed_files(&conn, "one").unwrap();
-    assert_eq!(files.len(), 2);
-    assert!(files.iter().all(|file| !file.missing));
+    let recovered = tagwise_database::overview_file_summaries(&conn, "one").unwrap();
+    assert_eq!(recovered[1].0.id, failed.id);
+    assert!(recovered[1].0.scan_error.is_none());
+    assert!(recovered[1].0.state.content_hash.is_some());
+
+    // A previously indexed file must lose its usable snapshot if a later scan fails.
+    std::fs::write(music.join("bad.mp3"), b"not audio again").unwrap();
+    synchronize(&mut conn, "one", &LoftyMetadata, |_| {}).unwrap();
+    let overview = tagwise_database::overview_file_summaries(&conn, "one").unwrap();
+    assert_eq!(overview[1].0.id, failed.id);
+    assert!(overview[1].0.state.content_hash.is_none());
+    assert_eq!(
+        tagwise_database::indexed_files_for_tags(&conn, "one")
+            .unwrap()
+            .len(),
+        2
+    );
 }
 
 #[test]
@@ -368,6 +408,7 @@ fn conditional_scan_reuses_the_index_and_restores_unchanged_returning_tracks() {
                 indexed: 0,
                 unchanged: 1,
                 missing: 0,
+                failed: 0,
             }
         ]
     ));

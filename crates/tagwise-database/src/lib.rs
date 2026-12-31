@@ -5,7 +5,7 @@ use thiserror::Error;
 
 pub mod review_store;
 
-const SCHEMA_VERSION: i64 = 20;
+const SCHEMA_VERSION: i64 = 21;
 const TAG_INDEX_FIELD_SET_VERSION: i64 = 2;
 
 #[derive(Debug, Error)]
@@ -16,6 +16,8 @@ pub enum DatabaseError {
     NewerSchema { found: i64, supported: i64 },
     #[error("filesystem error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("{0}")]
+    ScanMetadata(#[from] tagwise_metadata::MetadataError),
     #[error("scan cancelled")]
     ScanCancelled,
     #[error("{0}")]
@@ -290,6 +292,19 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
              DROP TABLE old_review_positions;",
         )?;
         tx.pragma_update(None, "user_version", 20)?;
+        tx.commit()?;
+    }
+    if version < 21 {
+        let tx = conn.transaction()?;
+        let has_scan_error: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('files') WHERE name='scan_error')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_scan_error {
+            tx.execute("ALTER TABLE files ADD COLUMN scan_error TEXT", [])?;
+        }
+        tx.pragma_update(None, "user_version", 21)?;
         tx.commit()?;
     }
     Ok(())
@@ -698,12 +713,12 @@ pub enum SyncEvent {
         indexed: usize,
         unchanged: usize,
         missing: usize,
+        failed: usize,
     },
     Error(String),
 }
 
-/// Index a library atomically. Any discovery or metadata error aborts the scan;
-/// existing snapshots and missing flags are left intact.
+/// Index a library atomically, recording unreadable files alongside successful reads.
 pub fn synchronize(
     conn: &mut Connection,
     library_id: &str,
@@ -750,7 +765,7 @@ fn discovery_matches_index(
          JOIN file_tag_index t ON t.file_id=f.id
          JOIN file_content_hashes h ON h.file_id=f.id
          WHERE f.library_id=?1 AND f.path=?2 AND f.size=?3 AND f.modified_at=?4
-         AND f.missing=0 AND t.field_set_version=?5)",
+         AND f.missing=0 AND f.scan_error IS NULL AND t.field_set_version=?5)",
     )?;
     for file in &scan.files {
         if cancelled() {
@@ -861,7 +876,7 @@ fn scan_input<'a>(
     tx.prepare_cached("INSERT INTO sync_seen(path) VALUES (?1)")?
         .execute([path])?;
     let current: Option<(String, Option<String>, bool)> = tx.prepare_cached(
-        "SELECT f.id, CASE WHEN f.size=?3 AND f.modified_at=?4 AND t.field_set_version=?5 THEN h.content_hash END, f.missing
+        "SELECT f.id, CASE WHEN f.scan_error IS NULL AND f.size=?3 AND f.modified_at=?4 AND t.field_set_version=?5 THEN h.content_hash END, f.missing
          FROM files f LEFT JOIN file_tag_index t ON t.file_id=f.id
          LEFT JOIN file_content_hashes h ON h.file_id=f.id WHERE f.library_id=?1 AND f.path=?2",
     )?.query_row(
@@ -907,12 +922,7 @@ fn read_scan_input(
     ensure_unchanged(file, &std::fs::symlink_metadata(&file.path)?)?;
     ensure_unchanged(file, &before)?;
     let hash = hash_file(&mut audio, cancelled)?;
-    let snapshot = metadata.read(&file.path).map_err(|e| {
-        DatabaseError::Invalid(format!(
-            "metadata read failed at {}: {e}",
-            file.path.display()
-        ))
-    })?;
+    let snapshot = metadata.read(&file.path);
     let after = std::fs::symlink_metadata(&file.path)?;
     ensure_unchanged(file, &after)?;
 
@@ -941,6 +951,7 @@ fn read_scan_input(
         }
         ensure_unchanged(file, &std::fs::symlink_metadata(&file.path)?)?;
     }
+    let snapshot = snapshot?;
     Ok(Some(IndexedMetadata {
         snapshot_json: serde_json::to_string(&snapshot)
             .map_err(|e| DatabaseError::Invalid(e.to_string()))?,
@@ -1043,6 +1054,7 @@ fn synchronize_inner(
     let mut readers = None;
     let mut indexed = 0;
     let mut unchanged = 0;
+    let mut failed = 0;
     let mut added_files = false;
     for files in scan.files.chunks(concurrency.clamp(1, 256)) {
         if cancelled() {
@@ -1062,7 +1074,7 @@ fn synchronize_inner(
                 inputs
                     .iter()
                     .map(|input| read_scan_input(input, metadata, cancelled))
-                    .collect::<Result<Vec<_>>>()?
+                    .collect::<Vec<_>>()
             } else {
                 use rayon::prelude::*;
 
@@ -1076,13 +1088,12 @@ fn synchronize_inner(
                             .map_err(|error| DatabaseError::Invalid(error.to_string()))?,
                     ),
                 };
-                let results: Vec<_> = pool.install(|| {
+                pool.install(|| {
                     inputs
                         .par_iter()
                         .map(|input| read_scan_input(input, metadata, cancelled))
                         .collect()
-                });
-                results.into_iter().collect::<Result<Vec<_>>>()?
+                })
             };
         for (input, result) in inputs.into_iter().zip(results) {
             let ScanInput {
@@ -1093,13 +1104,22 @@ fn synchronize_inner(
                 missing,
                 ..
             } = input;
-            let Some(metadata) = result else {
-                if missing {
-                    tx.prepare_cached("UPDATE files SET missing=0 WHERE id=?1")?
-                        .execute([id])?;
+            let (metadata, scan_error) = match result {
+                Ok(None) => {
+                    if missing {
+                        tx.prepare_cached("UPDATE files SET missing=0 WHERE id=?1")?
+                            .execute([id])?;
+                    }
+                    unchanged += 1;
+                    continue;
                 }
-                unchanged += 1;
-                continue;
+                Ok(Some(metadata)) => (Some(metadata), None),
+                Err(error @ (DatabaseError::Io(_) | DatabaseError::ScanMetadata(_))) => {
+                    tracing::warn!(target: "tagwise::scan", library_id, path, %error, "file could not be indexed");
+                    failed += 1;
+                    (None, Some(error.to_string()))
+                }
+                Err(error) => return Err(error),
             };
             let id = match id {
                 Some(id) => id,
@@ -1112,7 +1132,16 @@ fn synchronize_inner(
                     id
                 }
             };
-            tx.prepare_cached("INSERT INTO files(id,library_id,path,size,modified_at,missing) VALUES (?1,?2,?3,?4,?5,0) ON CONFLICT(id) DO UPDATE SET size=excluded.size,modified_at=excluded.modified_at,missing=0")?.execute(params![id,library_id,path,size,modified])?;
+            tx.prepare_cached(
+                "INSERT INTO files(id,library_id,path,size,modified_at,missing,scan_error)
+                 VALUES (?1,?2,?3,?4,?5,0,?6)
+                 ON CONFLICT(id) DO UPDATE SET size=excluded.size,modified_at=excluded.modified_at,
+                     missing=0,scan_error=excluded.scan_error",
+            )?
+            .execute(params![id, library_id, path, size, modified, scan_error])?;
+            let Some(metadata) = metadata else {
+                continue;
+            };
             tx.prepare_cached("INSERT INTO file_metadata(file_id,snapshot_json,captured_at) VALUES (?1,?2,datetime('now')) ON CONFLICT(file_id) DO UPDATE SET snapshot_json=excluded.snapshot_json,captured_at=excluded.captured_at")?.execute(params![id,metadata.snapshot_json])?;
             tx.prepare_cached("INSERT INTO file_tag_index(file_id,tags_json,artwork_count,field_set_version) VALUES (?1,?2,?3,?4) ON CONFLICT(file_id) DO UPDATE SET tags_json=excluded.tags_json,artwork_count=excluded.artwork_count,field_set_version=excluded.field_set_version")?.execute(params![id,metadata.tags_json,metadata.artwork_count,TAG_INDEX_FIELD_SET_VERSION])?;
             tx.prepare_cached("INSERT INTO file_content_hashes(file_id,content_hash) VALUES (?1,?2) ON CONFLICT(file_id) DO UPDATE SET content_hash=excluded.content_hash")?.execute(params![id,metadata.hash])?;
@@ -1128,11 +1157,12 @@ fn synchronize_inner(
     }
     check_root()?;
     tx.commit()?;
-    tracing::info!(target: "tagwise::scan", library_id, indexed, unchanged, missing, duration_ms = indexing.elapsed().as_secs_f64() * 1000.0, "indexing finished");
+    tracing::info!(target: "tagwise::scan", library_id, indexed, unchanged, missing, failed, duration_ms = indexing.elapsed().as_secs_f64() * 1000.0, "indexing finished");
     event(SyncEvent::Finished {
         indexed,
         unchanged,
         missing,
+        failed,
     });
     Ok(true)
 }
@@ -1144,7 +1174,7 @@ fn reconcile_scanned_moves(tx: &Transaction<'_>, library_id: &str) -> Result<()>
            SELECT f.id,f.path,h.content_hash,s.path IS NOT NULL AS seen,n.id IS NOT NULL AS new
            FROM files f JOIN file_content_hashes h ON h.file_id=f.id
            LEFT JOIN sync_seen s ON s.path=f.path LEFT JOIN sync_new n ON n.id=f.id
-           WHERE f.library_id=?1 AND NOT EXISTS(SELECT 1 FROM retired_file_paths r WHERE r.file_id=f.id)
+           WHERE f.library_id=?1 AND f.scan_error IS NULL AND NOT EXISTS(SELECT 1 FROM retired_file_paths r WHERE r.file_id=f.id)
          ), unique_matches AS (
            SELECT max(CASE WHEN NOT seen THEN id END) AS old_id,
                   max(CASE WHEN new THEN id END) AS new_id
@@ -1235,7 +1265,7 @@ pub fn indexed_files(
     conn: &Connection,
     library_id: &str,
 ) -> Result<Vec<tagwise_core::IndexedFile>> {
-    Ok(read_index(conn, library_id, true)?
+    Ok(read_index(conn, library_id, true, false)?
         .into_iter()
         .map(|(file, _)| file)
         .collect())
@@ -1257,13 +1287,22 @@ pub fn indexed_file_summaries(
     conn: &Connection,
     library_id: &str,
 ) -> Result<Vec<(tagwise_core::IndexedFile, usize)>> {
-    read_index(conn, library_id, false)
+    read_index(conn, library_id, false, false)
+}
+
+/// Read the library overview, including paths whose metadata could not be read.
+pub fn overview_file_summaries(
+    conn: &Connection,
+    library_id: &str,
+) -> Result<Vec<(tagwise_core::IndexedFile, usize)>> {
+    read_index(conn, library_id, false, true)
 }
 
 fn read_index(
     conn: &Connection,
     library_id: &str,
     artwork: bool,
+    include_failed: bool,
 ) -> Result<Vec<(tagwise_core::IndexedFile, usize)>> {
     let (metadata, artwork_count, tags_join) = if artwork {
         ("m.snapshot_json", "0", "")
@@ -1281,17 +1320,21 @@ fn read_index(
             SELECT EXISTS(SELECT 1 FROM libraries WHERE id=?1 AND active=1) AS active,
                    EXISTS(SELECT 1 FROM operation_batches WHERE library_id=?1 AND state='applying') AS applying
          )
-         SELECT state.active,state.applying,f.id,f.path,f.size,f.modified_at,f.missing,{metadata},h.content_hash,{artwork_count}
+         SELECT state.active,state.applying,f.id,f.path,f.size,f.modified_at,f.missing,
+                CASE WHEN f.scan_error IS NULL THEN {metadata} END,
+                CASE WHEN f.scan_error IS NULL THEN h.content_hash END,
+                CASE WHEN f.scan_error IS NULL THEN {artwork_count} END,f.scan_error
          FROM state
          LEFT JOIN files f ON f.library_id=?1
-           AND EXISTS(SELECT 1 FROM file_metadata WHERE file_id=f.id)
+           AND ((f.scan_error IS NULL AND EXISTS(SELECT 1 FROM file_metadata WHERE file_id=f.id))
+                OR (?2 AND f.scan_error IS NOT NULL))
            AND NOT EXISTS(SELECT 1 FROM retired_file_paths WHERE file_id=f.id)
          LEFT JOIN file_metadata m ON m.file_id=f.id
          LEFT JOIN file_content_hashes h ON h.file_id=f.id
          {tags_join}
          ORDER BY f.path"
     ))?;
-    let mut rows = stmt.query([library_id])?;
+    let mut rows = stmt.query(params![library_id, include_failed])?;
     let mut result = Vec::new();
     while let Some(row) = rows.next()? {
         if !row.get::<_, bool>(0)? {
@@ -1307,13 +1350,14 @@ fn read_index(
         };
         let size: i64 = row.get(4)?;
         let modified: String = row.get(5)?;
-        let snapshot: String = row.get(7)?;
+        let snapshot: Option<String> = row.get(7)?;
         result.push((
             tagwise_core::IndexedFile {
                 id,
                 library_id: library_id.to_owned(),
                 path: row.get(3)?,
                 missing: row.get(6)?,
+                scan_error: row.get(10)?,
                 state: tagwise_core::ExpectedFileState {
                     size: u64::try_from(size).map_err(|e| DatabaseError::Invalid(e.to_string()))?,
                     modified_unix_nanos: modified.parse().map_err(
@@ -1321,18 +1365,21 @@ fn read_index(
                     )?,
                     content_hash: row.get(8)?,
                 },
-                metadata: if artwork {
-                    serde_json::from_str(&snapshot)
-                        .map_err(|e| DatabaseError::Invalid(e.to_string()))?
-                } else {
-                    tagwise_core::MetadataSnapshot {
+                metadata: match snapshot {
+                    Some(snapshot) if artwork => serde_json::from_str(&snapshot)
+                        .map_err(|e| DatabaseError::Invalid(e.to_string()))?,
+                    Some(snapshot) => tagwise_core::MetadataSnapshot {
                         tags: serde_json::from_str(&snapshot)
                             .map_err(|e| DatabaseError::Invalid(e.to_string()))?,
                         artwork: Vec::new(),
-                    }
+                    },
+                    None => tagwise_core::MetadataSnapshot {
+                        tags: Default::default(),
+                        artwork: Vec::new(),
+                    },
                 },
             },
-            row.get(9)?,
+            row.get::<_, Option<usize>>(9)?.unwrap_or_default(),
         ));
     }
     Ok(result)
