@@ -370,6 +370,36 @@ fn opens_indexed_library_browses_files_and_returns_to_picker() {
 }
 
 #[test]
+fn space_selects_and_scans_without_opening_overview() {
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path().join("Music");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(
+        root.join("scanned.mp3"),
+        include_bytes!("../../tagwise-metadata/tests/fixtures/silence.mp3"),
+    )
+    .unwrap();
+    let mut conn = tagwise_database::open(data.path().join("tagwise.sqlite3")).unwrap();
+    tagwise_database::LibraryService::new(&mut conn)
+        .register("music", "Music", &root, "2026-01-01")
+        .unwrap();
+    drop(conn);
+
+    let output = run_terminal_steps(
+        data.path(),
+        None,
+        &[("Library selection", b" "), ("Scan complete", b"q")],
+    );
+    let screen = String::from_utf8_lossy(&output);
+    assert!(!screen.contains("Library overview"), "{screen}");
+    assert_eq!(selected_name(data.path()), "Music");
+    let conn = tagwise_database::open(data.path().join("tagwise.sqlite3")).unwrap();
+    let files = tagwise_database::indexed_files(&conn, "music").unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, "scanned.mp3");
+}
+
+#[test]
 fn scans_audio_and_refreshes_the_overview() {
     let data = tempfile::tempdir().unwrap();
     let root = data.path().join("Music");
@@ -465,8 +495,7 @@ fn switches_from_tag_summary_to_producers_and_edits_steps() {
             ("Space Select", b"5"),
             ("Press a to add a producer", b"a"),
             ("Alpha Producer", b"\r"),
-            ("1. Alpha Producer", b"cc"),
-            ("r Replace", b"G\r"),
+            ("1. Alpha Producer", b"ccG\r"),
             ("1. Beta Producer", b"u"),
             ("Alpha", b"R"),
             ("Beta", b"dd"),
@@ -523,10 +552,9 @@ fn keeps_confirmed_arguments_when_reopening_a_step() {
             ("test-category", b"\x1b[6~\x1b[6~\x1b[6~\x1b[6~"),
             ("[default]", b"\r j\r9\r"),
             ("constraints", b"\x7f3\rj j\rMix\r"),
-            ("Undo/redo", b"\r"),
-            ("▏", b"extraq"),
+            ("x▏", b"\rextraq"),
             ("q▏", b"\x1b"),
-            ("Undo/redo", b"\x1b"),
+            ("Reset", b"\x1b"),
             ("1. Typed Producer", b"\r"),
             ("Mix", b"q"),
         ],
@@ -556,8 +584,7 @@ fn redirects_runs_to_missing_required_arguments() {
             ("Required Argument Producer", b"\r"),
             ("artist*", b"\x1b"),
             ("[Missing args]", b"x"),
-            ("Required argument", b"\rExample Artist\r"),
-            ("Undo/redo", b"\x1b"),
+            ("Required argument", b"\rExample Artist\r\x1b"),
             ("selection", b"q"),
         ],
     );
@@ -978,9 +1005,9 @@ fn saves_and_reloads_producer_templates_across_sessions() {
             ("\x1b[?25l", b"\x1b[Zp"),
             ("Press a to add a producer", b"t"),
             ("Normalize artist tags", b"\r"),
-            ("s Save template", b"s"),
+            ("Run steps", b"s"),
             ("Template name:", b"My workflow\r"),
-            ("s Save template", b"q"),
+            ("Run steps", b"q"),
         ],
     );
     run_terminal_steps(
@@ -990,7 +1017,7 @@ fn saves_and_reloads_producer_templates_across_sessions() {
             ("\x1b[?25l", b"\x1b[Zp"),
             ("Press a to add a producer", b"t"),
             ("My workflow", b"G\r"),
-            ("s Save template", b"u"),
+            ("Run steps", b"u"),
             ("Press a to add a producer", b"q"),
         ],
     );

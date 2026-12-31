@@ -1827,20 +1827,14 @@ impl Review {
         };
         for (index, (depth, row)) in visible {
             let content = match row {
-                Row::Folder(path) => vec![tree::folder_label(
+                Row::Folder(path) => tree::folder_label(
                     tree::name(path),
                     !filtering && self.collapsed_folders.contains(path),
                     &self.folder_summary(path),
                     theme,
-                )],
+                ),
                 Row::File(path) => vec![
-                    Span::styled(
-                        format!(
-                            "{} ",
-                            tree::branch(!filtering && self.collapsed_files.contains(path))
-                        ),
-                        theme.muted,
-                    ),
+                    tree::branch_label(!filtering && self.collapsed_files.contains(path), theme),
                     Span::styled(tree::name(path).escape_debug().to_string(), theme.file),
                 ],
                 Row::Diagnostics => vec![Span::styled(
@@ -1916,11 +1910,12 @@ impl Review {
                     spans
                 }
             };
-            let mut line = theme.list_row(*depth, !filtering && index == cursor, content);
-            if query.is_some_and(|query| self.matches(query, batch, row)) {
-                line.style = line.style.patch(theme.search_match);
-            }
-            lines.push(line);
+            lines.push(theme.tree_row(
+                *depth,
+                !filtering && index == cursor,
+                query.is_some_and(|query| self.matches(query, batch, row)),
+                content,
+            ));
         }
         Text::from(lines)
     }
