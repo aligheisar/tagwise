@@ -460,7 +460,7 @@ fn can_switch_screens_while_a_library_scan_is_running() {
         &[
             ("Library selection", b"2"),
             ("No indexed files yet", b"s"),
-            ("Cancel scan", b"5"),
+            ("Cancel scan", b"4"),
             ("Scan complete", b"q"),
         ],
     );
@@ -521,7 +521,7 @@ fn adds_duplicate_producer_steps_from_an_empty_selection() {
         &[
             ("\x1b[?25l", b"\x1b[Zp"),
             ("Discovering producers", b"1"),
-            ("Producer work in progress", b"5"),
+            ("Producer work in progress", b"4"),
             ("Press a to add a producer", b"a"),
             ("Alpha Producer", b"\r"),
             ("1. Alpha Producer", b"a"),
@@ -548,8 +548,8 @@ fn switches_from_tag_summary_to_producers_and_edits_steps() {
         data.path(),
         &library,
         &[
-            ("overview", b"6"),
-            ("Space Select", b"5"),
+            ("overview", b"3"),
+            ("Space Select", b"4"),
             ("Press a to add a producer", b"a"),
             ("Alpha Producer", b"\r"),
             ("1. Alpha Producer", b"ccG\r"),
@@ -703,8 +703,8 @@ fn main() {{
             ("Press a to add a producer", b"a"),
             ("Reviewer", b"\r"),
             ("1. Reviewer", b"x"),
-            ("Generating proposals", b"4"),
-            ("Proposal run finished", b"3"),
+            ("Generating proposals", b"6"),
+            ("Proposal run finished", b"5"),
             ("Pending", b"-"),
             ("▸", b"+"),
             ("Pending", b"j"),

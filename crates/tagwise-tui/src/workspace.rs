@@ -79,10 +79,10 @@ impl Workspace<'_> {
 const SCREEN_SHORTCUTS: [(&str, &str); 7] = [
     ("1", "Libraries"),
     ("2", "Overview"),
-    ("3", "Review"),
-    ("4", "History"),
-    ("5", "Producers"),
-    ("6", "Tag Summary"),
+    ("3", "Tag Summary"),
+    ("4", "Producers"),
+    ("5", "Review"),
+    ("6", "History"),
     (",", "Settings"),
 ];
 
@@ -175,9 +175,9 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
             .map(|_| "F6 Cancel scan"),
         background_review.map(|screen| {
             if screen.running() {
-                "3 Generating proposals…"
+                "5 Generating proposals…"
             } else {
-                "3 Proposal run finished"
+                "5 Proposal run finished"
             }
         }),
         background_apply.map(|screen| {
@@ -189,14 +189,14 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         }),
         background_history.map(|screen| {
             if screen.running() {
-                "4 Rolling back…"
+                "6 Rolling back…"
             } else {
-                "4 Rollback result"
+                "6 Rollback result"
             }
         }),
         background_producers
             .filter(|screen| screen.loading())
-            .map(|_| "5 Producer work in progress…"),
+            .map(|_| "4 Producer work in progress…"),
     ];
     let hints = background_status
         .into_iter()
