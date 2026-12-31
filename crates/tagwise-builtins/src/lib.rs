@@ -213,6 +213,15 @@ impl Builtin {
             if &next == values {
                 continue;
             }
+            if matches!(self, Self::SplitArtistTags) && next.len() == values.len() {
+                let mut current: Vec<_> = values.iter().collect();
+                let mut proposed: Vec<_> = next.iter().collect();
+                current.sort_unstable();
+                proposed.sort_unstable();
+                if current == proposed {
+                    continue;
+                }
+            }
             tags.insert(field.into(), next);
         }
         (!tags.is_empty()).then_some(OperationKind::UpdateTags { tags })
@@ -609,10 +618,19 @@ mod tests {
             run(
                 Builtin::SplitArtistTags,
                 "song.mp3",
-                &[("artist", &["A", "B"])],
+                &[("artist", &["B", "A"]), ("album_artist", &["D", "C"])],
                 Arguments::new()
             )
             .is_empty()
+        );
+        assert_eq!(
+            run(
+                Builtin::SplitArtistTags,
+                "song.mp3",
+                &[("artist", &["B", "A", "B"])],
+                Arguments::new()
+            ),
+            [update("artist", &["A", "B"])]
         );
     }
 
