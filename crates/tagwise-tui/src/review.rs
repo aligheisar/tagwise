@@ -2853,6 +2853,7 @@ mod tests {
                     size: 0,
                     modified_unix_nanos: 0,
                     content_hash: None,
+                    scan_stamp: None,
                 },
                 review: ReviewStatus::Pending,
                 execution: tagwise_core::ExecutionStatus::Pending,
@@ -2905,6 +2906,7 @@ mod tests {
             size: 0,
             modified_unix_nanos: 0,
             content_hash: None,
+            scan_stamp: None,
         };
         let operation = |producer: &str, kind| Operation {
             id: producer.into(),

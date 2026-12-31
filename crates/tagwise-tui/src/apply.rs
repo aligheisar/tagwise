@@ -285,6 +285,7 @@ mod tests {
                 size: 10,
                 modified_unix_nanos: 0,
                 content_hash: None,
+                scan_stamp: None,
             },
             review: ReviewStatus::Accepted,
             execution: ExecutionStatus::Pending,

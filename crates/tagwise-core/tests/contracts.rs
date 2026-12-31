@@ -6,6 +6,7 @@ fn state() -> ExpectedFileState {
         size: 12,
         modified_unix_nanos: -1,
         content_hash: Some("sha256:abc".into()),
+        scan_stamp: None,
     }
 }
 fn operation(kind: OperationKind) -> Operation {

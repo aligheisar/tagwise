@@ -424,6 +424,7 @@ mod tests {
                 size: 12,
                 modified_unix_nanos: 0,
                 content_hash: None,
+                scan_stamp: None,
             },
             metadata: tagwise_core::MetadataSnapshot {
                 tags: [("artist".into(), vec!["Example".into()])].into(),

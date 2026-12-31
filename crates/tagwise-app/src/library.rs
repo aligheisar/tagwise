@@ -149,7 +149,7 @@ impl Scan {
                         if mode != ScanMode::Load {
                             let concurrency = crate::settings::read_limit(
                                 "TAGWISE_FILESYSTEM_CONCURRENCY",
-                                8,
+                                64,
                                 256,
                             )
                             .map_err(|error| {
@@ -157,28 +157,16 @@ impl Scan {
                             })?;
                             tracing::info!(%library, concurrency, "scan started");
                             let event = |event| shared.lock().unwrap().record(event);
-                            let metadata = &tagwise_metadata::LoftyMetadata;
-                            if matches!(mode, ScanMode::Open | ScanMode::AfterApply) {
-                                let changed = tagwise_database::synchronize_if_stale(
-                                    &mut conn,
-                                    &library,
-                                    metadata,
-                                    concurrency,
-                                    cancelled,
-                                    event,
-                                )?;
-                                if has_preview && !changed {
-                                    return Ok(None);
-                                }
-                            } else {
-                                tagwise_database::synchronize_cancellable(
-                                    &mut conn,
-                                    &library,
-                                    metadata,
-                                    concurrency,
-                                    cancelled,
-                                    event,
-                                )?;
+                            let changed = tagwise_database::synchronize_library(
+                                &mut conn,
+                                &library,
+                                concurrency,
+                                matches!(mode, ScanMode::Open | ScanMode::AfterApply),
+                                cancelled,
+                                event,
+                            )?;
+                            if has_preview && !changed {
+                                return Ok(None);
                             }
                         }
                         if mode == ScanMode::Scan {

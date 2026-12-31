@@ -18,3 +18,6 @@ tagwise-core = { path = "../tagwise-core" }
 
 [dev-dependencies]
 tempfile = "3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }

@@ -51,6 +51,9 @@ pub struct ExpectedFileState {
     pub size: u64,
     pub modified_unix_nanos: i64,
     pub content_hash: Option<String>,
+    /// In-memory identity for a scan whose full digest is deferred.
+    #[serde(skip)]
+    pub scan_stamp: Option<std::sync::Arc<String>>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -392,6 +395,7 @@ mod tests {
                 size: 5,
                 modified_unix_nanos: 0,
                 content_hash: None,
+                scan_stamp: None,
             },
             review: ReviewStatus::Pending,
             execution: ExecutionStatus::Pending,

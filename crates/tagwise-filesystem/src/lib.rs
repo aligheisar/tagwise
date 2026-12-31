@@ -12,6 +12,7 @@ pub struct DiscoveredFile {
     pub path: PathBuf,
     pub size: u64,
     pub modified: SystemTime,
+    pub metadata: fs::Metadata,
 }
 
 #[derive(Debug)]
@@ -145,6 +146,7 @@ pub fn scan_cancellable(
                         path,
                         size: metadata.len(),
                         modified,
+                        metadata,
                     }),
                     Err(error) => result.errors.push(ScanError { path, error }),
                 }

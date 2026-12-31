@@ -153,6 +153,7 @@ fn capture_state_with_tree_version(
         size: after.len(),
         modified_unix_nanos: nanos(after.modified()?)?,
         content_hash,
+        scan_stamp: None,
     })
 }
 
@@ -458,8 +459,12 @@ fn validate_operation(
         match fs::symlink_metadata(&destination) {
             Ok(_)
                 if vacated.is_some_and(|expected| {
-                    capture_expected_state(&destination, expected)
-                        .is_ok_and(|actual| &actual == expected)
+                    if expected.scan_stamp.is_some() {
+                        tagwise_database::matches_scan_stamp(&destination, expected)
+                    } else {
+                        capture_expected_state(&destination, expected)
+                            .is_ok_and(|actual| &actual == expected)
+                    }
                 }) => {}
             Ok(_) => {
                 return Err(ValidationError::Conflict(Conflict {
@@ -500,15 +505,56 @@ pub fn propose_indexed_file(
     producer_id: &str,
     kind: OperationKind,
 ) -> Result<Operation, ExecuteError> {
-    let file = tagwise_database::indexed_files(conn, library_id)?
+    let file = tagwise_database::indexed_files_for_tags(conn, library_id)?
         .into_iter()
         .find(|file| file.id == file_id)
         .ok_or_else(|| ExecuteError::Invalid("indexed file not found in library".into()))?;
-    indexed_file_proposal(&file, operation_id, producer_id, kind)
+    indexed_file_proposal(
+        &file,
+        resolve_indexed_hash(conn, &file)?,
+        operation_id,
+        producer_id,
+        kind,
+    )
+}
+
+fn resolve_indexed_hash(
+    conn: &rusqlite::Connection,
+    file: &tagwise_core::IndexedFile,
+) -> Result<String, ExecuteError> {
+    if file.missing {
+        return Err(ExecuteError::Invalid(
+            "cannot propose an operation on a missing file".into(),
+        ));
+    }
+    match &file.state.content_hash {
+        Some(hash) => Ok(hash.clone()),
+        None => Ok(tagwise_database::materialize_content_hash(
+            conn,
+            &file.library_id,
+            &file.id,
+            &file.path,
+            &file.state,
+        )?),
+    }
+}
+
+fn resolve_existing_hash(file: &tagwise_core::IndexedFile) -> Result<String, ExecuteError> {
+    if file.missing {
+        return Err(ExecuteError::Invalid(
+            "cannot propose an operation on a missing file".into(),
+        ));
+    }
+    file.state.content_hash.clone().ok_or_else(|| {
+        ExecuteError::Invalid(
+            "indexed file needs a verified content hash; synchronize the library".into(),
+        )
+    })
 }
 
 fn indexed_file_proposal(
     file: &tagwise_core::IndexedFile,
+    hash: String,
     operation_id: &str,
     producer_id: &str,
     kind: OperationKind,
@@ -534,7 +580,7 @@ fn indexed_file_proposal(
             "cannot propose an operation on a missing file".into(),
         ));
     }
-    if !file.state.content_hash.as_deref().is_some_and(is_sha256) {
+    if !is_sha256(&hash) {
         return Err(ExecuteError::Invalid(
             "indexed file needs a verified content hash; synchronize the library".into(),
         ));
@@ -546,7 +592,11 @@ fn indexed_file_proposal(
         file_id: Some(file.id.clone()),
         producer_id: producer_id.into(),
         kind,
-        expected: file.state.clone(),
+        expected: ExpectedFileState {
+            content_hash: Some(hash),
+            scan_stamp: None,
+            ..file.state.clone()
+        },
         review: ReviewStatus::Pending,
         execution: tagwise_core::ExecutionStatus::Pending,
         previous_tags: None,
@@ -593,7 +643,8 @@ pub fn validate_projected_proposal(
     kind: OperationKind,
     vacated: Option<&ExpectedFileState>,
 ) -> Result<Operation, ExecuteError> {
-    let mut op = indexed_file_proposal(file, operation_id, producer_id, kind)?;
+    let hash = resolve_indexed_hash(conn, file)?;
+    let mut op = indexed_file_proposal(file, hash, operation_id, producer_id, kind)?;
     let guard = registered_guard(conn, &file.library_id)?;
     op.review = ReviewStatus::Accepted;
     validate_with_vacancy(&guard.path, &file.library_id, &op, vacated)
@@ -613,18 +664,20 @@ pub enum ProposalPreflight {
     CheckFileAttributes,
 }
 
+type FileProposal<'a> = (
+    &'a tagwise_core::IndexedFile,
+    String,
+    OperationKind,
+    Option<&'a ExpectedFileState>,
+);
+
 /// Check a group of indexed file proposals before exposing the batch for review.
 pub fn validate_file_proposals(
     conn: &rusqlite::Connection,
     library_id: &str,
     producer_id: &str,
     preflight: ProposalPreflight,
-    proposals: Vec<(
-        &tagwise_core::IndexedFile,
-        String,
-        OperationKind,
-        Option<&ExpectedFileState>,
-    )>,
+    proposals: Vec<FileProposal<'_>>,
 ) -> Result<Vec<Operation>, (usize, ExecuteError)> {
     use rayon::prelude::*;
 
@@ -632,22 +685,56 @@ pub fn validate_file_proposals(
         return Ok(Vec::new());
     }
     let guard = registered_guard(conn, library_id).map_err(|error| (0, error))?;
-    let validate = |(file, id, kind, vacated): (
-        &tagwise_core::IndexedFile,
-        String,
-        OperationKind,
-        Option<&ExpectedFileState>,
+    let deferred = proposals
+        .iter()
+        .enumerate()
+        .filter(|(_, (file, ..))| !file.missing && file.state.content_hash.is_none())
+        .map(|(index, (file, ..))| (index, *file))
+        .collect::<Vec<_>>();
+    let requests = deferred
+        .iter()
+        .map(|(_, file)| (file.id.as_str(), file.path.as_str(), &file.state))
+        .collect::<Vec<_>>();
+    let hashes = tagwise_database::materialize_content_hashes(conn, library_id, &requests)
+        .map_err(|(index, error)| (deferred[index].0, error.into()))?;
+    let mut hashes = deferred
+        .into_iter()
+        .map(|(index, _)| index)
+        .zip(hashes)
+        .peekable();
+    let proposals = proposals
+        .into_iter()
+        .enumerate()
+        .map(|(index, proposal)| {
+            let hash = hashes
+                .next_if(|(next, _)| *next == index)
+                .map(|(_, hash)| hash);
+            (proposal, hash)
+        })
+        .collect::<Vec<_>>();
+    let validate = |((file, id, kind, vacated), hash): (
+        FileProposal<'_>,
+        Option<tagwise_database::MaterializedHash>,
     )| {
-        let mut op = indexed_file_proposal(file, &id, producer_id, kind)?;
+        let (digest, read_source) = match hash {
+            Some(hash) => (hash.digest, hash.read_source),
+            None => (resolve_existing_hash(file)?, false),
+        };
+        let mut op = indexed_file_proposal(file, digest, &id, producer_id, kind)?;
         op.review = ReviewStatus::Accepted;
-        validate_operation(
+        let validated = validate_operation(
             &guard.path,
             library_id,
             &op,
             vacated,
-            matches!(preflight, ProposalPreflight::VerifyContent),
+            matches!(preflight, ProposalPreflight::VerifyContent) && !read_source,
         )
         .map_err(|error| ExecuteError::Invalid(error.to_string()))?;
+        if read_source && !tagwise_database::matches_scan_stamp(&validated.source, &file.state) {
+            return Err(ExecuteError::Invalid(
+                "indexed file changed since scanning".into(),
+            ));
+        }
         op.review = ReviewStatus::Pending;
         Ok(op)
     };
@@ -1696,6 +1783,7 @@ fn capture_open_file(file: &File) -> io::Result<ExpectedFileState> {
         size: after.len(),
         modified_unix_nanos: nanos(after.modified()?)?,
         content_hash: Some(format!("sha256:{:x}", digest.finalize())),
+        scan_stamp: None,
     })
 }
 
