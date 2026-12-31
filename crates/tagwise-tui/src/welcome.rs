@@ -21,6 +21,7 @@ pub enum Action {
 pub struct Welcome {
     libraries: Vec<RegisteredLibrary>,
     selected: Option<String>,
+    pending_selection: bool,
     unavailable: HashMap<String, &'static str>,
     cursor: usize,
     input: TextInput,
@@ -45,6 +46,7 @@ impl Welcome {
         let mut screen = Self {
             libraries: Vec::new(),
             selected: None,
+            pending_selection: false,
             unavailable: HashMap::new(),
             cursor: 0,
             input: TextInput::new(String::new(), InputKind::Text),
@@ -205,31 +207,50 @@ impl Welcome {
                     return Action::History(library.id.clone());
                 }
             }
-            KeyCode::Enter | KeyCode::Char(' ') => {
-                if let Some(library) = self.libraries.get(self.cursor) {
-                    if let Some(status) = folder_status(library) {
-                        self.unavailable.insert(library.id.clone(), status);
-                        self.message = format!("Library folder {status}. Press H for history.");
-                        return Action::Stay;
-                    }
-                    self.unavailable.remove(&library.id);
-                    match app.select_library(&library.id) {
-                        Ok(()) => {
-                            self.selected = Some(library.id.clone());
-                            self.message.clear();
-                            return Action::Scan(if key == KeyCode::Enter {
-                                tagwise_app::ScanMode::Open
-                            } else {
-                                tagwise_app::ScanMode::Scan
-                            });
-                        }
-                        Err(error) => self.message = format!("Could not select library: {error}"),
-                    }
-                }
-            }
+            KeyCode::Enter | KeyCode::Char(' ') => return self.select_highlighted(app, key, false),
             _ => {}
         }
         Action::Stay
+    }
+
+    pub fn select_highlighted(&mut self, app: &mut App, key: KeyCode, scanning: bool) -> Action {
+        let Some(library) = self.libraries.get(self.cursor) else {
+            return Action::Stay;
+        };
+        if let Some(status) = folder_status(library) {
+            self.unavailable.insert(library.id.clone(), status);
+            self.message = format!("Library folder {status}. Press H for history.");
+            return Action::Stay;
+        }
+        self.unavailable.remove(&library.id);
+        if scanning {
+            // The scan holds SQLite's write lock. Browse the selected library now
+            // and save the selection once that transaction is finished.
+            self.pending_selection |= self.selected.as_ref() != Some(&library.id);
+        } else if let Err(error) = app.select_library(&library.id) {
+            self.message = format!("Could not select library: {error}");
+            return Action::Stay;
+        }
+        self.selected = Some(library.id.clone());
+        self.message.clear();
+        Action::Scan(if key == KeyCode::Enter {
+            tagwise_app::ScanMode::Open
+        } else {
+            tagwise_app::ScanMode::Scan
+        })
+    }
+
+    pub fn selection_pending(&self) -> bool {
+        self.pending_selection
+    }
+
+    pub fn save_pending_selection(&mut self, app: &mut App) {
+        if std::mem::take(&mut self.pending_selection)
+            && let Some(id) = &self.selected
+            && let Err(error) = app.select_library(id)
+        {
+            self.message = format!("Could not save library selection: {error}");
+        }
     }
 
     pub fn active_library(&self) -> Option<&RegisteredLibrary> {

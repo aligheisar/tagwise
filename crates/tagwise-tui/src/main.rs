@@ -76,7 +76,7 @@ fn run() -> Result<()> {
         ),
     };
     enable_raw_mode()?;
-    let result = (|| -> Result<()> {
+    let result = (|| -> Result<_> {
         let mut stdout = io::stdout();
         execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
         let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
@@ -84,16 +84,22 @@ fn run() -> Result<()> {
         let mut scan = welcome
             .startup_library()
             .map(|id| app.scan(id, ScanMode::Scan));
+        let mut index_load: Option<Scan> = None;
+        let mut overview_requested = false;
+        let mut queued_scan = None;
         let mut help: Option<u16> = None;
         let mut search: Option<components::Search> = None;
         let mut last_find = None;
         let mut last_scope = None;
         let mut shortcuts = shortcuts::Shortcuts::default();
         let mut producers: Option<producers::Producers> = None;
-        let mut cached_producers = None;
+        let mut cached_producers: Option<producers::Producers> = None;
         let mut review: Option<review::Review> = None;
         let mut apply: Option<apply::Apply> = None;
         let mut history: Option<history::History> = None;
+        let mut background_review: Option<review::Review> = None;
+        let mut background_apply: Option<apply::Apply> = None;
+        let mut background_history: Option<history::History> = None;
         let mut settings: Option<settings::Settings> = None;
         let folder_check_interval = Duration::from_secs(2);
         let mut next_folder_check = Instant::now() + folder_check_interval;
@@ -108,49 +114,81 @@ fn run() -> Result<()> {
                 }
                 next_folder_check = Instant::now() + folder_check_interval;
             }
-            if let Some(history) = &mut history {
-                history.update(&app);
+            for screen in history.iter_mut().chain(background_history.iter_mut()) {
+                screen.update(&app);
             }
-            if let Some(refresh) = apply.as_mut().and_then(|apply| apply.update(&app)) {
-                scan = Some(refresh);
+            let show_apply_refresh = apply.is_some() || overview.is_some();
+            for screen in apply.iter_mut().chain(background_apply.iter_mut()) {
+                if let Some(refresh) = screen.update(&app)
+                    && show_apply_refresh
+                    && !scan.as_ref().is_some_and(Scan::running)
+                    && welcome
+                        .active_library()
+                        .is_some_and(|library| library.id == refresh.library)
+                {
+                    scan = Some(refresh);
+                }
             }
             if let Some(review) = &mut review {
+                review.update(&app);
+            }
+            if let Some(review) = &mut background_review
+                && review.running()
+            {
                 review.update(&app);
             }
             if let Some(screen) = &mut settings {
                 screen.update();
             }
-            if let Some(producers) = &mut producers {
-                producers.update(&app);
+            let active_library = welcome.active_library().map(|library| library.id.as_str());
+            for screen in producers.iter_mut().chain(cached_producers.iter_mut()) {
+                screen.update(&app, active_library);
+            }
+            if let Some(worker) = &mut index_load {
+                worker.update();
+                if !worker.running() && worker.succeeded() {
+                    overview = worker.take_index().map(overview::Overview::from_index);
+                    index_load = None;
+                }
             }
             if let Some(worker) = &mut scan {
                 let was_running = worker.running();
                 worker.update();
-                if welcome
-                    .active_library()
-                    .is_some_and(|lib| lib.id == worker.library)
+                let show_index = overview_requested
+                    && welcome
+                        .active_library()
+                        .is_some_and(|lib| lib.id == worker.library);
+                if let Some(preview) = worker.take_preview()
+                    && show_index
+                    && overview.is_none()
                 {
-                    if let Some(preview) = worker.take_preview() {
-                        overview = Some(overview::Overview::from_index(preview));
-                    }
-                    if was_running && worker.succeeded() {
-                        if let Some(mut loaded) =
-                            worker.take_index().map(overview::Overview::from_index)
-                        {
+                    overview = Some(overview::Overview::from_index(preview));
+                }
+                if was_running && worker.succeeded() {
+                    let index = worker.take_index();
+                    if show_index {
+                        if let Some(mut loaded) = index.map(overview::Overview::from_index) {
                             let refreshing = overview.is_some();
-                            if worker.opening()
-                                && let Some(previous) = &overview
-                            {
+                            if let Some(previous) = &overview {
                                 loaded.retain_selection(previous);
                             }
                             overview = Some(loaded);
-                            if !refreshing && apply.is_none() {
+                            index_load = None;
+                            if worker.opening() && !refreshing && apply.is_none() {
                                 scan = None;
                             }
-                        } else if worker.opening() {
+                        } else if worker.opening() && overview.is_some() {
                             scan = None;
+                        } else if worker.mode() == ScanMode::Scan {
+                            index_load = Some(app.scan(worker.library.clone(), ScanMode::Load));
                         }
                     }
+                }
+            }
+            if !scan.as_ref().is_some_and(Scan::running) {
+                welcome.save_pending_selection(&mut app);
+                if let Some((library, mode)) = queued_scan.take() {
+                    scan = Some(app.scan(library, mode));
                 }
             }
             let theme = theme::Theme::new(preferences.theme);
@@ -158,7 +196,7 @@ fn run() -> Result<()> {
                 theme: &theme,
                 welcome: &welcome,
                 overview: overview.as_ref(),
-                scan: scan.as_ref(),
+                scan: scan.as_ref().or(index_load.as_ref()),
                 producers: producers.as_ref(),
                 review: review.as_ref(),
                 apply: apply.as_ref(),
@@ -169,6 +207,10 @@ fn run() -> Result<()> {
                 help: help.as_mut(),
                 search: search.as_ref(),
                 last_find: None,
+                background_review: background_review.as_ref(),
+                background_apply: background_apply.as_ref(),
+                background_history: background_history.as_ref(),
+                background_producers: cached_producers.as_ref(),
             };
             let scope = workspace.search_scope();
             if last_scope != Some(scope) {
@@ -178,22 +220,30 @@ fn run() -> Result<()> {
             let searchable = workspace.searchable();
             workspace.last_find = last_find.as_ref().filter(|_| searchable);
             terminal.draw(|frame| workspace::draw(frame, workspace))?;
-            let working = history.as_ref().is_some_and(history::History::running)
-                || apply.as_ref().is_some_and(apply::Apply::running)
-                || review.as_ref().is_some_and(review::Review::running)
+            let working = history
+                .iter()
+                .chain(background_history.iter())
+                .any(history::History::running)
+                || apply
+                    .iter()
+                    .chain(background_apply.iter())
+                    .any(apply::Apply::running)
+                || review
+                    .iter()
+                    .chain(background_review.iter())
+                    .any(review::Review::running)
                 || producers
-                    .as_ref()
-                    .is_some_and(producers::Producers::loading);
-            if working {
-                shortcuts.clear();
-            }
+                    .iter()
+                    .chain(cached_producers.iter())
+                    .any(producers::Producers::loading);
             let scan_running = scan.as_ref().is_some_and(Scan::running);
             let until_folder_check = next_folder_check.saturating_duration_since(Instant::now());
-            let timeout = if working || scan_running {
-                until_folder_check.min(Duration::from_millis(25))
-            } else {
-                until_folder_check
-            };
+            let timeout =
+                if working || scan_running || index_load.as_ref().is_some_and(Scan::running) {
+                    until_folder_check.min(Duration::from_millis(25))
+                } else {
+                    until_folder_check
+                };
             if !event::poll(timeout)? {
                 continue;
             }
@@ -264,7 +314,7 @@ fn run() -> Result<()> {
             } else if let Some(screen) = &review {
                 (screen.typing(), screen.can_remove_row())
             } else if let Some(screen) = &producers {
-                (screen.typing(), screen.can_remove())
+                (screen.typing() && !screen.loading(), screen.can_remove())
             } else if overview.is_some() {
                 (false, false)
             } else {
@@ -279,9 +329,10 @@ fn run() -> Result<()> {
             }
             if history.as_ref().is_some_and(history::History::confirming)
                 || apply.as_ref().is_some_and(apply::Apply::confirming)
-                || producers
-                    .as_ref()
-                    .is_some_and(producers::Producers::confirming)
+                || (settings.is_none()
+                    && producers
+                        .as_ref()
+                        .is_some_and(producers::Producers::confirming))
                 || welcome.confirming()
             {
                 if key.kind != KeyEventKind::Press
@@ -301,7 +352,10 @@ fn run() -> Result<()> {
                     screen.key(code, &app);
                 } else if let Some(screen) = apply.as_mut().filter(|screen| screen.confirming()) {
                     match code {
-                        KeyCode::Enter => screen.start(&app),
+                        KeyCode::Enter => {
+                            background_apply = None;
+                            screen.start(&app);
+                        }
                         _ => apply = None,
                     }
                 } else if let Some(screen) = producers.as_mut().filter(|screen| screen.confirming())
@@ -388,20 +442,57 @@ fn run() -> Result<()> {
                 && producers
                     .as_ref()
                     .is_some_and(|screen| !screen.editing() && !screen.loading());
-            let Some(code) = shortcuts.key(key, typing, remove, working, replace_producer) else {
+            let busy_screen = settings.is_none()
+                && (history.as_ref().is_some_and(history::History::running)
+                    || apply.as_ref().is_some_and(apply::Apply::running)
+                    || review.as_ref().is_some_and(review::Review::running)
+                    || producers
+                        .as_ref()
+                        .is_some_and(producers::Producers::loading));
+            let Some(code) = shortcuts.key(key, typing, remove, busy_screen, replace_producer)
+            else {
                 continue;
             };
             let key = crossterm::event::KeyEvent { code, ..key };
-            // Global navigation is available while browsing.
             let can_navigate = !typing
                 && !welcome.editing()
                 && !review.as_ref().is_some_and(|s| s.blocks_navigation())
                 && !producers
                     .as_ref()
-                    .is_some_and(|s| s.editing() || s.loading())
-                && !history.as_ref().is_some_and(history::History::running)
+                    .is_some_and(|s| !s.loading() && s.editing());
+            let writing_files = apply
+                .iter()
+                .chain(background_apply.iter())
+                .any(apply::Apply::running)
+                || history
+                    .iter()
+                    .chain(background_history.iter())
+                    .any(history::History::running);
+            if !typing && key.code == KeyCode::F(6) && scan_running {
+                if let Some(worker) = &scan {
+                    worker.cancel();
+                }
+                continue;
+            }
+            if writing_files && !typing && key.code == KeyCode::Char('q') {
+                continue;
+            }
+            if can_navigate
+                && key.code == KeyCode::F(5)
                 && apply.is_none()
-                && !scan_running;
+                && background_apply.is_some()
+            {
+                apply = background_apply.take();
+                settings = None;
+                if let Some(screen) = history.take().filter(history::History::running) {
+                    background_history = Some(screen);
+                }
+                if let Some(screen) = review.take().filter(review::Review::running) {
+                    background_review = Some(screen);
+                }
+                cached_producers = producers.take().or(cached_producers);
+                continue;
+            }
             if can_navigate && matches!(key.code, KeyCode::Char('1'..='6')) {
                 let target = key.code;
                 if matches!(target, KeyCode::Char('2' | '3' | '5' | '6'))
@@ -410,16 +501,25 @@ fn run() -> Result<()> {
                     continue;
                 }
                 settings = None;
-                scan = None;
-                history = None;
-                review = None;
+                scan.take_if(|worker| !worker.running());
+                if let Some(screen) = history.take().filter(history::History::running) {
+                    background_history = Some(screen);
+                }
+                if let Some(screen) = review.take().filter(review::Review::running) {
+                    background_review = Some(screen);
+                }
+                background_apply = apply.take().or(background_apply);
                 cached_producers = producers.take().or(cached_producers);
                 match target {
-                    KeyCode::Char('1') => overview = None,
+                    KeyCode::Char('1') => {
+                        overview_requested = false;
+                        overview = None;
+                        index_load = None;
+                    }
                     KeyCode::Char('2') => {
                         if let Some(library) = welcome.active_library() {
-                            overview = None;
-                            scan = Some(app.scan(library.id.clone(), ScanMode::Load));
+                            overview_requested = true;
+                            index_load = Some(app.scan(library.id.clone(), ScanMode::Load));
                         }
                     }
                     KeyCode::Char('3') => {
@@ -440,19 +540,21 @@ fn run() -> Result<()> {
                     }
                     KeyCode::Char('5') => {
                         review = welcome.active_library().map(|library| {
-                            review::Review::open(
+                            open_review(
                                 &app,
-                                library.id.clone(),
+                                &library.id,
                                 preferences.initial_review,
+                                &mut background_review,
                             )
                         });
                     }
                     KeyCode::Char('6') => {
                         history = welcome.active_library().map(|library| {
-                            history::History::open(
+                            open_history(
                                 &app,
-                                library.id.clone(),
+                                &library.id,
                                 preferences.history_layout,
+                                &mut background_history,
                             )
                         });
                     }
@@ -463,9 +565,11 @@ fn run() -> Result<()> {
             if let Some(screen) = &mut settings {
                 if screen.ai_key(key, &app) {
                     if screen.take_ai_changed() {
-                        cached_producers = None;
+                        if let Some(producers) = &mut cached_producers {
+                            producers.invalidate_catalog();
+                        }
                         if let Some(producers) = &mut producers {
-                            producers.refresh(&app);
+                            producers.invalidate_catalog();
                         }
                     }
                     continue;
@@ -484,12 +588,18 @@ fn run() -> Result<()> {
                     }
                 }
             } else if key.code == KeyCode::Char(',') && can_navigate {
-                scan = None;
                 settings = Some(settings::Settings::new(
                     preferences,
                     settings_warning.take(),
                 ));
             } else if let Some(screen) = &mut history {
+                if screen.running() && matches!(key.code, KeyCode::Esc | KeyCode::Char('b')) {
+                    background_history = history.take();
+                    continue;
+                }
+                if writing_files && matches!(key.code, KeyCode::Char('u' | 'U')) {
+                    continue;
+                }
                 if key.code == KeyCode::Char('q') && !screen.running() {
                     break;
                 }
@@ -503,11 +613,17 @@ fn run() -> Result<()> {
                 if screen.key(key.code, &app) {
                     history = None;
                     if let Some(library) = welcome.active_library() {
-                        overview = None;
-                        scan = Some(app.scan(library.id.clone(), ScanMode::Load));
+                        overview_requested = true;
+                        index_load = Some(app.scan(library.id.clone(), ScanMode::Load));
                     }
                 }
             } else if let Some(screen) = &mut apply {
+                if screen.running() && matches!(key.code, KeyCode::Esc | KeyCode::Char('b')) {
+                    background_apply = apply.take();
+                    review = None;
+                    cached_producers = producers.take().or(cached_producers);
+                    continue;
+                }
                 if !screen.running() {
                     match key.code {
                         KeyCode::Char('q') => break,
@@ -518,53 +634,63 @@ fn run() -> Result<()> {
                             apply = None;
                             review = None;
                             cached_producers = producers.take().or(cached_producers);
-                            if scan.is_none()
+                            if overview.is_none()
                                 && let Some(library) = welcome.active_library()
                             {
-                                overview = None;
-                                scan = Some(app.scan(library.id.clone(), ScanMode::Load));
+                                overview_requested = true;
+                                index_load = Some(app.scan(library.id.clone(), ScanMode::Load));
                             }
                         }
                         _ => {}
                     }
                 }
             } else if let Some(screen) = &mut review {
-                if screen.running() && key.code == KeyCode::F(4) {
-                    screen.cancel_generation();
-                }
-                if !screen.running() {
-                    if screen.assistant_key(key, &mut app) {
-                        continue;
-                    }
+                if screen.running() {
                     match key.code {
-                        KeyCode::Char('q') if !screen.typing() => break,
-                        KeyCode::Enter
-                            if screen.in_tag_summary() && key.kind != KeyEventKind::Press => {}
-                        _ if screen.editing() => screen.key(
-                            components::Autocomplete::navigation_key(key, screen.typing()),
-                            &mut app,
-                        ),
-                        KeyCode::Esc | KeyCode::Char('b') => {
-                            if screen.archived() {
-                                history = welcome.active_library().map(|library| {
-                                    history::History::open(
-                                        &app,
-                                        library.id.clone(),
-                                        preferences.history_layout,
-                                    )
-                                });
-                            }
-                            review = None;
-                        }
-                        KeyCode::Enter if key.kind == KeyEventKind::Press => {
-                            apply = screen.batch_to_apply().map(|batch| {
-                                apply::Apply::new(batch, screen.apply_summary(), screen.version())
+                        KeyCode::F(4) => screen.cancel_generation(),
+                        KeyCode::Esc | KeyCode::Char('b') => background_review = review.take(),
+                        _ => {}
+                    }
+                    continue;
+                }
+                if screen.assistant_key(key, &mut app) {
+                    continue;
+                }
+                match key.code {
+                    KeyCode::Char('q') if !screen.typing() => break,
+                    KeyCode::Enter
+                        if screen.in_tag_summary() && key.kind != KeyEventKind::Press => {}
+                    _ if screen.editing() => screen.key(
+                        components::Autocomplete::navigation_key(key, screen.typing()),
+                        &mut app,
+                    ),
+                    KeyCode::Esc | KeyCode::Char('b') => {
+                        if screen.archived() {
+                            history = welcome.active_library().map(|library| {
+                                history::History::open(
+                                    &app,
+                                    library.id.clone(),
+                                    preferences.history_layout,
+                                )
                             });
                         }
-                        _ => screen.key(key.code, &mut app),
+                        review = None;
                     }
+                    KeyCode::Enter if key.kind == KeyEventKind::Press => {
+                        if writing_files {
+                            continue;
+                        }
+                        apply = screen.batch_to_apply().map(|batch| {
+                            apply::Apply::new(batch, screen.apply_summary(), screen.version())
+                        });
+                    }
+                    _ => screen.key(key.code, &mut app),
                 }
             } else if let Some(screen) = &mut producers {
+                if screen.loading() && matches!(key.code, KeyCode::Esc | KeyCode::Char('b')) {
+                    cached_producers = producers.take();
+                    continue;
+                }
                 if !screen.loading() {
                     match key.code {
                         KeyCode::Char('q') if !screen.typing() => break,
@@ -573,6 +699,13 @@ fn run() -> Result<()> {
                         KeyCode::Char('n') => screen.begin_create(),
                         KeyCode::Delete => screen.remove_step(),
                         KeyCode::Char('x' | 'X') => {
+                            if background_review
+                                .as_ref()
+                                .is_some_and(review::Review::running)
+                            {
+                                screen.show_message("A batch is already generating. Open Review to see its progress.");
+                                continue;
+                            }
                             if let Some(library) = welcome.active_library() {
                                 let source = screen
                                     .proposal_source(key.code == KeyCode::Char('X'))
@@ -616,14 +749,15 @@ fn run() -> Result<()> {
                             progress.cancel();
                         }
                     }
-                    KeyCode::Char('b' | 'p' | 'H' | 'v' | 's') if scan_running => {}
                     KeyCode::Esc if scan.is_some() => scan = None,
                     KeyCode::Esc | KeyCode::Char('b') => {
-                        scan = None;
+                        scan.take_if(|worker| !worker.running());
+                        overview_requested = false;
+                        index_load = None;
                         overview = None;
                     }
                     KeyCode::Char('p') => {
-                        scan = None;
+                        scan.take_if(|worker| !worker.running());
                         producers = Some(
                             cached_producers
                                 .take()
@@ -631,26 +765,28 @@ fn run() -> Result<()> {
                         );
                     }
                     KeyCode::Char('H') => {
-                        scan = None;
+                        scan.take_if(|worker| !worker.running());
                         if let Some(library) = welcome.active_library() {
-                            history = Some(history::History::open(
+                            history = Some(open_history(
                                 &app,
-                                library.id.clone(),
+                                &library.id,
                                 preferences.history_layout,
+                                &mut background_history,
                             ));
                         }
                     }
                     KeyCode::Char('v') => {
-                        scan = None;
+                        scan.take_if(|worker| !worker.running());
                         if let Some(library) = welcome.active_library() {
-                            review = Some(review::Review::open(
+                            review = Some(open_review(
                                 &app,
-                                library.id.clone(),
+                                &library.id,
                                 preferences.initial_review,
+                                &mut background_review,
                             ));
                         }
                     }
-                    KeyCode::Char('s') => {
+                    KeyCode::Char('s') if !scan_running => {
                         if let Some(library) = welcome.active_library() {
                             scan = Some(app.scan(library.id.clone(), ScanMode::Refresh));
                         }
@@ -679,10 +815,6 @@ fn run() -> Result<()> {
                             }
                             continue;
                         }
-                        KeyCode::Enter if scan_running => continue,
-                        KeyCode::Char(' ' | 'p' | 'H') if scan_running && !welcome.editing() => {
-                            continue;
-                        }
                         _ => {}
                     }
                 }
@@ -692,13 +824,22 @@ fn run() -> Result<()> {
                 {
                     continue;
                 }
-                match welcome.key(
-                    components::Autocomplete::navigation_key(key, welcome.typing()),
-                    &mut app,
-                ) {
+                let action = if scan_running
+                    && !welcome.editing()
+                    && matches!(key.code, KeyCode::Enter | KeyCode::Char(' '))
+                {
+                    welcome.select_highlighted(&mut app, key.code, true)
+                } else {
+                    welcome.key(
+                        components::Autocomplete::navigation_key(key, welcome.typing()),
+                        &mut app,
+                    )
+                };
+                match action {
+                    welcome::Action::Quit if writing_files => {}
                     welcome::Action::Quit => break,
                     welcome::Action::Producers => {
-                        scan = None;
+                        scan.take_if(|worker| !worker.running());
                         producers = Some(
                             cached_producers
                                 .take()
@@ -706,20 +847,36 @@ fn run() -> Result<()> {
                         );
                     }
                     welcome::Action::History(id) => {
-                        scan = None;
-                        history =
-                            Some(history::History::open(&app, id, preferences.history_layout));
+                        scan.take_if(|worker| !worker.running());
+                        history = Some(open_history(
+                            &app,
+                            &id,
+                            preferences.history_layout,
+                            &mut background_history,
+                        ));
                     }
                     welcome::Action::Scan(mode) => {
                         if let Some(library) = welcome.active_library() {
-                            scan = Some(app.scan(library.id.clone(), mode));
+                            overview_requested = mode == ScanMode::Open;
+                            index_load = None;
+                            if scan_running {
+                                if overview_requested {
+                                    index_load = Some(app.scan(library.id.clone(), ScanMode::Load));
+                                }
+                                queued_scan = scan
+                                    .as_ref()
+                                    .filter(|worker| worker.library != library.id)
+                                    .map(|_| (library.id.clone(), mode));
+                            } else {
+                                scan = Some(app.scan(library.id.clone(), mode));
+                            }
                         }
                     }
                     welcome::Action::Stay => {}
                 }
             }
         }
-        Ok(())
+        Ok((scan, welcome))
     })();
     let raw = disable_raw_mode();
     let screen = execute!(
@@ -728,10 +885,50 @@ fn run() -> Result<()> {
         LeaveAlternateScreen,
         crossterm::cursor::Show
     );
-    result?;
+    let (scan, mut welcome) = result?;
     raw?;
     screen?;
+    if welcome.selection_pending() {
+        if let Some(scan) = scan {
+            scan.cancel_and_wait();
+        }
+        welcome.save_pending_selection(&mut app);
+    }
     Ok(())
+}
+
+fn open_review(
+    app: &App,
+    library: &str,
+    initial_review: settings::InitialReview,
+    background: &mut Option<review::Review>,
+) -> review::Review {
+    if background
+        .as_ref()
+        .is_some_and(|screen| screen.library() == library)
+    {
+        let mut screen = background.take().unwrap();
+        screen.set_initial_review(initial_review);
+        return screen;
+    }
+    review::Review::open(app, library.into(), initial_review)
+}
+
+fn open_history(
+    app: &App,
+    library: &str,
+    layout: settings::HistoryLayout,
+    background: &mut Option<history::History>,
+) -> history::History {
+    if background
+        .as_ref()
+        .is_some_and(|screen| screen.library() == library)
+    {
+        let mut screen = background.take().unwrap();
+        screen.set_layout(layout);
+        return screen;
+    }
+    history::History::open(app, library.into(), layout)
 }
 
 fn utf8(arg: &std::ffi::OsStr) -> Result<&str> {

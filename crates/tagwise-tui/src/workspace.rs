@@ -34,6 +34,10 @@ pub struct Workspace<'a> {
     pub help: Option<&'a mut u16>,
     pub search: Option<&'a Search>,
     pub last_find: Option<&'a SearchQuery>,
+    pub background_review: Option<&'a Review>,
+    pub background_apply: Option<&'a Apply>,
+    pub background_history: Option<&'a History>,
+    pub background_producers: Option<&'a Producers>,
 }
 
 impl Workspace<'_> {
@@ -64,8 +68,6 @@ impl Workspace<'_> {
             !screen.running() && !screen.confirming()
         } else if let Some(screen) = self.review {
             screen.searchable()
-        } else if self.scan.is_some_and(Scan::running) {
-            false
         } else if let Some(screen) = self.producers {
             screen.searchable()
         } else {
@@ -100,6 +102,10 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         help,
         search,
         last_find,
+        background_review,
+        background_apply,
+        background_history,
+        background_producers,
     } = workspace;
     let area = frame.area();
     if let Some(chat) = review.and_then(Review::assistant_panel) {
@@ -139,14 +145,14 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         shortcuts
     } else if let Some(producers) = producers {
         if producers.loading() {
-            "Discovering producers…"
+            "Esc/b Back"
         } else if producers.editing() {
             producers.edit_shortcuts()
         } else {
             "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  PgUp/PgDn Scroll details  ·  J/K Reorder  ·  a Add producer  ·  cc Replace producer  ·  t Templates  ·  s Save template  ·  Enter Configure  ·  x Run steps  ·  X Run selected  ·  n Create custom  ·  dd/Delete Remove step  ·  u/R Undo/redo  ·  r Refresh  ·  Esc/b Back"
         }
     } else if overview.is_some() && scan.is_some_and(Scan::running) {
-        "↑↓ j/k Browse  ·  Home/gg and End/G First/last  ·  -/+ Collapse/expand  ·  PgUp/PgDn Scroll details  ·  Esc Cancel scan"
+        "↑↓ j/k Browse  ·  Home/gg and End/G First/last  ·  -/+ Collapse/expand  ·  PgUp/PgDn Scroll details  ·  Esc Cancel scan  ·  b Libraries"
     } else if overview.is_some() && scan.is_some() {
         "↑↓ j/k Browse  ·  Home/gg and End/G First/last  ·  -/+ Collapse/expand  ·  PgUp/PgDn Scroll details  ·  s Scan  ·  Esc Dismiss scan  ·  b Libraries"
     } else if overview.is_some() {
@@ -164,34 +170,67 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
         } else {
             shortcuts
         };
-    let hints = footer_shortcuts
-        .split("  ·  ")
-        .filter(|hint| {
-            !matches!(
-                *hint,
-                "↑↓ j/k Move"
-                    | "↑↓ j/k Browse"
-                    | "Home/gg and End/G First/last"
-                    | "q Quit"
-                    | "Esc/q Quit"
-                    | "Ctrl+Backspace/Ctrl+W Delete word"
-                    | "Delete Clear text"
-            )
-        })
-        .filter(|hint| {
-            section != "Producers"
-                || !matches!(
-                    *hint,
-                    "PgUp/PgDn Scroll details"
-                        | "J/K Reorder"
-                        | "cc Replace producer"
-                        | "s Save template"
-                        | "X Run selected"
-                        | "n Create custom"
-                        | "u/R Undo/redo"
-                        | "r Refresh"
-                )
-        })
+    let background_status = [
+        scan.filter(|worker| worker.running() && worker.mode() != tagwise_app::ScanMode::Load)
+            .map(|_| "F6 Cancel scan"),
+        background_review.map(|screen| {
+            if screen.running() {
+                "5 Generating proposals…"
+            } else {
+                "5 Proposal run finished"
+            }
+        }),
+        background_apply.map(|screen| {
+            if screen.running() {
+                "F5 Applying…"
+            } else {
+                "F5 Apply result"
+            }
+        }),
+        background_history.map(|screen| {
+            if screen.running() {
+                "6 Rolling back…"
+            } else {
+                "6 Rollback result"
+            }
+        }),
+        background_producers
+            .filter(|screen| screen.loading())
+            .map(|_| "4 Producer work in progress…"),
+    ];
+    let hints = background_status
+        .into_iter()
+        .flatten()
+        .chain(
+            footer_shortcuts
+                .split("  ·  ")
+                .filter(|hint| {
+                    !matches!(
+                        *hint,
+                        "↑↓ j/k Move"
+                            | "↑↓ j/k Browse"
+                            | "Home/gg and End/G First/last"
+                            | "q Quit"
+                            | "Esc/q Quit"
+                            | "Ctrl+Backspace/Ctrl+W Delete word"
+                            | "Delete Clear text"
+                    )
+                })
+                .filter(|hint| {
+                    section != "Producers"
+                        || !matches!(
+                            *hint,
+                            "PgUp/PgDn Scroll details"
+                                | "J/K Reorder"
+                                | "cc Replace producer"
+                                | "s Save template"
+                                | "X Run selected"
+                                | "n Create custom"
+                                | "u/R Undo/redo"
+                                | "r Refresh"
+                        )
+                }),
+        )
         .collect::<Vec<_>>()
         .join("  ·  ");
     let help_hint = "? Help";
@@ -483,7 +522,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) {
             })
         })
         .or_else(|| {
-            producers.and_then(|screen| {
+            producers.filter(|_| settings.is_none()).and_then(|screen| {
                 screen.confirmation(theme).map(|text| {
                     let title = if screen.has_run_preview() {
                         " AI run preview "

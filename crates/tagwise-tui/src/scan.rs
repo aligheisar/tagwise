@@ -19,13 +19,17 @@ pub fn view(scan: &Scan, theme: &crate::theme::Theme) -> Text<'static> {
     }
     let state = scan.progress();
     if !scan.running()
-        && let Some((indexed, unchanged, missing)) = state.summary
+        && let Some((indexed, unchanged, missing, failed)) = state.summary
     {
         return progress(
             "Scan complete",
-            Status::Success,
+            if failed == 0 {
+                Status::Success
+            } else {
+                Status::Warning
+            },
             [format!(
-                "{indexed} indexed · {unchanged} unchanged · {missing} missing"
+                "{indexed} indexed · {unchanged} unchanged · {missing} missing · {failed} failed"
             )],
             theme,
         );

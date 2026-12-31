@@ -26,6 +26,8 @@ pub struct IndexedFile {
     pub library_id: Id,
     pub path: String,
     pub missing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_error: Option<String>,
     pub state: ExpectedFileState,
     pub metadata: MetadataSnapshot,
 }

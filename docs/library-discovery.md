@@ -27,10 +27,13 @@ missing files from an incomplete scan.
 `synchronize` discovers a registered library and stores snapshots, file
 attributes, and SHA-256 content hashes in one SQLite transaction. Existing file
 IDs and history survive refreshes and missing files; reappearing paths keep their
-IDs. A discovery or metadata error aborts the entire transaction and emits an
-`Error` event. `Discovered` and `Reading` events describe progress; `Finished`
-means the transaction committed and reports refreshed, unchanged, and newly
-missing counts. An event callback should be quick and must not re-enter the
+IDs. When a discovered file cannot be opened or its metadata cannot be read,
+the scan records its error and continues. Failed files appear in the Library
+Overview, are excluded from producer inputs, and are retried on the next scan.
+Discovery errors that make the inventory incomplete abort the transaction and
+emit an `Error` event. `Discovered` and `Reading` events describe progress.
+`Finished` means the transaction committed and reports refreshed, unchanged,
+newly missing, and failed counts. An event callback should be quick and must not re-enter the
 same database connection. A panic or process interruption before commit rolls
 back the transaction. SQLite migration 3 adds hashes; older indexed rows gain
 hashes and snapshots when next synchronized.
