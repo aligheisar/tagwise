@@ -247,6 +247,52 @@ pub struct Operation {
     pub backup_reference: Option<String>,
     pub conflict: Option<Conflict>,
 }
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposalSummary {
+    pub total: usize,
+    pub changes: BTreeMap<String, usize>,
+}
+
+impl ProposalSummary {
+    pub fn from_operations(operations: &[Operation]) -> Self {
+        let mut changes = BTreeMap::new();
+        let mut count = |label| *changes.entry(label).or_insert(0) += 1;
+        for operation in operations {
+            match &operation.kind {
+                OperationKind::UpdateTags { tags } => {
+                    for (field, values) in tags {
+                        let action = if values.is_empty() { "Clear" } else { "Update" };
+                        count(format!("{action} {field} tag"));
+                    }
+                }
+                OperationKind::RemoveTags { fields } => {
+                    for field in fields {
+                        count(format!("Clear {field} tag"));
+                    }
+                }
+                OperationKind::RenameFile { .. } => count("Rename file".into()),
+                OperationKind::MoveFile {
+                    remove_empty_source_folders,
+                    ..
+                } => {
+                    count("Move file".into());
+                    if *remove_empty_source_folders {
+                        count("Move with empty source folder cleanup".into());
+                    }
+                }
+                OperationKind::RenameDirectory { .. } => count("Rename directory".into()),
+                OperationKind::MoveDirectory { .. } => count("Move directory".into()),
+                OperationKind::UpdateArtwork { .. } => count("Update artwork".into()),
+                OperationKind::RemoveArtwork { .. } => count("Remove artwork".into()),
+            }
+        }
+        Self {
+            total: operations.len(),
+            changes,
+        }
+    }
+}
+
 impl Operation {
     /// Validate structural invariants; filesystem safety requires separate checks.
     pub fn validate(&self) -> Result<(), &'static str> {

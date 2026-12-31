@@ -36,6 +36,7 @@ fn typed_arguments_resolve_defaults_and_enforce_schema() {
         title: "Producer".into(),
         description: String::new(),
         version: "1".into(),
+        impact: None,
         tags: vec![],
         arguments: vec![ProducerArgument {
             name: "count".into(),
@@ -48,6 +49,15 @@ fn typed_arguments_resolve_defaults_and_enforce_schema() {
             value: Some(ArgumentValue::Integer(2)),
         }],
     };
+    let legacy = br#"{"protocol_version":1,"payload":{"type":"metadata","metadata":{"id":"p","name":"producer","title":"Producer","description":"","version":"1","tags":[],"arguments":[]}}}"#;
+    let Response::Metadata {
+        metadata: legacy_metadata,
+    } = decode(legacy).unwrap()
+    else {
+        panic!("expected producer metadata");
+    };
+    assert!(legacy_metadata.impact.is_none());
+
     assert_eq!(
         metadata.resolve_arguments(Arguments::new()).unwrap()["count"],
         ArgumentValue::Integer(2)

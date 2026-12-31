@@ -3,8 +3,9 @@ use std::io::{self, Write};
 
 pub use tagwise_plugin_protocol::{
     ArgumentKind, ArgumentValue, Arguments, Artwork, Diagnostic, Error, FileSnapshot,
-    LibrarySnapshot, OperationKind, PlacementNotice, ProducerArgument, ProducerMetadata,
-    ProducerOutput, Proposal, ProposalTarget, Severity, Tags, VERSION,
+    LibrarySnapshot, OperationKind, PlacementNotice, ProducerArgument, ProducerChange,
+    ProducerImpact, ProducerMetadata, ProducerOutput, Proposal, ProposalTarget, Severity, Tags,
+    VERSION,
 };
 use tagwise_plugin_protocol::{
     MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, Request, Response, check_size, decode, encode,

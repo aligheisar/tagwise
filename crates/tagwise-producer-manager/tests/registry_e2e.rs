@@ -143,6 +143,8 @@ fn cargo_discovery_cache_execution_and_removal() {
     let run = registry
         .run_steps_for_review(&mut conn, &steps, "lib", "step-batch")
         .unwrap();
+    assert_eq!(run.summaries.len(), 2);
+    assert!(run.summaries.iter().all(|summary| summary.total == 0));
     let artists: Vec<_> = run.stderr.lines().filter(|line| !line.is_empty()).collect();
     assert_eq!(artists, ["Test: Example Artist", "Test: Second Artist"]);
 
@@ -279,10 +281,19 @@ fn ordered_review_allows_vacated_destinations_and_filters_repeated_tags() {
     }
     let registry = manager.refresh(&conn);
     let ordered = ["stage-one", "stage-two"].map(str::to_owned);
-    let mut rejected = registry
+    let run = registry
         .run_ordered(&mut conn, &ordered, "lib", "rejected")
-        .unwrap()
-        .batch;
+        .unwrap();
+    let [first, second] = run.summaries.as_slice() else {
+        panic!("expected a summary for each stage");
+    };
+    assert_eq!(first.total, 2);
+    assert_eq!(first.changes["Update title tag"], 1);
+    assert_eq!(first.changes["Rename file"], 1);
+    assert_eq!(second.total, 1);
+    assert_eq!(second.changes.len(), 1);
+    assert_eq!(second.changes["Rename file"], 1);
+    let mut rejected = run.batch;
     assert_eq!(rejected.operations.len(), 3);
     tagwise_operations::validate_batch_review(
         &conn,
@@ -303,6 +314,9 @@ fn ordered_review_allows_vacated_destinations_and_filters_repeated_tags() {
         .unwrap()
         .batch;
     operation_store::prepare(&mut conn, &accepted, "now").unwrap();
+    let legacy = operation_store::latest_producer_runs(&conn, "lib").unwrap();
+    assert_eq!(&legacy["stage-one"], first);
+    assert_eq!(&legacy["stage-two"], second);
     for index in 0..accepted.operations.len() {
         let op = &accepted.operations[index];
         tagwise_operations::validate_batch_review(&conn, op, &accepted.operations[..index])
@@ -355,6 +369,12 @@ fn scaffolded_project_is_discovered_and_can_be_removed() {
         title: "My \"custom\" producer".into(),
         description: "A starter producer".into(),
         version: "0.1.0".into(),
+        impact: Some(tagwise_plugin_protocol::ProducerImpact {
+            uses: vec!["artist tag".into()],
+            changes: vec![tagwise_plugin_protocol::ProducerChange::new(
+                "Update artist tag",
+            )],
+        }),
         tags: vec!["custom".into()],
         arguments: Vec::new(),
     };

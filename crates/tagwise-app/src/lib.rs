@@ -20,15 +20,16 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
 use rusqlite::{Connection, OptionalExtension};
+pub use tagwise_plugin_protocol::{ProducerChange, ProducerImpact};
 use tagwise_producer_manager::ProducerManager;
-pub use tagwise_producer_manager::ProducerRun;
+pub use tagwise_producer_manager::{ProducerRun, ProposalSummary};
 
 pub use assistant::{AssistantEvent, ModelDiscovery, set_ai_endpoint};
 pub use library::{
     FolderState, LibraryIndex, Scan, ScanMode, ScanProgress, folder_completions, folder_state,
     folder_status, resolve_folder_input,
 };
-pub use producers::{OrderedProducers, ProducerCatalog, RunEstimate};
+pub use producers::{OrderedProducers, ProducerCatalog, ProducerRunHistory, RunEstimate};
 pub use review::{
     ApplyOutcome, BatchDetail, HistorySummary, ReviewBatch, ReviewDecision, ReviewLibrary,
     StagedReview, TagChange, has_accepted_operations, rollback_available,
@@ -62,6 +63,7 @@ pub struct App {
     conn: Connection,
     database: PathBuf,
     manager: ProducerManager,
+    producer_runs: producers::ProducerRuns,
 }
 
 impl App {
@@ -104,6 +106,7 @@ impl App {
             conn,
             database,
             manager,
+            producer_runs: Default::default(),
         })
     }
 
@@ -123,6 +126,7 @@ impl App {
         Self {
             database: conn.path().unwrap_or_default().into(),
             conn,
+            producer_runs: Default::default(),
             manager: ProducerManager {
                 installed: config.join("plugins"),
                 built_in: Vec::new(),
@@ -149,6 +153,7 @@ impl App {
     ) -> std::io::Result<std::thread::JoinHandle<Result<T>>> {
         let database = self.worker_database()?;
         let manager = self.manager.clone();
+        let producer_runs = self.producer_runs.clone();
         std::thread::Builder::new()
             .name(name.into())
             .spawn(move || {
@@ -157,6 +162,7 @@ impl App {
                     conn,
                     database,
                     manager,
+                    producer_runs,
                 })
             })
     }

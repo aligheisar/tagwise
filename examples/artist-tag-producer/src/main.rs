@@ -8,6 +8,12 @@ struct ArtistTag;
 impl Producer for ArtistTag {
     fn metadata(&self) -> ProducerMetadata {
         ProducerMetadata {
+            impact: Some(tagwise_sdk::ProducerImpact {
+                uses: vec!["Current artist tag".into(), "artist argument".into()],
+                changes: vec![tagwise_sdk::ProducerChange::new(
+                    "Set or replace the artist tag when the value differs",
+                )],
+            }),
             id: "example.artist-tag".into(),
             name: "artist-tag".into(),
             title: "Set artist tag".into(),

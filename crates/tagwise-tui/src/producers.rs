@@ -1,4 +1,4 @@
-use std::{cell::Cell, path::PathBuf, sync::Arc, thread::JoinHandle};
+use std::{cell::Cell, collections::BTreeMap, path::PathBuf, sync::Arc, thread::JoinHandle};
 
 use anyhow::Result;
 use crossterm::event::KeyCode;
@@ -6,7 +6,8 @@ use ratatui::text::{Line, Span, Text};
 use tagwise_app::domain::{ArgumentKind, ArgumentValue, ProducerArgument};
 use tagwise_app::{
     AI_INSTRUCTION_PRESETS, AI_INSTRUCTIONS_ID, App, OrderedProducers, ProducerCatalog,
-    ProducerMetadata, ProducerStep, RunEstimate, Template,
+    ProducerChange, ProducerImpact, ProducerMetadata, ProducerRunHistory, ProducerStep,
+    ProposalSummary, RunEstimate, Template,
 };
 
 use crate::{
@@ -24,6 +25,8 @@ pub struct PendingRun {
     estimated_scope: String,
 }
 
+type SavedRuns = BTreeMap<String, ProposalSummary>;
+
 pub struct Producers {
     config: Option<Config>,
     pending_run: Option<PendingRun>,
@@ -34,6 +37,10 @@ pub struct Producers {
     worker: Option<JoinHandle<Result<OrderedProducers>>>,
     catalog: Arc<ProducerCatalog>,
     catalog_invalidated: bool,
+    last_runs: Option<Arc<ProducerRunHistory>>,
+    saved_runs: SavedRuns,
+    history_library: Option<String>,
+    history_worker: Option<JoinHandle<Result<SavedRuns>>>,
     ids: Vec<String>,
     cursor: usize,
     details_scroll: Cell<u16>,
@@ -72,6 +79,10 @@ impl Producers {
             worker,
             catalog: Arc::new(ProducerCatalog::default()),
             catalog_invalidated: false,
+            last_runs: None,
+            saved_runs: BTreeMap::new(),
+            history_library: None,
+            history_worker: None,
             ids: Vec::new(),
             cursor: 0,
             details_scroll: Cell::new(0),
@@ -120,6 +131,16 @@ impl Producers {
             ("Description", "Description shown in the inspector", false),
             ("Version", "Cargo package version. Defaults to 0.1.0", false),
             ("Tags", "Comma-separated category tags", false),
+            (
+                "Uses",
+                "Comma-separated inputs, such as artist tag or relative file path",
+                false,
+            ),
+            (
+                "May propose",
+                "Comma-separated possible changes, such as Update artist tag",
+                false,
+            ),
             (
                 "Local SDK override",
                 "Leave blank to download from crates.io",
@@ -373,9 +394,8 @@ impl Producers {
             self.edit_template(key, app);
             return;
         }
-        if self.picker.is_some()
-            && !self.configuring()
-            && !self.confirming()
+        if ((self.picker.is_some() && !self.configuring() && !self.confirming())
+            || self.config.as_ref().is_some_and(|form| !form.editing()))
             && self.scroll_details(key)
         {
             return;
@@ -393,6 +413,14 @@ impl Producers {
                         let value = field(key);
                         if value.is_empty() { default } else { value }
                     };
+                    let list = |key| {
+                        field(key)
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|item| !item.is_empty())
+                            .map(str::to_owned)
+                            .collect::<Vec<_>>()
+                    };
                     let name = field("Name");
                     let sdk = field("Local SDK override");
                     let sdk = (!sdk.is_empty()).then(|| PathBuf::from(sdk));
@@ -402,12 +430,14 @@ impl Producers {
                         title: fallback("Title", name).into(),
                         description: field("Description").into(),
                         version: fallback("Version", "0.1.0").into(),
-                        tags: field("Tags")
-                            .split(',')
-                            .map(str::trim)
-                            .filter(|tag| !tag.is_empty())
-                            .map(str::to_owned)
-                            .collect(),
+                        tags: list("Tags"),
+                        impact: Some(ProducerImpact {
+                            uses: list("Uses"),
+                            changes: list("May propose")
+                                .into_iter()
+                                .map(ProducerChange::new)
+                                .collect(),
+                        }),
                         arguments: Vec::new(),
                     };
                     if self.catalog.metadata(&metadata.id).is_some() {
@@ -593,10 +623,40 @@ impl Producers {
     }
 
     pub fn loading(&self) -> bool {
-        self.worker.is_some() || self.creating.is_some() || self.estimating.is_some()
+        self.worker.is_some()
+            || self.creating.is_some()
+            || self.estimating.is_some()
+            || self.history_worker.is_some()
     }
 
     pub fn update(&mut self, app: &App, active_library: Option<&str>) {
+        self.last_runs = active_library.and_then(|library| app.latest_producer_runs(library));
+        if self.history_library.as_deref() != active_library {
+            self.history_library = active_library.map(str::to_owned);
+            self.saved_runs.clear();
+            self.history_worker = self.history_library.clone().and_then(|library| {
+                match app.start_saved_producer_runs(library) {
+                    Ok(worker) => Some(worker),
+                    Err(error) => {
+                        self.show_message(&format!("Could not load producer history: {error}"));
+                        None
+                    }
+                }
+            });
+        }
+        if self
+            .history_worker
+            .as_ref()
+            .is_some_and(|worker| worker.is_finished())
+        {
+            match self.history_worker.take().unwrap().join() {
+                Ok(Ok(runs)) => self.saved_runs = runs,
+                Ok(Err(error)) => {
+                    self.show_message(&format!("Could not load producer history: {error}"))
+                }
+                Err(_) => self.show_message("Producer history stopped unexpectedly"),
+            }
+        }
         if self
             .estimating
             .as_ref()
@@ -925,7 +985,7 @@ impl Producers {
             }
             return Text::from(lines);
         }
-        if let Some(config) = self.creation.as_ref().or(self.config.as_ref()) {
+        if let Some(config) = &self.creation {
             return config.inspector();
         }
         let step = self
@@ -940,6 +1000,13 @@ impl Producers {
         let Some(id) = id else {
             return Text::default();
         };
+        if let Some(config) = &self.config {
+            let mut details = config.inspector();
+            if let Some(metadata) = self.catalog.metadata(id) {
+                append_impact(&mut details.lines, metadata, Some(&config.values), theme);
+            }
+            return details;
+        }
         let mut details;
         let arguments: Vec<_>;
         if let Some(metadata) = self.catalog.metadata(id) {
@@ -966,6 +1033,12 @@ impl Producers {
                     Line::raw(metadata.description.escape_debug().to_string()),
                 ]);
             }
+            append_impact(
+                &mut details,
+                metadata,
+                step.map(|step| &step.arguments),
+                theme,
+            );
             arguments = metadata
                 .arguments
                 .iter()
@@ -992,6 +1065,46 @@ impl Producers {
             details.extend([Line::default(), Line::styled("Arguments", theme.heading)]);
             details.extend(arguments);
         }
+        let step_run = step.and_then(|step| {
+            self.last_runs
+                .as_ref()?
+                .by_step
+                .get(&step.instance_id)
+                .map(Arc::as_ref)
+        });
+        let producer_run = || {
+            self.last_runs
+                .as_ref()
+                .and_then(|runs| runs.by_producer.get(id))
+                .map(Arc::as_ref)
+                .or_else(|| self.saved_runs.get(id))
+        };
+        if let Some(run) = step_run.or_else(producer_run) {
+            let heading = if step.is_some() && step_run.is_none() {
+                "Last producer run  "
+            } else {
+                "Last run  "
+            };
+            let noun = if run.total == 1 {
+                "proposal"
+            } else {
+                "proposals"
+            };
+            let width = run.total.to_string().len();
+            details.extend([
+                Line::default(),
+                Line::from(vec![
+                    Span::styled(heading, theme.heading),
+                    Span::styled(format!("{} {noun}", run.total), theme.accent),
+                ]),
+            ]);
+            details.extend(run.changes.iter().map(|(change, count)| {
+                Line::from_iter(
+                    std::iter::once(Span::styled(format!("{count:>width$}  "), theme.accent))
+                        .chain(change_description_spans(change, &[], theme)),
+                )
+            }));
+        }
         if let Some(step) = step {
             details.extend([
                 Line::default(),
@@ -1000,6 +1113,112 @@ impl Producers {
         }
         Text::from(details)
     }
+}
+
+fn append_impact(
+    lines: &mut Vec<Line<'static>>,
+    metadata: &ProducerMetadata,
+    values: Option<&std::collections::BTreeMap<String, ArgumentValue>>,
+    theme: &Theme,
+) {
+    let Some(impact) = &metadata.impact else {
+        return;
+    };
+    lines.extend([Line::default(), Line::styled("Uses", theme.heading)]);
+    let mut tags = Vec::new();
+    let mut paths = Vec::new();
+    let mut other = Vec::new();
+    for input in &impact.uses {
+        if let Some(tag) = input.strip_suffix(" tag") {
+            tags.push(tag);
+        } else if input.ends_with(" argument") || input.ends_with(" arguments") {
+            continue;
+        } else if matches!(
+            input.to_ascii_lowercase().as_str(),
+            "file extension" | "relative file path" | "relative file paths"
+        ) {
+            paths.push(input.as_str());
+        } else {
+            other.push(input.as_str());
+        }
+    }
+    if tags.is_empty() && paths.is_empty() && other.is_empty() {
+        lines.push(Line::styled("None", theme.muted));
+    }
+    for (label, inputs) in [("Tags", &tags), ("Paths", &paths), ("Other", &other)] {
+        if !inputs.is_empty() {
+            lines.push(Line::from(vec![
+                Span::styled(format!("{label:<5}  "), theme.muted),
+                Span::styled(inputs.join(" · ").escape_debug().to_string(), theme.accent),
+            ]));
+        }
+    }
+    lines.extend([Line::default(), Line::styled("May propose", theme.heading)]);
+    if impact.changes.is_empty() {
+        lines.push(Line::styled("None", theme.muted));
+    }
+    for change in &impact.changes {
+        let mut spans = change_description_spans(&change.description, &tags, theme);
+        if let Some(name) = &change.enabled_by {
+            match values {
+                None => spans.extend([
+                    Span::styled(" · when ", theme.muted),
+                    Span::styled(name.escape_debug().to_string(), theme.accent),
+                    Span::styled(" is enabled", theme.muted),
+                ]),
+                Some(values) => {
+                    let value = values.get(name).or_else(|| {
+                        metadata
+                            .arguments
+                            .iter()
+                            .find(|field| field.name == *name)?
+                            .value
+                            .as_ref()
+                    });
+                    let (status, style) = match value {
+                        Some(ArgumentValue::Boolean(true)) => ("[Enabled]", theme.accent),
+                        Some(ArgumentValue::Boolean(false)) => ("[Off]", theme.muted),
+                        _ => ("[Unset]", theme.muted),
+                    };
+                    spans.extend([Span::raw("  "), Span::styled(status, style)]);
+                }
+            }
+        }
+        lines.push(Line::from(spans));
+    }
+}
+
+fn change_description_spans(
+    description: &str,
+    declared_tags: &[&str],
+    theme: &Theme,
+) -> Vec<Span<'static>> {
+    let is_word_char = |c: char| c.is_alphanumeric() || c == '_';
+    let mentions_tags = description
+        .split(|c| !is_word_char(c))
+        .any(|word| matches!(word.to_ascii_lowercase().as_str(), "tag" | "tags"));
+
+    description
+        .split_inclusive(|c| !is_word_char(c))
+        .map(|part| {
+            let word = part.trim_end_matches(|c| !is_word_char(c));
+            let style = match word.to_ascii_lowercase().as_str() {
+                "add" | "append" | "clear" | "combine" | "copy" | "delete" | "merge" | "move"
+                | "normalize" | "overwrite" | "remove" | "rename" | "replace" | "set" | "split"
+                | "update" | "write" => theme.heading,
+                _ if mentions_tags
+                    && (tagwise_app::canonical_field(word).is_ok()
+                        || declared_tags
+                            .iter()
+                            .any(|tag| tag.eq_ignore_ascii_case(word))) =>
+                {
+                    theme.accent
+                }
+                _ => theme.text,
+            };
+            Span::styled(part.escape_debug().to_string(), style)
+        })
+        .collect()
 }
 
 fn argument_line(

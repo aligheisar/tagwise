@@ -8,7 +8,7 @@ pub mod review_store;
 #[cfg(target_os = "linux")]
 mod scan_io;
 
-const SCHEMA_VERSION: i64 = 22;
+const SCHEMA_VERSION: i64 = 23;
 const TAG_INDEX_FIELD_SET_VERSION: i64 = 2;
 
 #[derive(Debug, Error)]
@@ -344,6 +344,20 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
             tx.pragma_update(None, "secure_delete", secure_delete)?;
         }
         tx.pragma_update(None, "user_version", 22)?;
+        tx.commit()?;
+    }
+    if version < 23 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS producer_last_runs (
+                library_id TEXT NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+                producer_id TEXT NOT NULL REFERENCES producers(id) ON DELETE CASCADE,
+                batch_id TEXT NOT NULL REFERENCES operation_batches(id) ON DELETE CASCADE,
+                summary_json TEXT NOT NULL,
+                PRIMARY KEY (library_id, producer_id)
+            );",
+        )?;
+        tx.pragma_update(None, "user_version", 23)?;
         tx.commit()?;
     }
     Ok(())
@@ -1846,7 +1860,8 @@ fn unix_nanos(time: std::time::SystemTime) -> Result<i64> {
 pub mod operation_store {
     use super::{DatabaseError, Result};
     use rusqlite::{Connection, OptionalExtension, params};
-    use tagwise_core::{BatchStatus, ExecutionStatus, Operation, OperationBatch};
+    use std::collections::BTreeMap;
+    use tagwise_core::{BatchStatus, ExecutionStatus, Operation, OperationBatch, ProposalSummary};
 
     /// An immutable event in the persistent history of an operation.
     #[derive(Debug, Clone, PartialEq)]
@@ -1998,7 +2013,7 @@ pub mod operation_store {
         created_at: &str,
         undo_links: &[(String, String)],
     ) -> Result<()> {
-        prepare_with_links_and_notices(conn, batch, created_at, undo_links, &[], false)
+        prepare_with_links_and_notices(conn, batch, created_at, undo_links, &[], false, &[])
     }
 
     pub fn prepare_with_notices(
@@ -2007,7 +2022,76 @@ pub mod operation_store {
         created_at: &str,
         notices: &[tagwise_core::BatchNotice],
     ) -> Result<()> {
-        prepare_with_links_and_notices(conn, batch, created_at, &[], notices, false)
+        prepare_with_links_and_notices(conn, batch, created_at, &[], notices, false, &[])
+    }
+
+    /// Save the batch and its latest producer summaries in the same transaction.
+    pub fn prepare_producer_run(
+        conn: &mut Connection,
+        batch: &OperationBatch,
+        created_at: &str,
+        notices: &[tagwise_core::BatchNotice],
+        summaries: &[(&str, &ProposalSummary)],
+    ) -> Result<()> {
+        prepare_with_links_and_notices(conn, batch, created_at, &[], notices, false, summaries)
+    }
+
+    pub fn latest_producer_runs(
+        conn: &Connection,
+        library: &str,
+    ) -> Result<BTreeMap<String, ProposalSummary>> {
+        let tx = conn.unchecked_transaction()?;
+        let mut stored = tx.prepare(
+            "SELECT producer_id, summary_json FROM producer_last_runs
+             WHERE library_id=?1
+               AND batch_id NOT IN (SELECT batch_id FROM replaced_root_batches)",
+        )?;
+        let mut summaries = BTreeMap::new();
+        let mut rows = stored.query([library])?;
+        while let Some(row) = rows.next()? {
+            let encoded: String = row.get(1)?;
+            summaries.insert(
+                row.get(0)?,
+                serde_json::from_str(&encoded)
+                    .map_err(|error| DatabaseError::Invalid(error.to_string()))?,
+            );
+        }
+
+        // Legacy batches only provide evidence for producers with saved proposals.
+        let mut legacy = tx.prepare(
+            "WITH latest AS (
+                 SELECT o.producer_id, max(b.rowid) AS batch_row
+                 FROM operation_batches b JOIN operations o ON o.batch_id=b.id
+                 WHERE b.library_id=?1 AND o.producer_id IS NOT NULL
+                   AND b.id NOT IN (SELECT batch_id FROM replaced_root_batches)
+                   AND NOT EXISTS (SELECT 1 FROM operation_undos u WHERE u.inverse_id=o.id)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM producer_last_runs s
+                       WHERE s.library_id=b.library_id AND s.producer_id=o.producer_id
+                         AND s.batch_id NOT IN (SELECT batch_id FROM replaced_root_batches)
+                   )
+                 GROUP BY o.producer_id
+             )
+             SELECT o.producer_id, o.operation_json
+             FROM latest l JOIN operation_batches b ON b.rowid=l.batch_row
+             JOIN operations o ON o.batch_id=b.id AND o.producer_id=l.producer_id
+             WHERE NOT EXISTS (SELECT 1 FROM operation_undos u WHERE u.inverse_id=o.id)",
+        )?;
+        let mut rows = legacy.query([library])?;
+        let mut operations = BTreeMap::<String, Vec<Operation>>::new();
+        while let Some(row) = rows.next()? {
+            let encoded: String = row.get(1)?;
+            operations.entry(row.get(0)?).or_default().push(
+                serde_json::from_str(&encoded)
+                    .map_err(|error| DatabaseError::Invalid(error.to_string()))?,
+            );
+        }
+        summaries.extend(
+            operations
+                .into_iter()
+                .map(|(id, operations)| (id, ProposalSummary::from_operations(&operations))),
+        );
+        Ok(summaries)
     }
 
     /// Prepare a manual batch with an empty baseline so the first edit is undoable.
@@ -2025,7 +2109,7 @@ pub mod operation_store {
                 "manual batch contains a producer proposal".into(),
             ));
         }
-        prepare_with_links_and_notices(conn, batch, created_at, &[], &[], true)
+        prepare_with_links_and_notices(conn, batch, created_at, &[], &[], true, &[])
     }
 
     pub fn notices(conn: &Connection, batch_id: &str) -> Result<Vec<tagwise_core::BatchNotice>> {
@@ -2052,6 +2136,7 @@ pub mod operation_store {
         undo_links: &[(String, String)],
         notices: &[tagwise_core::BatchNotice],
         manual_baseline: bool,
+        summaries: &[(&str, &ProposalSummary)],
     ) -> Result<()> {
         batch
             .validate()
@@ -2174,6 +2259,20 @@ pub mod operation_store {
             )?;
         } else {
             super::review_store::initialize(&tx, batch, "Original proposals")?;
+        }
+        for (producer_id, summary) in summaries {
+            tx.prepare_cached(
+                "INSERT INTO producer_last_runs(library_id,producer_id,batch_id,summary_json)
+                 VALUES (?1,?2,?3,?4)
+                 ON CONFLICT(library_id,producer_id) DO UPDATE SET
+                    batch_id=excluded.batch_id, summary_json=excluded.summary_json",
+            )?
+            .execute(params![
+                batch.library_id,
+                producer_id,
+                batch.id,
+                json(summary)?
+            ])?;
         }
         tx.commit()?;
         Ok(())

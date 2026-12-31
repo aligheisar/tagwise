@@ -100,3 +100,50 @@ fn finish_scan(scan: &mut Scan) {
     }
     assert!(scan.succeeded(), "{:?}", scan.error());
 }
+
+#[test]
+fn producer_history_survives_reopening_with_zero_proposals() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path().join("music");
+    let other_root = workspace.path().join("other");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&other_root).unwrap();
+    let mut app = App::open_at(workspace.path(), workspace.path()).unwrap();
+    let library = app.open_folder(&root).unwrap().id;
+    let other_library = app.open_folder(&other_root).unwrap().id;
+    let (catalog, _) = app
+        .start_ordered_producer_discovery()
+        .unwrap()
+        .join()
+        .unwrap()
+        .unwrap();
+    let step = app.new_producer_step(&catalog, "renamer".into()).unwrap();
+    app.start_batch_generation(
+        library.clone(),
+        std::sync::Arc::new(catalog),
+        vec![step.clone()],
+        InitialReview::Pending,
+        tagwise_app::Cancel::default(),
+        |_| {},
+    )
+    .unwrap()
+    .join()
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        app.latest_producer_runs(&library).unwrap().by_step[&step.instance_id].total,
+        0
+    );
+    drop(app);
+
+    let app = App::open_at(workspace.path(), workspace.path()).unwrap();
+    for (id, expected) in [(library, Some(0)), (other_library, None)] {
+        let saved = app
+            .start_saved_producer_runs(id)
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.get("renamer").map(|run| run.total), expected);
+    }
+}

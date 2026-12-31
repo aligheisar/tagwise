@@ -5,9 +5,33 @@ use tagwise_sdk::{
 
 struct AllFields;
 
+const TAG_VALUES: [(&str, &str); 14] = [
+    ("title", "Test Title"),
+    ("artist", "Test Artist"),
+    ("album", "Test Album"),
+    ("album_artist", "Test Album Artist"),
+    ("genre", "Jazz"),
+    ("date", "2024"),
+    ("track", "2"),
+    ("track_total", "12"),
+    ("disc", "1"),
+    ("disc_total", "2"),
+    ("composer", "Test Composer"),
+    ("comment", "Test Comment"),
+    ("lyrics", "Test Lyrics"),
+    ("copyright", "Test Copyright"),
+];
+
 impl Producer for AllFields {
     fn metadata(&self) -> ProducerMetadata {
         ProducerMetadata {
+            impact: Some(tagwise_sdk::ProducerImpact {
+                uses: vec!["Indexed file IDs".into()],
+                changes: vec![tagwise_sdk::ProducerChange::new(format!(
+                    "Overwrite tags {}",
+                    TAG_VALUES.map(|(field, _)| field).join(", ")
+                ))],
+            }),
             id: "example.all-fields".into(),
             name: "all-fields".into(),
             title: "Test all text tag fields".into(),
@@ -26,25 +50,10 @@ impl Producer for AllFields {
             .map(|file| Proposal {
                 target: ProposalTarget::File { id: file.id },
                 kind: OperationKind::UpdateTags {
-                    tags: [
-                        ("title", "Test Title"),
-                        ("artist", "Test Artist"),
-                        ("album", "Test Album"),
-                        ("album_artist", "Test Album Artist"),
-                        ("genre", "Jazz"),
-                        ("date", "2024"),
-                        ("track", "2"),
-                        ("track_total", "12"),
-                        ("disc", "1"),
-                        ("disc_total", "2"),
-                        ("composer", "Test Composer"),
-                        ("comment", "Test Comment"),
-                        ("lyrics", "Test Lyrics"),
-                        ("copyright", "Test Copyright"),
-                    ]
-                    .into_iter()
-                    .map(|(field, value)| (field.to_owned(), vec![value.to_owned()]))
-                    .collect(),
+                    tags: TAG_VALUES
+                        .into_iter()
+                        .map(|(field, value)| (field.to_owned(), vec![value.to_owned()]))
+                        .collect(),
                 },
             })
             .collect();

@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     thread::{self, JoinHandle},
 };
 
@@ -14,7 +14,7 @@ use tagwise_producer_manager::{ProducerRun, Registry, estimate_folder_requests};
 
 use crate::{
     AI_INSTRUCTIONS_ID, App, Cancel, InitialReview, PluginDiagnostic, ProducerMetadata,
-    ProducerStep, Template, TemplateStep, logging::timed, new_id, timestamp,
+    ProducerStep, ProposalSummary, Template, TemplateStep, logging::timed, new_id, timestamp,
 };
 
 pub type OrderedProducers = (ProducerCatalog, Vec<String>);
@@ -52,6 +52,14 @@ impl ProducerCatalog {
     }
 }
 
+pub(crate) type ProducerRuns = Arc<Mutex<BTreeMap<String, Arc<ProducerRunHistory>>>>;
+
+#[derive(Clone, Default)]
+pub struct ProducerRunHistory {
+    pub by_producer: BTreeMap<String, Arc<ProposalSummary>>,
+    pub by_step: BTreeMap<String, Arc<ProposalSummary>>,
+}
+
 pub struct RunEstimate {
     pub tracks: usize,
     pub folders: usize,
@@ -63,6 +71,19 @@ pub struct RunEstimate {
 }
 
 impl App {
+    pub fn latest_producer_runs(&self, library: &str) -> Option<Arc<ProducerRunHistory>> {
+        self.producer_runs.lock().unwrap().get(library).cloned()
+    }
+
+    pub fn start_saved_producer_runs(
+        &self,
+        library: String,
+    ) -> std::io::Result<JoinHandle<Result<BTreeMap<String, ProposalSummary>>>> {
+        self.start_background("tagwise-producer-history", move |app| {
+            Ok(operation_store::latest_producer_runs(&app.conn, &library)?)
+        })
+    }
+
     pub fn start_producer_discovery(&self) -> std::io::Result<JoinHandle<Result<ProducerCatalog>>> {
         let database = self.worker_database()?;
         let manager = self.manager.clone();
@@ -242,7 +263,7 @@ impl App {
             registry.run(&mut self.conn, producer, library, batch)
         })?;
         let time = timestamp(&self.conn)?;
-        save_run(&mut self.conn, &mut run, &time, initial_review)?;
+        save_run(&mut self.conn, &mut run, &time, initial_review, &[producer])?;
         Ok(run)
     }
 
@@ -269,6 +290,7 @@ impl App {
         progress: impl Fn(String) + Send + 'static,
     ) -> std::io::Result<JoinHandle<Result<String>>> {
         let database = self.worker_database()?;
+        let producer_runs = self.producer_runs.clone();
         thread::Builder::new()
             .name("tagwise-proposals".into())
             .spawn(move || {
@@ -286,7 +308,18 @@ impl App {
                         "Saving {} proposals for review",
                         run.batch.operations.len()
                     ));
-                    save_run(&mut conn, &mut run, &time, initial_review)?;
+                    let producer_ids: Vec<_> =
+                        steps.iter().map(|step| step.producer_id.as_str()).collect();
+                    save_run(&mut conn, &mut run, &time, initial_review, &producer_ids)?;
+                    let mut histories = producer_runs.lock().unwrap();
+                    let history = Arc::make_mut(histories.entry(library).or_default());
+                    for (step, summary) in steps.into_iter().zip(run.summaries) {
+                        let summary = Arc::new(summary);
+                        history
+                            .by_producer
+                            .insert(step.producer_id, summary.clone());
+                        history.by_step.insert(step.instance_id, summary);
+                    }
                     Ok(batch)
                 })
             })
@@ -298,6 +331,7 @@ fn save_run(
     run: &mut ProducerRun,
     time: &str,
     initial_review: InitialReview,
+    producer_ids: &[&str],
 ) -> Result<()> {
     let notices = run
         .diagnostics
@@ -309,10 +343,15 @@ fn save_run(
         .chain(run.evidence.iter().cloned().map(BatchNotice::Evidence))
         .chain((!run.stderr.is_empty()).then(|| BatchNotice::Message(run.stderr.clone())))
         .collect::<Vec<_>>();
+    ensure!(
+        producer_ids.len() == run.summaries.len(),
+        "Producer run summaries do not match the pipeline"
+    );
+    let summaries: Vec<_> = producer_ids.iter().copied().zip(&run.summaries).collect();
     initial_review.initialize(&mut run.batch);
     timed("save operation batch", || {
-        Ok(operation_store::prepare_with_notices(
-            conn, &run.batch, time, &notices,
+        Ok(operation_store::prepare_producer_run(
+            conn, &run.batch, time, &notices, &summaries,
         )?)
     })
 }

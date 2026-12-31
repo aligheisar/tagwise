@@ -13,9 +13,9 @@ use sha2::{Digest, Sha256};
 use tagwise_operations::ProposalPreflight;
 use tagwise_plugin_protocol::{Arguments, LibrarySnapshot, OperationKind, ProposalTarget, VERSION};
 
-use crate::{Backend, ProducerRun, ProducerRunner};
+use crate::{Backend, ProducerRun, ProducerRunner, ProposalSummary};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 
 #[derive(Clone)]
 pub struct ProducerManager {
@@ -426,6 +426,7 @@ impl Registry {
             diagnostics: Vec::new(),
             stderr: String::new(),
             evidence: Vec::new(),
+            summaries: Vec::new(),
         };
         for (producer, args) in producers {
             anyhow::ensure!(
@@ -602,6 +603,7 @@ impl Registry {
                     _ => return Err(anyhow!("directory operations require a directory target")),
                 }
             }
+            let start = run.batch.operations.len();
             run.batch.operations.extend(
                 tagwise_operations::validate_file_proposals(
                     conn,
@@ -612,6 +614,11 @@ impl Registry {
                 )
                 .map_err(|(_, error)| anyhow!("{}: {error}", metadata.title))?,
             );
+            if batch_id.is_some() {
+                run.summaries.push(ProposalSummary::from_operations(
+                    &run.batch.operations[start..],
+                ));
+            }
         }
         if batch_id.is_some() {
             run.batch.validate().map_err(anyhow::Error::msg)?;
@@ -673,8 +680,32 @@ impl ProducerManager {
                     use rayon::prelude::*;
 
                     for batch in projects.chunks(4) {
-                        let loaded: Vec<_> =
-                            batch.par_iter().map(|project| self.load(project)).collect();
+                        let loaded: Vec<_> = batch
+                            .par_iter()
+                            .map(|project| {
+                                let mut producer = self.load(project)?;
+                                if producer.metadata.impact.is_some() {
+                                    return Ok(producer);
+                                }
+                                let path = project.join(crate::scaffold::INSPECTOR_FILE);
+                                match fs::read(&path) {
+                                    Ok(bytes) => {
+                                        producer.metadata.impact =
+                                            Some(serde_json::from_slice(&bytes).with_context(
+                                                || format!("Invalid {}", path.display()),
+                                            )?);
+                                        producer.metadata.validate()?;
+                                    }
+                                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                                    Err(error) => {
+                                        return Err(error).with_context(|| {
+                                            format!("Reading {}", path.display())
+                                        });
+                                    }
+                                }
+                                Ok(producer)
+                            })
+                            .collect();
                         for (project, loaded) in batch.iter().zip(loaded) {
                             let result = loaded.and_then(|producer| {
                                 register(
