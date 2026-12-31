@@ -461,8 +461,8 @@ fn switches_from_tag_summary_to_producers_and_edits_steps() {
         data.path(),
         &library,
         &[
-            ("overview", b"6"),
-            ("Space Select", b"5"),
+            ("overview", b"3"),
+            ("Space Select", b"4"),
             ("Press a to add a producer", b"a"),
             ("Alpha Producer", b"\r"),
             ("1. Alpha Producer", b"cc"),
