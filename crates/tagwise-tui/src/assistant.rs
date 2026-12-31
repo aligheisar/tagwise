@@ -444,6 +444,10 @@ impl Panel {
         true
     }
 
+    pub fn scroll_half_page(&self, down: bool) {
+        self.scroll_history(!down, (self.page.get() / 2).max(1));
+    }
+
     fn scroll_history(&self, up: bool, rows: usize) {
         let scroll = self.scroll.get();
         self.scroll.set(if up {

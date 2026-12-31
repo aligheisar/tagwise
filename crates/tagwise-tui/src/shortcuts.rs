@@ -8,6 +8,18 @@ pub const REPLACE_PRODUCER: KeyCode = KeyCode::Char('\u{03}');
 
 pub const NEXT_WORD: KeyCode = KeyCode::Char('\u{06}');
 
+pub fn half_page_direction(key: KeyEvent) -> Option<bool> {
+    match (key.modifiers, key.code) {
+        (KeyModifiers::CONTROL, KeyCode::Char('d')) => Some(true),
+        (KeyModifiers::CONTROL, KeyCode::Char('u')) => Some(false),
+        _ => None,
+    }
+}
+
+pub fn half_page_rows(height: u16) -> u16 {
+    (height / 2).max(1)
+}
+
 #[derive(Default)]
 pub struct Shortcuts {
     pending: Option<(KeyCode, Instant)>,
@@ -26,6 +38,11 @@ impl Shortcuts {
         working: bool,
         replace_producer: bool,
     ) -> Option<KeyCode> {
+        if half_page_direction(key).is_some() {
+            self.clear();
+            return None;
+        }
+
         // Some terminals send Ctrl+H for Ctrl+Backspace.
         if key.code == DELETE_WORD
             || (key.modifiers == KeyModifiers::CONTROL
@@ -77,6 +94,27 @@ impl Shortcuts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn half_page_shortcuts_do_not_reach_plain_key_handlers() {
+        let mut shortcuts = Shortcuts::default();
+        for (character, down) in [('d', true), ('u', false)] {
+            let code = KeyCode::Char(character);
+            let modified = KeyEvent::new(code, KeyModifiers::CONTROL);
+            let plain = KeyEvent::new(code, KeyModifiers::NONE);
+            assert_eq!(half_page_direction(modified), Some(down));
+            assert_eq!(half_page_direction(plain), None);
+            for typing in [true, false] {
+                assert_eq!(shortcuts.key(modified, typing, false, false, false), None);
+                assert_eq!(
+                    shortcuts.key(plain, typing, false, false, false),
+                    Some(code)
+                );
+            }
+        }
+        assert_eq!(half_page_rows(11), 5);
+        assert_eq!(half_page_rows(1), 1);
+    }
 
     #[test]
     fn resolves_only_consecutive_prefixes_outside_text_inputs() {
