@@ -260,14 +260,25 @@ impl Autocomplete {
         label: impl Fn(&T) -> Span<'static>,
     ) -> Vec<Line<'static>> {
         let selected = self.index.min(items.len().saturating_sub(1));
-        selectable_rows(
-            list::visible(items, selected, height),
-            Some(selected),
-            depth,
-            theme,
-            |item| [label(item)],
-        )
-        .collect()
+        list::visible(items, selected, height)
+            .map(|(index, item)| {
+                if index == selected {
+                    let background = theme.background.bg.filter(|color| *color != Color::Reset);
+                    Line::from_iter([
+                        Span::raw(format!("> {}", "  ".repeat(depth))),
+                        Span::raw(label(item).content),
+                    ])
+                    .style(
+                        theme
+                            .accent
+                            .bg(theme.accent.fg.unwrap_or(Color::LightCyan))
+                            .fg(background.unwrap_or(Color::Black)),
+                    )
+                } else {
+                    theme.list_row(depth, false, [label(item)])
+                }
+            })
+            .collect()
     }
 }
 

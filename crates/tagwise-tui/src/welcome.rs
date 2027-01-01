@@ -324,7 +324,8 @@ impl Welcome {
     }
 
     pub fn add_view(&self, height: u16, theme: &crate::theme::Theme) -> Text<'static> {
-        let mut field = vec![Span::styled("Folder path  ", theme.muted)];
+        let label = "Folder path  ";
+        let mut field = vec![Span::styled(label, theme.muted)];
         if self.input.value().is_empty() {
             if self.input_focused {
                 field.extend(self.input.spans(theme));
@@ -345,22 +346,22 @@ impl Welcome {
             let paths = &self.suggestions;
             let reserved = 1 + usize::from(!self.message.is_empty());
             let available = usize::from(height).saturating_sub(reserved);
-            if !paths.is_empty() && available >= 2 {
-                lines.push(Line::styled("  Folder suggestions", theme.muted));
-                lines.extend(self.autocomplete.rows(
-                    paths,
-                    (available - 1).min(4),
-                    1,
-                    theme,
-                    |path| {
+            lines.extend(
+                self.autocomplete
+                    .rows(paths, available.min(4), 0, theme, |path| {
                         let name = Path::new(path)
                             .file_name()
                             .and_then(|name| name.to_str())
                             .unwrap_or(path);
                         Span::styled(format!("{}/", name.escape_debug()), theme.folder)
-                    },
-                ));
-            }
+                    })
+                    .into_iter()
+                    .map(|mut row| {
+                        row.spans
+                            .insert(0, Span::styled(" ".repeat(label.len()), theme.background));
+                        row
+                    }),
+            );
         }
         if self.input_focused && !self.message.is_empty() {
             lines.push(crate::components::Status::Muted.line(self.message.clone(), theme));
