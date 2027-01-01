@@ -243,6 +243,32 @@ impl Review {
         Ok(screen)
     }
 
+    pub fn start_opening_batch(
+        app: &App,
+        library: String,
+        id: String,
+        initial_review: InitialReview,
+    ) -> Self {
+        let mut screen = Self::new(library.clone());
+        screen.initial_review = initial_review;
+        match app.start_background("tagwise-open-review", move |app| {
+            let mut review = Self::new(library);
+            review.initial_review = initial_review;
+            review.load(app, Some(&id));
+            Ok(Box::new(review))
+        }) {
+            Ok(worker) => screen.opening = Some(worker),
+            Err(error) => screen.open_failed(error.to_string()),
+        }
+        screen
+    }
+
+    pub fn take_assistant_references(&mut self) -> Vec<tagwise_app::AssistantReference> {
+        self.tag_summary
+            .as_mut()
+            .map_or_else(Vec::new, tag_summary::TagSummary::take_assistant_references)
+    }
+
     pub fn archived(&self) -> bool {
         self.archived
     }

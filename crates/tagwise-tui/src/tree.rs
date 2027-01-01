@@ -75,6 +75,19 @@ impl<T> Tree<T> {
         }
     }
 
+    pub fn files_in(&self, path: &str) -> impl Iterator<Item = &T> {
+        let mut stack: Vec<_> = self.folders.get(path).copied().into_iter().collect();
+        std::iter::from_fn(move || {
+            while let Some(index) = stack.pop() {
+                match &self.nodes[index] {
+                    Node::Folder { children, .. } => stack.extend(children.iter().rev().copied()),
+                    Node::File(file) => return Some(file),
+                }
+            }
+            None
+        })
+    }
+
     pub fn visit<'a>(
         &'a self,
         collapsed: &HashSet<String>,
@@ -202,4 +215,21 @@ pub fn filter<T>(rows: Vec<(usize, T)>, matches: impl Fn(&T) -> bool) -> Vec<(us
         .zip(keep)
         .filter_map(|(row, keep)| keep.then_some(row))
         .collect()
+}
+
+/// Toggle a single track or a folder's complete set of tracks.
+pub fn toggle_tracks<'a>(
+    selection: &mut HashSet<String>,
+    ids: impl Iterator<Item = &'a String>,
+) -> bool {
+    let ids: Vec<_> = ids.collect();
+    let selected = !ids.is_empty() && ids.iter().any(|id| !selection.contains(*id));
+    if selected {
+        selection.extend(ids.into_iter().cloned());
+    } else {
+        for id in ids {
+            selection.remove(id);
+        }
+    }
+    selected
 }

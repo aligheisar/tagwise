@@ -32,6 +32,7 @@ pub struct Overview {
     rows: Vec<(usize, Row)>,
     filtered: RefCell<Option<FilteredRows>>,
     collapsed: HashSet<String>,
+    attached_tracks: HashSet<String>,
     cursor: usize,
     details_scroll: std::cell::Cell<u16>,
     viewport: crate::list::Viewport,
@@ -64,6 +65,7 @@ impl Overview {
             rows: Vec::new(),
             filtered: RefCell::new(None),
             collapsed: HashSet::new(),
+            attached_tracks: HashSet::new(),
             cursor: 0,
             details_scroll: std::cell::Cell::new(0),
             viewport: crate::list::Viewport::default(),
@@ -78,6 +80,12 @@ impl Overview {
             self.triage = Some(triage.refresh(&self.files));
         }
         self.collapsed.clone_from(&previous.collapsed);
+        self.attached_tracks = self
+            .files
+            .iter()
+            .filter(|(file, _)| previous.attached_tracks.contains(&file.id))
+            .map(|(file, _)| file.id.clone())
+            .collect();
         self.rebuild();
         if let Some((_, selected)) = previous.rows.get(previous.cursor) {
             let position = self.rows.iter().position(|(_, row)| match (row, selected) {
@@ -206,12 +214,45 @@ impl Overview {
         true
     }
 
+    pub fn take_assistant_references(&mut self) -> Vec<tagwise_app::AssistantReference> {
+        let selected = std::mem::take(&mut self.attached_tracks);
+        self.files
+            .iter()
+            .filter(|(file, _)| selected.contains(&file.id))
+            .map(|(file, _)| tagwise_app::AssistantReference::Track {
+                id: file.id.clone(),
+            })
+            .collect()
+    }
+
     pub fn key(&mut self, key: KeyCode) {
         if let Some(triage) = &mut self.triage {
             triage.key(key);
             return;
         }
         match key {
+            KeyCode::Char(' ') => {
+                let selected = match self.rows.get(self.cursor) {
+                    Some((_, Row::File(index))) => tree::toggle_tracks(
+                        &mut self.attached_tracks,
+                        std::iter::once(&self.files[*index].0.id),
+                    ),
+                    Some((_, Row::Folder(path))) => tree::toggle_tracks(
+                        &mut self.attached_tracks,
+                        self.tree
+                            .files_in(path)
+                            .map(|&index| &self.files[index].0.id),
+                    ),
+                    None => false,
+                };
+                if selected
+                    && let Some(next) =
+                        crate::list::navigate(self.cursor, KeyCode::Down, self.rows.len())
+                {
+                    self.select(next);
+                }
+                return;
+            }
             KeyCode::PageUp => {
                 self.details_scroll
                     .set(self.details_scroll.get().saturating_sub(1));
@@ -398,12 +439,21 @@ impl Overview {
                     spans
                 }
             };
-            lines.push(theme.tree_row(
+            let marked = !self.attached_tracks.is_empty()
+                && match row {
+                    Row::File(file) => self.attached_tracks.contains(&self.files[*file].0.id),
+                    Row::Folder(path) => self
+                        .tree
+                        .files_in(path)
+                        .all(|&file| self.attached_tracks.contains(&self.files[file].0.id)),
+                };
+            let line = theme.tree_row(
                 *depth,
                 !filtering && index == cursor,
                 query.is_some_and(|query| self.matches(query, row)),
                 content,
-            ));
+            );
+            lines.push(theme.mark_row(line, marked, !filtering && index == cursor));
         }
         Text::from(lines)
     }
@@ -516,6 +566,7 @@ mod tests {
         overview.tree.push("track2.mp3", 1);
         let mut second_file = file.clone();
         second_file.path = "track2.mp3".into();
+        second_file.id = "second".into();
         overview.files.push((file, 0));
         overview.files.push((second_file, 0));
         overview.rebuild();
@@ -531,6 +582,23 @@ mod tests {
         assert_eq!(overview.details_scroll.get(), 0);
         overview.key(KeyCode::PageUp);
         assert_eq!(overview.details_scroll.get(), 0);
+
+        // Selecting a collapsed folder captures all indexed descendants and moves one row down.
+        overview.files[0].0.path = "Album/Disc/track.mp3".into();
+        overview.tree = Tree::default();
+        for (index, (file, _)) in overview.files.iter().enumerate() {
+            overview.tree.push(&file.path, index);
+        }
+        overview.collapsed.insert("Album".into());
+        overview.rebuild();
+        overview.key(KeyCode::Home);
+        overview.key(KeyCode::Char(' '));
+        assert_eq!(overview.cursor, 1);
+        assert_eq!(
+            overview.take_assistant_references(),
+            [tagwise_app::AssistantReference::Track { id: "track".into() }]
+        );
+        assert!(overview.take_assistant_references().is_empty());
     }
 
     use std::path::Path;

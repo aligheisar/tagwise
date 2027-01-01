@@ -9,6 +9,7 @@ const CLASSIC_TREE_FOLDER: Color = Color::Rgb(41, 118, 194);
 
 pub struct Theme {
     pub background: Style,
+    pub assistant_surface: Style,
     pub text: Style,
     pub muted: Style,
     pub accent: Style,
@@ -22,6 +23,8 @@ pub struct Theme {
     pub search_match: Style,
     border: Style,
     selection: Style,
+    marked: Color,
+    focused_mark: Color,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +64,7 @@ impl ThemeChoice {
         match self {
             Self::Classic => Palette {
                 background: Color::Reset,
+                assistant_background: rgb(0x182027),
                 text: Color::Reset,
                 muted: Color::Gray,
                 accent: Color::LightCyan,
@@ -72,10 +76,13 @@ impl ThemeChoice {
                 search: rgb(0x1c2c2c),
                 border: Color::Blue,
                 selection: rgb(0x1e3049),
+                marked: rgb(0x254235),
+                focused_mark: rgb(0x355846),
                 selected_text: Color::White,
             },
             Self::Midnight => Palette {
                 background: rgb(0x111827),
+                assistant_background: rgb(0x1b2437),
                 text: rgb(0xe5edf9),
                 muted: rgb(0xa0aec4),
                 accent: rgb(0x80dfff),
@@ -87,10 +94,13 @@ impl ThemeChoice {
                 search: rgb(0x253c50),
                 border: rgb(0x6c89bd),
                 selection: rgb(0x283756),
+                marked: rgb(0x27484a),
+                focused_mark: rgb(0x365e60),
                 selected_text: rgb(0xffffff),
             },
             Self::Forest => Palette {
                 background: rgb(0x14231d),
+                assistant_background: rgb(0x203329),
                 text: rgb(0xe5f0e2),
                 muted: rgb(0xa5bba9),
                 accent: rgb(0x8ce6b5),
@@ -102,10 +112,13 @@ impl ThemeChoice {
                 search: rgb(0x324539),
                 border: rgb(0x729c7f),
                 selection: rgb(0x304c3e),
+                marked: rgb(0x3e4b29),
+                focused_mark: rgb(0x515f35),
                 selected_text: rgb(0xffffff),
             },
             Self::Paper => Palette {
                 background: rgb(0xfaf4e8),
+                assistant_background: rgb(0xf1e8d7),
                 text: rgb(0x332820),
                 muted: rgb(0x6b594b),
                 accent: rgb(0x075d65),
@@ -117,10 +130,13 @@ impl ThemeChoice {
                 search: rgb(0xeaddae),
                 border: rgb(0x8b7060),
                 selection: rgb(0xe6dccb),
+                marked: rgb(0xcbdcc3),
+                focused_mark: rgb(0xb5cba9),
                 selected_text: rgb(0x282018),
             },
             Self::RetroVinyl => Palette {
                 background: rgb(0x192f28),
+                assistant_background: rgb(0x263e34),
                 text: rgb(0xf6e2b9),
                 muted: rgb(0xc8b48d),
                 accent: rgb(0xffa06b),
@@ -132,6 +148,8 @@ impl ThemeChoice {
                 search: rgb(0x514020),
                 border: rgb(0x9b8052),
                 selection: rgb(0x592c25),
+                marked: rgb(0x385843),
+                focused_mark: rgb(0x496e54),
                 selected_text: rgb(0xffedcd),
             },
         }
@@ -140,6 +158,7 @@ impl ThemeChoice {
 
 struct Palette {
     background: Color,
+    assistant_background: Color,
     text: Color,
     muted: Color,
     accent: Color,
@@ -151,6 +170,8 @@ struct Palette {
     search: Color,
     border: Color,
     selection: Color,
+    marked: Color,
+    focused_mark: Color,
     selected_text: Color,
 }
 
@@ -172,6 +193,13 @@ impl Theme {
         let text = Style::new().fg(palette.text);
         Self {
             background: text.bg(palette.background),
+            assistant_surface: Style::new()
+                .fg(if palette.text == Color::Reset {
+                    Color::Gray
+                } else {
+                    palette.text
+                })
+                .bg(palette.assistant_background),
             text,
             muted: Style::new().fg(palette.muted),
             accent: bold(palette.accent),
@@ -185,6 +213,8 @@ impl Theme {
             search_match: Style::new().bg(palette.search),
             border: Style::new().fg(palette.border),
             selection: bold(palette.selected_text).bg(palette.selection),
+            marked: palette.marked,
+            focused_mark: palette.focused_mark,
         }
     }
 
@@ -247,6 +277,26 @@ impl Theme {
                     foreground
                 };
                 span.style = span.style.fg(color);
+            }
+        }
+        row
+    }
+
+    pub fn mark_row(&self, mut row: Line<'static>, marked: bool, focused: bool) -> Line<'static> {
+        if marked {
+            let foreground = self.selection.fg.unwrap_or(Color::Reset);
+            row.style = row
+                .style
+                .bg(if focused {
+                    self.focused_mark
+                } else {
+                    self.marked
+                })
+                .fg(foreground);
+            for span in &mut row.spans {
+                if span.style.fg == Some(Color::Reset) {
+                    span.style = span.style.fg(foreground);
+                }
             }
         }
         row

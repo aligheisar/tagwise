@@ -7,7 +7,6 @@ use crossterm::event::KeyCode;
 use ratatui::{
     Frame,
     layout::{Constraint, Layout},
-    style::Style,
     text::{Line, Span, Text},
     widgets::{Paragraph, Wrap},
 };
@@ -95,7 +94,7 @@ impl Dialog {
             76,
             12 + options as u16,
             " Assistant question ",
-            Style::default(),
+            theme.assistant_surface,
             theme,
         );
         let option_rows = if self.input.is_some() {

@@ -13,15 +13,38 @@ use ratatui::{
     text::{Line, Span, Text},
     widgets::{Paragraph, Wrap},
 };
-use std::sync::mpsc::{self, Receiver};
-use tagwise_app::{App, AssistantEvent as Event, Cancel, Question, ToolActivity, Turn, Version};
+use std::{
+    sync::mpsc::{self, Receiver},
+    time::Instant,
+};
+use tagwise_app::{
+    App, AssistantContext, AssistantEvent as Event, AssistantPermission, Cancel, Question,
+    ToolActivity, Turn, Version,
+};
 
-const COMMANDS: [(&str, &str); 5] = [
+const WORKING: &str = "Working…";
+
+const COMMANDS: [(&str, &str); 8] = [
     ("/clear", "Start a fresh conversation"),
+    ("/detach", "Remove attached workspace items"),
     ("/help", "Show chat commands"),
+    ("/exit", "Close the assistant"),
     ("/latest", "Jump to the newest message"),
     ("/next", "Focus the next proposal flagged by the assistant"),
+    ("/permission", "Choose assistant access"),
     ("/question", "Reopen the latest unanswered question"),
+];
+
+const PERMISSIONS: [(AssistantPermission, &str); 3] = [
+    (AssistantPermission::Read, "Read · Inspect only"),
+    (
+        AssistantPermission::Review,
+        "Review · Prepare and review proposals",
+    ),
+    (
+        AssistantPermission::Full,
+        "Full · Apply changes and manage libraries",
+    ),
 ];
 
 pub struct Panel {
@@ -36,6 +59,7 @@ pub struct Panel {
     turn_tools: std::collections::BTreeMap<i64, Vec<ToolActivity>>,
     streaming: String,
     status: String,
+    started_at: Option<Instant>,
     scroll: std::cell::Cell<usize>,
     area: std::cell::Cell<Rect>,
     page: std::cell::Cell<usize>,
@@ -49,6 +73,9 @@ pub struct Panel {
     batch: String,
     question: Option<question::Dialog>,
     seen_question: Option<i64>,
+    permission_picker: Option<usize>,
+    workspace: Option<AssistantContext>,
+    pub workspace_batch: Option<(String, String)>,
 }
 
 impl Default for Panel {
@@ -65,6 +92,7 @@ impl Default for Panel {
             turn_tools: Default::default(),
             streaming: String::new(),
             status: String::new(),
+            started_at: None,
             scroll: Default::default(),
             area: Default::default(),
             page: std::cell::Cell::new(1),
@@ -78,6 +106,9 @@ impl Default for Panel {
             batch: String::new(),
             question: None,
             seen_question: None,
+            permission_picker: None,
+            workspace: None,
+            workspace_batch: None,
         }
     }
 }
@@ -91,6 +122,65 @@ impl Drop for Panel {
 }
 
 impl Panel {
+    pub fn open_workspace(&mut self, mut context: AssistantContext) {
+        if let Some(previous) = self
+            .workspace
+            .as_mut()
+            .filter(|previous| previous.library == context.library)
+        {
+            previous.references.append(&mut context.references);
+            let mut seen = std::collections::HashSet::new();
+            previous
+                .references
+                .retain(|reference| seen.insert(reference.clone()));
+            context.references = std::mem::take(&mut previous.references);
+        }
+        if self
+            .workspace
+            .as_ref()
+            .is_some_and(|previous| previous.library != context.library)
+        {
+            self.transcript.clear();
+            self.question = None;
+            self.seen_question = None;
+            self.turn_tools.clear();
+            self.workspace_batch = None;
+            self.pending = None;
+            self.prompt = TextInput::new(String::new(), InputKind::Text);
+            self.status.clear();
+        }
+        self.workspace = Some(context);
+        self.visible = true;
+        self.focused = true;
+        self.sync_question();
+    }
+
+    pub fn workspace_key(&mut self, event: KeyEvent, app: &mut App) {
+        if let Some(down) = crate::shortcuts::half_page_direction(event) {
+            if !self.question_open() {
+                self.scroll_half_page(down);
+            }
+            return;
+        }
+        let key = self.navigation_key(event);
+        let mut version = Version {
+            revision: 0,
+            generation: 0,
+            turn: None,
+        };
+        if let Err(error) = self.key(key, app, String::new(), &mut version, None) {
+            self.status = format!("{error:#}");
+            self.failed = true;
+        }
+    }
+
+    pub fn sync_workspace_library(&mut self, library: Option<String>) {
+        if let Some(context) = &mut self.workspace {
+            context.library = library;
+            context.references.clear();
+        }
+    }
+
     pub fn running(&self) -> bool {
         self.turn.is_some()
     }
@@ -134,13 +224,38 @@ impl Panel {
     }
 
     pub fn question_open(&self) -> bool {
-        self.visible && self.question.is_some()
+        self.visible && (self.question.is_some() || self.permission_picker.is_some())
     }
 
     pub fn draw_question(&self, frame: &mut Frame, theme: &Theme) {
-        if self.visible
-            && let Some(question) = &self.question
-        {
+        if !self.visible {
+            return;
+        }
+        if let Some(cursor) = self.permission_picker {
+            let inner = crate::components::modal::panel(
+                frame,
+                frame.area(),
+                54,
+                7,
+                " Assistant access ",
+                theme.assistant_surface,
+                theme,
+            );
+            let [choices, footer] = crate::components::split_footer(inner, 1);
+            let rows = crate::components::selectable_rows(
+                crate::list::visible(&PERMISSIONS, cursor, usize::from(choices.height)),
+                Some(cursor),
+                0,
+                theme,
+                |(_, label)| [Span::raw(*label)],
+            )
+            .collect::<Vec<_>>();
+            frame.render_widget(Paragraph::new(Text::from(rows)), choices);
+            frame.render_widget(
+                Paragraph::new("Enter Save · Esc Cancel").style(theme.muted),
+                footer,
+            );
+        } else if let Some(question) = &self.question {
             question.draw(frame, theme);
         }
     }
@@ -155,7 +270,9 @@ impl Panel {
         }
         COMMANDS
             .into_iter()
-            .filter(|(name, _)| name.starts_with(prefix))
+            .filter(|(name, _)| {
+                name.starts_with(prefix) && (*name != "/detach" || self.workspace.is_some())
+            })
             .collect()
     }
 
@@ -164,7 +281,8 @@ impl Panel {
     }
 
     pub fn navigation_key(&self, event: KeyEvent) -> KeyCode {
-        Autocomplete::navigation_key(event, self.suggesting_commands())
+        crate::shortcuts::word_editing_key(event)
+            .unwrap_or_else(|| Autocomplete::navigation_key(event, self.suggesting_commands()))
     }
 
     fn complete_command(&mut self, key: KeyCode) -> bool {
@@ -195,6 +313,23 @@ impl Panel {
         version: &mut Version,
         focus: Option<String>,
     ) -> Result<()> {
+        if let Some(cursor) = self.permission_picker {
+            match key {
+                KeyCode::Esc => self.permission_picker = None,
+                KeyCode::Enter => {
+                    let permission = PERMISSIONS[cursor].0;
+                    app.set_assistant_permission(permission)?;
+                    self.status = format!("Assistant access: {}", permission.label());
+                    self.failed = false;
+                    self.permission_picker = None;
+                }
+                _ => {
+                    self.permission_picker =
+                        crate::list::navigate(cursor, key, PERMISSIONS.len()).or(Some(cursor))
+                }
+            }
+            return Ok(());
+        }
         let answer = if let Some(question) = self.question.as_mut() {
             match question.key(key) {
                 Edit::Cancel => {
@@ -261,14 +396,22 @@ impl Panel {
                 return Ok(());
             }
             let pending = instruction.clone();
-            let turn = app.start_assistant_turn(batch, *version, instruction, focus)?;
+            let turn = if let Some(context) = &mut self.workspace {
+                let turn =
+                    app.start_workspace_turn(context.clone(), &self.transcript, instruction)?;
+                context.references.clear();
+                turn
+            } else {
+                app.start_assistant_turn(batch, *version, instruction, focus)?
+            };
             self.command_help = false;
             self.turn = Some(turn);
             self.question = None;
             self.pending = Some(pending);
             self.tools.clear();
             self.failed = false;
-            self.status = "Working…".into();
+            self.status = WORKING.into();
+            self.started_at = Some(Instant::now());
 
             self.prompt = TextInput::new(String::new(), InputKind::Text);
             self.streaming.clear();
@@ -288,9 +431,24 @@ impl Panel {
         version: &mut Version,
         command: &str,
     ) -> Result<()> {
+        if command == "/permission" {
+            let current = app.assistant_permission()?;
+            self.permission_picker = PERMISSIONS
+                .iter()
+                .position(|(permission, _)| *permission == current);
+            return Ok(());
+        }
         match command {
+            "/exit" => {
+                self.visible = false;
+                self.focused = false;
+            }
             "/clear" => {
-                *version = app.clear_conversation(batch, *version)?;
+                if self.workspace.is_some() {
+                    self.workspace_batch = None;
+                } else {
+                    *version = app.clear_conversation(batch, *version)?;
+                }
                 self.transcript.clear();
                 self.question = None;
                 self.seen_question = None;
@@ -303,6 +461,10 @@ impl Panel {
                 self.failed = false;
                 self.scroll.set(0);
                 self.status = "Started a fresh conversation".into();
+            }
+            "/detach" if let Some(context) = &mut self.workspace => {
+                context.references.clear();
+                self.status = "Attachments removed".into();
             }
             "/help" => {
                 self.command_help = true;
@@ -360,6 +522,34 @@ impl Panel {
                 Ok(Event::Tool(tool)) => {
                     self.streaming.clear();
                     self.tools.push(tool);
+                }
+                Ok(Event::WorkspaceDone(result)) => {
+                    self.turn = None;
+                    self.streaming.clear();
+                    self.failed = result.is_err();
+                    match result {
+                        Ok(reply) => {
+                            let id = self.transcript.last().map_or(1, |turn| turn.id + 1);
+                            self.turn_tools.insert(id, std::mem::take(&mut self.tools));
+                            if self.transcript.len() == 24 {
+                                self.turn_tools.remove(&self.transcript.remove(0).id);
+                            }
+                            self.transcript.push(Turn {
+                                id,
+                                instruction: self.pending.take().unwrap_or_default(),
+                                reply: reply.text,
+                                outcome: reply.outcome,
+                                revision: None,
+                            });
+                            if reply.batch.is_some() {
+                                self.workspace_batch = reply.batch;
+                            }
+                            self.status.clear();
+                            self.sync_question();
+                        }
+                        Err(error) => self.status = format!("{error:#}"),
+                    }
+                    return true;
                 }
                 Ok(Event::Done(result)) => {
                     self.turn = None;
@@ -459,7 +649,16 @@ impl Panel {
 
     pub fn draw(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
         self.area.set(area);
-        let inner = draw_panel(frame, area, theme.panel(" Assistant "));
+        let title = if self.workspace.is_some() {
+            " Workspace assistant "
+        } else {
+            " Assistant "
+        };
+        let inner = draw_panel(
+            frame,
+            area,
+            theme.panel(title).style(theme.assistant_surface),
+        );
 
         let composing = self.focused && !self.running();
         let matches = if composing {
@@ -468,9 +667,14 @@ impl Panel {
             Vec::new()
         };
         let suggestion_height = (matches.len() as u16).min(inner.height.saturating_sub(2));
-        let [history, status, composer, suggestions] = Layout::vertical([
+        let attachment_count = self
+            .workspace
+            .as_ref()
+            .map_or(0, |context| context.references.len());
+        let [history, status, attachments, composer, suggestions] = Layout::vertical([
             Constraint::Min(0),
             Constraint::Length(u16::from(!self.status.is_empty())),
+            Constraint::Length(u16::from(attachment_count > 0)),
             Constraint::Length(u16::from(composing)),
             Constraint::Length(suggestion_height),
         ])
@@ -513,17 +717,22 @@ impl Panel {
             lines.extend(
                 COMMANDS
                     .into_iter()
+                    .filter(|(name, _)| *name != "/detach" || self.workspace.is_some())
                     .map(|(name, description)| Line::from(format!("{name:<8} {description}"))),
             );
         }
         if lines.is_empty() {
             lines.push(Line::styled(
-                "Ask about the proposals in this review. Type /help for commands.",
+                if self.workspace.is_some() {
+                    "Ask about your library or request a change. Type /help for commands."
+                } else {
+                    "Ask about the proposals in this review. Type /help for commands."
+                },
                 theme.muted,
             ));
         }
         let transcript = Paragraph::new(Text::from(lines))
-            .style(theme.text)
+            .style(theme.assistant_surface)
             .wrap(Wrap { trim: false });
         let height = usize::from(history.height);
         let bottom = transcript.line_count(history.width).saturating_sub(height);
@@ -540,10 +749,30 @@ impl Panel {
         } else {
             theme.muted
         };
-        frame.render_widget(
-            Paragraph::new(self.status.escape_debug().to_string()).style(style),
-            status,
-        );
+        let status_line = if self.status == WORKING
+            && let Some(start) = self.started_at
+        {
+            let step = (start.elapsed().as_millis() / 100) % 14;
+            let head = step as usize;
+            Line::from_iter(WORKING.chars().enumerate().map(|(index, character)| {
+                let style = match head.abs_diff(index) {
+                    0 => theme.accent,
+                    1 => theme.text,
+                    _ => theme.muted,
+                };
+                Span::styled(character.to_string(), style)
+            }))
+        } else {
+            Line::styled(self.status.escape_debug().to_string(), style)
+        };
+        frame.render_widget(Paragraph::new(status_line), status);
+        if attachment_count > 0 {
+            frame.render_widget(
+                Paragraph::new(format!("{attachment_count} attached · /detach to remove"))
+                    .style(theme.accent),
+                attachments,
+            );
+        }
         if suggestion_height > 0 {
             let rows = self.command_selection.rows(
                 &matches,
@@ -553,7 +782,7 @@ impl Panel {
                 |(name, description)| Span::raw(format!("{name:<8} {description}")),
             );
             frame.render_widget(
-                Paragraph::new(Text::from(rows)).style(theme.text),
+                Paragraph::new(Text::from(rows)).style(theme.assistant_surface),
                 suggestions,
             );
         }
@@ -612,12 +841,67 @@ mod tests {
     use ratatui::{Terminal, backend::TestBackend};
 
     #[test]
+    fn permission_picker_saves_only_when_confirmed() {
+        let mut app = crate::test_app(tagwise_database::open_in_memory().unwrap());
+        let mut panel = Panel::default();
+        panel.visible = true;
+        panel.focused = true;
+        let mut version = Version {
+            revision: 0,
+            generation: 0,
+            turn: None,
+        };
+
+        for (key, expected) in [
+            (KeyCode::Esc, AssistantPermission::Review),
+            (KeyCode::Enter, AssistantPermission::Full),
+        ] {
+            panel
+                .command(&mut app, "", &mut version, "/permission")
+                .unwrap();
+            assert_eq!(panel.permission_picker, Some(1));
+            assert!(panel.question_open());
+            panel
+                .key(KeyCode::Down, &mut app, String::new(), &mut version, None)
+                .unwrap();
+            panel
+                .key(key, &mut app, String::new(), &mut version, None)
+                .unwrap();
+            assert!(!panel.question_open());
+            assert_eq!(app.assistant_permission().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn composer_supports_shared_word_editing_shortcuts() {
+        use crossterm::event::KeyModifiers;
+
+        let mut panel = Panel::default();
+        for character in "first second third".chars() {
+            panel.prompt.key(KeyCode::Char(character));
+        }
+        for code in [
+            KeyCode::Left,
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Char('w'),
+        ] {
+            let key = panel.navigation_key(KeyEvent::new(code, KeyModifiers::CONTROL));
+            panel.prompt.key(key);
+        }
+        assert_eq!(panel.prompt.value(), "first third");
+        let key = panel.navigation_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL));
+        panel.prompt.key(key);
+        assert_eq!(panel.prompt.value(), "third");
+    }
+
+    #[test]
     fn slash_completion_moves_to_a_command_and_fills_the_prompt() {
         use crossterm::event::KeyModifiers;
 
         let mut panel = Panel::default();
         panel.prompt.key(KeyCode::Char('/'));
-        assert_eq!(panel.suggestions().len(), COMMANDS.len());
+        assert_eq!(panel.suggestions().len(), COMMANDS.len() - 1);
         let next = panel.navigation_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
         assert!(panel.complete_command(next));
         assert!(panel.complete_command(KeyCode::Tab));

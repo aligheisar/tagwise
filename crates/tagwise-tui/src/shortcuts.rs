@@ -1,6 +1,8 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::time::{Duration, Instant};
 
+pub const WORKSPACE_ASSISTANT: KeyCode = KeyCode::F(8);
+
 // Carry modified editing keys through the existing KeyCode handlers.
 pub const DELETE_WORD: KeyCode = KeyCode::Char('\u{17}');
 pub const PREVIOUS_WORD: KeyCode = KeyCode::Char('\u{02}');
@@ -18,6 +20,16 @@ pub fn half_page_direction(key: KeyEvent) -> Option<bool> {
 
 pub fn half_page_rows(height: u16) -> u16 {
     (height / 2).max(1)
+}
+
+pub fn word_editing_key(key: KeyEvent) -> Option<KeyCode> {
+    match (key.modifiers, key.code) {
+        (_, DELETE_WORD) => Some(DELETE_WORD),
+        (KeyModifiers::CONTROL, KeyCode::Backspace | KeyCode::Char('h' | 'w')) => Some(DELETE_WORD),
+        (KeyModifiers::CONTROL, KeyCode::Left) => Some(PREVIOUS_WORD),
+        (KeyModifiers::CONTROL, KeyCode::Right) => Some(NEXT_WORD),
+        _ => None,
+    }
 }
 
 #[derive(Default)]
@@ -43,25 +55,11 @@ impl Shortcuts {
             return None;
         }
 
-        // Some terminals send Ctrl+H for Ctrl+Backspace.
-        if key.code == DELETE_WORD
-            || (key.modifiers == KeyModifiers::CONTROL
-                && matches!(key.code, KeyCode::Backspace | KeyCode::Char('h' | 'w')))
+        if let Some(edit) = word_editing_key(key)
+            && (typing || edit == DELETE_WORD)
         {
             self.clear();
-            return typing.then_some(DELETE_WORD);
-        }
-
-        if typing && key.modifiers == KeyModifiers::CONTROL {
-            let movement = match key.code {
-                KeyCode::Left => Some(PREVIOUS_WORD),
-                KeyCode::Right => Some(NEXT_WORD),
-                _ => None,
-            };
-            if movement.is_some() {
-                self.clear();
-                return movement;
-            }
+            return typing.then_some(edit);
         }
 
         let prefix = !typing
