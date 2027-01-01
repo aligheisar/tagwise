@@ -31,7 +31,6 @@ pub struct Overview {
     failed: usize,
     triage: Option<crate::triage::Triage>,
     editor: Option<MetadataEditor>,
-    edit_error: Option<String>,
     tag_undo: Undo<OperationKind>,
     draft: Option<OperationKind>,
     tree: Tree<usize>,
@@ -52,6 +51,9 @@ impl Overview {
             files,
             error,
         } = index;
+        if let Some(error) = &error {
+            crate::notifications::error(format!("Could not load library index: {error}"));
+        }
         let missing = files.iter().filter(|(file, _)| file.missing).count();
         let failed = files
             .iter()
@@ -68,7 +70,6 @@ impl Overview {
             failed,
             triage: None,
             editor: None,
-            edit_error: None,
             tag_undo: Undo::default(),
             draft: None,
             tree,
@@ -189,7 +190,13 @@ impl Overview {
         let triage = self.triage.as_mut()?;
         let repaired = triage.state.confirm_repair(app, library)?;
         triage.reset_details_scroll();
-        Some(repaired)
+        Some(match repaired {
+            Ok(()) => true,
+            Err(error) => {
+                crate::notifications::error(format!("Repair failed: {error:#}"));
+                false
+            }
+        })
     }
 
     pub fn triage_confirming(&self) -> bool {
@@ -280,7 +287,6 @@ impl Overview {
 
     pub fn edit_tags(&mut self, key: KeyCode, app: &App) -> Option<crate::apply::Apply> {
         let editor = self.editor.as_mut()?;
-        self.edit_error = None;
         if !editor.typing()
             && let Some(direction) = Direction::from_key(key)
         {
@@ -298,7 +304,7 @@ impl Overview {
                     self.tag_undo.record(before, after);
                 }
                 Ok(None) => {}
-                Err(error) => self.edit_error = Some(error.to_string()),
+                Err(error) => crate::notifications::error(error),
             }
             return None;
         }
@@ -448,9 +454,6 @@ impl Overview {
                     .to_string(),
                 theme.heading,
             )];
-            if let Some(error) = &self.edit_error {
-                lines.push(Line::styled(error.clone(), theme.danger));
-            }
             lines.extend(editor.lines(0, usize::from(height).saturating_sub(lines.len()), theme));
             return Text::from(lines);
         }
@@ -484,11 +487,8 @@ impl Overview {
         query: Option<&SearchQuery>,
     ) -> Text<'static> {
         let filtering = query.is_some();
-        if let Some(error) = &self.error {
-            return Text::from(vec![
-                Line::styled("Could not load library index", theme.danger),
-                Line::styled(error.escape_debug().to_string(), theme.danger),
-            ]);
+        if self.error.is_some() {
+            return Text::default();
         }
         let mut lines = vec![
             Line::styled(
@@ -645,10 +645,7 @@ mod tests {
         app.remove_library(&library.id).unwrap();
         let overview = Overview::from_index(app.library_index(library.clone()));
         assert!(overview.error.is_some());
-        assert_eq!(
-            overview.view(8, &Theme::default()).lines[0].to_string(),
-            "Could not load library index"
-        );
+        assert!(overview.view(8, &Theme::default()).lines.is_empty());
     }
 
     #[test]

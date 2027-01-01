@@ -21,7 +21,6 @@ pub struct Config {
     undo: Undo<BTreeMap<String, ArgumentValue>>,
     input: Option<TextInput>,
     choices: Option<MultiSelect<String>>,
-    pub error: Option<String>,
     pub instruction_presets: Option<&'static [(&'static str, &'static str)]>,
 }
 
@@ -42,7 +41,6 @@ impl Config {
             undo: Undo::default(),
             input: None,
             choices: None,
-            error: None,
             instruction_presets: None,
         }
     }
@@ -50,7 +48,7 @@ impl Config {
     pub fn focus_required(&mut self, name: &str) {
         if let Some(index) = self.fields.iter().position(|field| field.name == name) {
             self.cursor = index;
-            self.error = Some(format!(
+            crate::notifications::error(format!(
                 "Required argument {name:?} is empty. Press Enter to edit."
             ));
         }
@@ -103,7 +101,6 @@ impl Config {
             if let Some((_, values)) = self.undo.change(direction) {
                 self.values = values.clone();
                 self.undo.complete(direction);
-                self.error = None;
             }
             return;
         }
@@ -142,11 +139,9 @@ impl Config {
                 Edit::Confirm(value) => {
                     self.set_choice(value);
                     self.choices = None;
-                    self.error = None;
                 }
                 Edit::Cancel => {
                     self.choices = None;
-                    self.error = None;
                 }
                 Edit::Pending => {}
             }
@@ -156,7 +151,6 @@ impl Config {
             match input.key(key) {
                 Edit::Cancel => {
                     self.input = None;
-                    self.error = None;
                 }
                 Edit::Confirm(text) => {
                     let field = &self.fields[self.cursor];
@@ -164,9 +158,8 @@ impl Config {
                         Ok(value) => {
                             self.values.insert(field.name.clone(), value);
                             self.input = None;
-                            self.error = None;
                         }
-                        Err(error) => self.error = Some(error.to_string()),
+                        Err(error) => crate::notifications::error(error),
                     }
                 }
                 Edit::Pending => {}
@@ -184,7 +177,6 @@ impl Config {
         match key {
             KeyCode::Char('d') => {
                 self.values.remove(&field.name);
-                self.error = None;
             }
             KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right => {
                 let current = self.value(field);
@@ -205,7 +197,6 @@ impl Config {
                             && matches!(key, KeyCode::Enter | KeyCode::Char(' '))
                         {
                             self.choices = Some(MultiSelect::single(choices, current));
-                            self.error = None;
                             return;
                         }
                         let Some(value) = cycle_choice(choices, current, key == KeyCode::Left)
@@ -221,7 +212,6 @@ impl Config {
                                 _ => Vec::new(),
                             };
                             self.choices = Some(MultiSelect::new(values));
-                            self.error = None;
                         }
                         return;
                     }
@@ -236,13 +226,11 @@ impl Config {
                                 current.map(display_value).unwrap_or_default(),
                                 kind,
                             ));
-                            self.error = None;
                         }
                         return;
                     }
                 };
                 self.set_choice(value);
-                self.error = None;
             }
             _ => {}
         }
@@ -268,9 +256,6 @@ impl Config {
             self.title.escape_debug().to_string(),
             theme.heading,
         )];
-        if let Some(error) = &self.error {
-            lines.push(Line::styled(error.escape_debug().to_string(), theme.danger));
-        }
         let count = usize::from(height).saturating_sub(lines.len());
         if let Some(editor) = &self.choices {
             let field = &self.fields[self.cursor];
@@ -531,11 +516,9 @@ mod tests {
             config.key(key);
         }
         assert!(config.editing());
-        assert!(config.error.is_some());
         assert!(config.values.is_empty());
         config.key(KeyCode::Esc);
         assert!(!config.editing());
-        assert!(config.error.is_none());
         assert_eq!(
             config.value(&config.fields[0]),
             Some(&ArgumentValue::Integer(3))

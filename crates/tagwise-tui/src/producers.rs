@@ -65,9 +65,12 @@ fn destination(cursor: usize, len: usize, key: KeyCode) -> usize {
 impl Producers {
     pub fn start(app: &App) -> Self {
         let spawn = app.start_ordered_producer_discovery();
-        let (worker, message) = match spawn {
-            Ok(worker) => (Some(worker), None),
-            Err(error) => (None, Some(error.to_string())),
+        let worker = match spawn {
+            Ok(worker) => Some(worker),
+            Err(error) => {
+                crate::notifications::error(error);
+                None
+            }
         };
         Self {
             config: None,
@@ -93,7 +96,7 @@ impl Producers {
             templates: None,
             template_name: None,
             deleting_template: false,
-            message,
+            message: None,
         }
     }
 
@@ -166,7 +169,7 @@ impl Producers {
 
     pub fn begin_picker(&mut self, replace: bool) {
         if replace && self.steps.is_empty() {
-            self.show_message("Add a producer before replacing a step");
+            crate::notifications::error("Add a producer before replacing a step");
             return;
         }
         self.replacing_step = replace;
@@ -184,13 +187,13 @@ impl Producers {
         self.details_scroll.set(0);
         match app.producer_templates() {
             Ok(templates) => self.templates = Some((templates, 0)),
-            Err(error) => self.show_message(&error.to_string()),
+            Err(error) => crate::notifications::error(error),
         }
     }
 
     pub fn begin_save_template(&mut self) {
         if self.steps.is_empty() {
-            self.show_message("Add a producer before saving a template");
+            crate::notifications::error("Add a producer before saving a template");
             return;
         }
         self.message = None;
@@ -221,7 +224,8 @@ impl Producers {
             }
             Err(error) => {
                 self.templates = None;
-                self.show_message(&format!("{message}. Could not reload templates: {error}"));
+                self.show_message(message);
+                crate::notifications::error(format!("Could not reload templates: {error}"));
             }
         }
     }
@@ -234,7 +238,7 @@ impl Producers {
             {
                 match app.delete_producer_template(&templates[*cursor].name) {
                     Ok(()) => self.reload_templates(app, None, "Template deleted"),
-                    Err(error) => self.show_message(&error.to_string()),
+                    Err(error) => crate::notifications::error(error),
                 }
             }
         } else if let Some(input) = &mut self.template_name {
@@ -249,7 +253,7 @@ impl Producers {
                                 self.template_name = None;
                                 self.reload_templates(app, Some(&name), "Template renamed");
                             }
-                            Err(error) => self.show_message(&error.to_string()),
+                            Err(error) => crate::notifications::error(error),
                         }
                         return;
                     }
@@ -258,7 +262,7 @@ impl Producers {
                             self.template_name = None;
                             self.show_message("Template saved");
                         }
-                        Err(error) => self.show_message(&error.to_string()),
+                        Err(error) => crate::notifications::error(error),
                     }
                 }
                 Edit::Pending => {}
@@ -271,13 +275,15 @@ impl Producers {
                 }
                 KeyCode::Enter => {
                     if let Err(error) = self.apply_template(app) {
-                        self.show_message(&error.to_string());
+                        crate::notifications::error(error);
                     }
                 }
                 KeyCode::Char('r') | KeyCode::Delete => {
                     let template = &templates[*cursor];
                     if template.built_in {
-                        self.show_message("Only custom templates can be renamed or deleted");
+                        crate::notifications::error(
+                            "Only custom templates can be renamed or deleted",
+                        );
                     } else {
                         self.message = None;
                         if key == KeyCode::Delete {
@@ -313,7 +319,7 @@ impl Producers {
             return;
         };
         let Some(metadata) = self.catalog.metadata(&step.producer_id) else {
-            self.show_message("Producer is unavailable");
+            crate::notifications::error("Producer is unavailable");
             return;
         };
         if metadata.arguments.is_empty() {
@@ -441,11 +447,14 @@ impl Producers {
                         arguments: Vec::new(),
                     };
                     if self.catalog.metadata(&metadata.id).is_some() {
-                        form.error = Some(format!("Producer ID {:?} already exists", metadata.id));
+                        crate::notifications::error(format!(
+                            "Producer ID {:?} already exists",
+                            metadata.id
+                        ));
                     } else {
                         match app.start_create_producer(metadata, sdk) {
                             Ok(worker) => self.creating = Some(worker),
-                            Err(error) => form.error = Some(error.to_string()),
+                            Err(error) => crate::notifications::error(error),
                         }
                     }
                 }
@@ -460,7 +469,7 @@ impl Producers {
                     Ok(()) => self.refresh(app),
                     Err(error) => {
                         self.removing = None;
-                        self.message = Some(error.to_string());
+                        crate::notifications::error(error);
                     }
                 },
                 _ => {}
@@ -495,7 +504,7 @@ impl Producers {
                     if let Some(id) = self.ids.get(cursor).cloned()
                         && let Err(error) = self.choose_producer(app, id)
                     {
-                        self.show_message(&error.to_string());
+                        crate::notifications::error(error);
                     }
                 }
                 KeyCode::Char('n') => self.begin_create(),
@@ -504,7 +513,7 @@ impl Producers {
                         if self.catalog.removable(id) {
                             self.removing = Some(id.clone());
                         } else {
-                            self.show_message("Built-in producers cannot be removed");
+                            crate::notifications::error("Built-in producers cannot be removed");
                         }
                     }
                 }
@@ -638,7 +647,9 @@ impl Producers {
                 match app.start_saved_producer_runs(library) {
                     Ok(worker) => Some(worker),
                     Err(error) => {
-                        self.show_message(&format!("Could not load producer history: {error}"));
+                        crate::notifications::error(format!(
+                            "Could not load producer history: {error}"
+                        ));
                         None
                     }
                 }
@@ -652,9 +663,9 @@ impl Producers {
             match self.history_worker.take().unwrap().join() {
                 Ok(Ok(runs)) => self.saved_runs = runs,
                 Ok(Err(error)) => {
-                    self.show_message(&format!("Could not load producer history: {error}"))
+                    crate::notifications::error(format!("Could not load producer history: {error}"))
                 }
-                Err(_) => self.show_message("Producer history stopped unexpectedly"),
+                Err(_) => crate::notifications::error("Producer history stopped unexpectedly"),
             }
         }
         if self
@@ -666,10 +677,11 @@ impl Producers {
                 Ok(Ok(run)) if Some(run.library.as_str()) == active_library => {
                     self.pending_run = Some(run)
                 }
-                Ok(Ok(_)) => self
-                    .show_message("Active library changed. Run the steps again to preview them."),
-                Ok(Err(error)) => self.show_message(&error.to_string()),
-                Err(_) => self.show_message("Run estimate stopped unexpectedly"),
+                Ok(Ok(_)) => crate::notifications::error(
+                    "Active library changed. Run the steps again to preview them.",
+                ),
+                Ok(Err(error)) => crate::notifications::error(error),
+                Err(_) => crate::notifications::error("Run estimate stopped unexpectedly"),
             }
         }
         if self
@@ -694,9 +706,7 @@ impl Producers {
                         Ok(Err(error)) => error.to_string(),
                         _ => "Producer creation stopped unexpectedly".into(),
                     };
-                    if let Some(form) = &mut self.creation {
-                        form.error = Some(message);
-                    }
+                    crate::notifications::error(message);
                 }
             }
         }
@@ -711,10 +721,17 @@ impl Producers {
                     if let Some(cursor) = &mut self.picker {
                         *cursor = (*cursor).min(self.ids.len().saturating_sub(1));
                     }
+                    for diagnostic in catalog.diagnostics() {
+                        crate::notifications::error(format!(
+                            "Producer unavailable at {}: {}",
+                            diagnostic.path.display(),
+                            diagnostic.message
+                        ));
+                    }
                     self.catalog = Arc::new(catalog);
                 }
-                Ok(Err(error)) => self.message = Some(error.to_string()),
-                Err(_) => self.message = Some("Producer discovery stopped unexpectedly".into()),
+                Ok(Err(error)) => crate::notifications::error(error),
+                Err(_) => crate::notifications::error("Producer discovery stopped unexpectedly"),
             }
         }
         if self.catalog_invalidated && !self.loading() && !self.editing() {
@@ -875,25 +892,7 @@ impl Producers {
             return Text::from(rows);
         }
         let mut lines: Vec<Line> = lines.into_iter().map(Line::raw).collect();
-        let mut footer = Vec::new();
-        if let Some(diagnostic) = self.catalog.diagnostics().first() {
-            let mut summary = format!("{} unavailable", self.catalog.diagnostics().len());
-            if let Some(project) = diagnostic.path.file_name() {
-                summary.push_str(" · ");
-                summary.push_str(&project.to_string_lossy());
-            }
-            footer.push(crate::components::Status::Warning.line(summary, theme));
-            footer.extend(
-                diagnostic
-                    .message
-                    .lines()
-                    .take(3)
-                    .map(|line| Line::raw(line.to_owned())),
-            );
-        }
-        let available = usize::from(height).saturating_sub(lines.len());
-        footer.truncate(available.saturating_sub(1));
-        let count = available - footer.len();
+        let count = usize::from(height).saturating_sub(lines.len());
         if let Some(cursor) = self.picker {
             if self.ids.is_empty() {
                 lines.push(crate::components::Status::Muted.line("No producers available", theme));
@@ -932,10 +931,6 @@ impl Producers {
                     theme,
                 ));
             }
-        }
-        if !footer.is_empty() {
-            lines.resize(usize::from(height) - footer.len(), Line::default());
-            lines.extend(footer);
         }
         Text::from(lines)
     }

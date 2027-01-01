@@ -90,7 +90,10 @@ impl Apply {
         });
         let (worker, result) = match result {
             Ok(worker) => (Some(worker), None),
-            Err(error) => (None, Some(Err(error.into()))),
+            Err(error) => {
+                crate::notifications::error(format!("Could not save tags: {error}"));
+                (None, Some(Err(error.into())))
+            }
         };
         Self {
             batch: None,
@@ -128,7 +131,10 @@ impl Apply {
             progress.lock().unwrap().record(event);
         }) {
             Ok(worker) => self.worker = Some(worker),
-            Err(error) => self.result = Some(Err(error.into())),
+            Err(error) => {
+                crate::notifications::error(format!("Could not start apply: {error}"));
+                self.result = Some(Err(error.into()));
+            }
         }
     }
 
@@ -145,6 +151,20 @@ impl Apply {
                 "Apply worker stopped unexpectedly; check the batch before retrying"
             ))
         });
+        match &result {
+            Ok(outcome) if outcome.status == BatchStatus::PartiallyApplied => {
+                crate::notifications::error(
+                    "Some operations could not be applied. See the apply results or History for details.",
+                );
+            }
+            Ok(outcome) if outcome.status == BatchStatus::Failed => {
+                crate::notifications::error(
+                    "No operations applied. See the apply results or History for details.",
+                );
+            }
+            Err(error) => crate::notifications::error(format!("Apply failed: {error:#}")),
+            _ => {}
+        }
         let scan = result
             .as_ref()
             .ok()
@@ -264,13 +284,6 @@ impl Apply {
                 "Uncertain: {} · reconciliation required",
                 progress.uncertain
             ));
-        }
-        if let Some(Err(error)) = &self.result {
-            lines.push(format!("Error: {}", error.to_string().escape_debug()));
-        } else if self.running()
-            && let Some(path) = &progress.current
-        {
-            lines.push(format!("Current: {}", path.escape_debug()));
         }
         let status = match self.status() {
             "Apply complete" => crate::components::Status::Success,

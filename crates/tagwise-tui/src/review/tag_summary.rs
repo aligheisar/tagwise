@@ -239,10 +239,6 @@ impl TagSummary {
             .collect()
     }
 
-    pub(super) fn set_message(&mut self, message: Option<String>) {
-        self.message = message;
-    }
-
     fn refresh(&mut self, review: &Review) {
         let field = self.fields[self.field];
         let operations = review
@@ -421,7 +417,7 @@ impl TagSummary {
                             Mode::Preview { changes }
                         }
                         Err(error) => {
-                            self.message = Some(error.to_string());
+                            crate::notifications::error(error);
                             Mode::Copy(cursor)
                         }
                     },
@@ -437,7 +433,7 @@ impl TagSummary {
                         Mode::Preview { changes }
                     }
                     Err(error) => {
-                        self.message = Some(error.to_string());
+                        crate::notifications::error(error);
                         Mode::Destination(input, groups)
                     }
                 },
@@ -460,7 +456,7 @@ impl TagSummary {
                                 Some(format!("Staged {tags} tag edits and {moves} moves"));
                             return self.back_to_groups();
                         }
-                        Err(error) => self.message = Some(error.to_string()),
+                        Err(error) => crate::notifications::error(error),
                     },
                     _ => {
                         if let Some(cursor) = list::navigate(self.detail_cursor, key, changes.len())
@@ -552,7 +548,7 @@ impl TagSummary {
         } else if let Some(direction) = Direction::from_key(key) {
             match review.restore_review(app, direction) {
                 Ok(()) => self.refresh(review),
-                Err(error) => self.message = Some(error.to_string()),
+                Err(error) => crate::notifications::error(error),
             }
         } else {
             match key {
@@ -580,7 +576,7 @@ impl TagSummary {
                     {
                         return Mode::Copy(0);
                     }
-                    self.message = Some("Highlight the (Missing) group first".into());
+                    crate::notifications::error("Highlight the (Missing) group first");
                 }
                 KeyCode::Char('s') => {
                     let focused = self.groups.get(self.cursor).map(|row| row.key.clone());
@@ -611,7 +607,7 @@ impl TagSummary {
                         self.detail_cursor = 0;
                         return mode;
                     }
-                    Err(error) => self.message = Some(error.to_string()),
+                    Err(error) => crate::notifications::error(error),
                 },
                 KeyCode::Delete => {
                     let groups = if self.selected.is_empty() {
@@ -628,7 +624,7 @@ impl TagSummary {
                             self.detail_cursor = 0;
                             return Mode::Preview { changes };
                         }
-                        Err(error) => self.message = Some(error.to_string()),
+                        Err(error) => crate::notifications::error(error),
                     }
                 }
                 KeyCode::Char('r' | 'm') if let Some(group) = self.groups.get(self.cursor) => {
@@ -637,7 +633,9 @@ impl TagSummary {
                     } else {
                         let indices = self.selected_groups();
                         if indices.len() < 2 {
-                            self.message = Some("Select two or more groups with Space, then highlight the destination".into());
+                            crate::notifications::error(
+                                "Select two or more groups with Space, then highlight the destination",
+                            );
                             return Mode::Groups;
                         }
                         indices

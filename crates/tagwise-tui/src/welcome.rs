@@ -34,11 +34,13 @@ pub struct Welcome {
 
 impl Welcome {
     pub fn new(app: &mut App, folder: Option<&Path>) -> anyhow::Result<Self> {
-        let mut message = String::new();
         let startup = folder.and_then(|folder| match app.open_folder(folder) {
             Ok(library) => Some(library.id),
             Err(error) => {
-                message = format!("Could not open {}: {error}", folder.display());
+                crate::notifications::error(format!(
+                    "Could not open {}: {error}",
+                    folder.display()
+                ));
                 None
             }
         });
@@ -52,7 +54,7 @@ impl Welcome {
             input_focused: false,
             autocomplete: Autocomplete::default(),
             suggestions: Vec::new(),
-            message,
+            message: String::new(),
             startup,
             removing: false,
         };
@@ -143,7 +145,12 @@ impl Welcome {
                                 self.input_focused = self.libraries.is_empty();
                                 "Library removed".into()
                             }
-                            Err(error) => format!("Could not remove library: {error}"),
+                            Err(error) => {
+                                crate::notifications::error(format!(
+                                    "Could not remove library: {error}"
+                                ));
+                                String::new()
+                            }
                         };
                     }
                 }
@@ -195,7 +202,9 @@ impl Welcome {
                             self.message.clear();
                             return Action::Scan(tagwise_app::ScanMode::Scan);
                         }
-                        Err(error) => self.message = format!("Could not open folder: {error}"),
+                        Err(error) => {
+                            crate::notifications::error(format!("Could not open folder: {error}"))
+                        }
                     }
                 }
                 _ => {
@@ -242,7 +251,7 @@ impl Welcome {
         };
         if let Some(status) = folder_status(library) {
             self.unavailable.insert(library.id.clone(), status);
-            self.message = format!("Library folder {status}. Press H for history.");
+            crate::notifications::error(format!("Library folder {status}. Press H for history."));
             return Action::Stay;
         }
         self.unavailable.remove(&library.id);
@@ -251,7 +260,7 @@ impl Welcome {
             // and save the selection once that transaction is finished.
             self.pending_selection |= self.selected.as_ref() != Some(&library.id);
         } else if let Err(error) = app.select_library(&library.id) {
-            self.message = format!("Could not select library: {error}");
+            crate::notifications::error(format!("Could not select library: {error}"));
             return Action::Stay;
         }
         self.selected = Some(library.id.clone());
@@ -272,7 +281,7 @@ impl Welcome {
             && let Some(id) = &self.selected
             && let Err(error) = app.select_library(id)
         {
-            self.message = format!("Could not save library selection: {error}");
+            crate::notifications::error(format!("Could not save library selection: {error}"));
         }
     }
 
@@ -487,7 +496,7 @@ mod tests {
         assert!(screen.selected.is_none());
 
         assert_eq!(screen.input.value(), "");
-        assert!(screen.message.contains("Could not open folder"));
+        assert!(screen.message.is_empty());
         assert!(matches!(screen.key(KeyCode::Esc, &mut app), Action::Stay));
         assert!(!screen.typing());
         assert!(
