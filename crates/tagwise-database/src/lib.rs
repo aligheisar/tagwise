@@ -1873,6 +1873,22 @@ pub mod operation_store {
         pub created_at: String,
     }
 
+    pub const TAG_EDIT_PRODUCER: &str = "tagwise:edit-tags";
+
+    pub fn tag_edit_batches(
+        conn: &Connection,
+        library_id: &str,
+    ) -> Result<std::collections::HashSet<String>> {
+        let mut statement = conn.prepare(
+            "SELECT DISTINCT b.id FROM operation_batches b JOIN operations o ON o.batch_id=b.id
+             WHERE b.library_id=?1 AND b.state!='prepared' AND o.producer_id IS NULL
+             AND json_extract(o.operation_json, '$.producer_id')=?2",
+        )?;
+        Ok(statement
+            .query_map(params![library_id, TAG_EDIT_PRODUCER], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn recorded_batches(
         conn: &Connection,
         library_id: &str,
@@ -2208,8 +2224,9 @@ pub mod operation_store {
                     inverse_paths.insert(file_id, destination);
                 }
             }
-            let producer_id =
-                (!is_review_producer(&op.producer_id)).then_some(op.producer_id.as_str());
+            let producer_id = (!is_review_producer(&op.producer_id)
+                && op.producer_id != TAG_EDIT_PRODUCER)
+                .then_some(op.producer_id.as_str());
             tx.prepare_cached("INSERT INTO operations(id,batch_id,file_id,producer_id,operation_json,review_status,execution_status) VALUES (?1,?2,?3,?4,?5,?6,?7)")?.execute(params![op.id,batch.id,op.file_id,producer_id,json(op)?,status(&op.review)?,status(&op.execution)?])?;
         }
         for (inverse, original) in undo_links {

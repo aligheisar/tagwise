@@ -929,6 +929,82 @@ fn confirms_and_applies_only_accepted_operations_and_reports_conflict() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn edits_overview_tags_and_undoes_the_save_from_history() {
+    use tagwise_core::BatchStatus;
+    use tagwise_database::{LibraryService, indexed_files, operation_store, synchronize};
+
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path().join("Music");
+    std::fs::create_dir(&root).unwrap();
+    let track = root.join("track.mp3");
+    std::fs::write(
+        &track,
+        include_bytes!("../../tagwise-metadata/tests/fixtures/silence.mp3"),
+    )
+    .unwrap();
+    let database = data.path().join("tagwise.sqlite3");
+    let mut conn = tagwise_database::open(&database).unwrap();
+    LibraryService::new(&mut conn)
+        .register("music", "Music", &root, "2026-01-01")
+        .unwrap();
+    synchronize(&mut conn, "music", &tagwise_metadata::LoftyMetadata, |_| {}).unwrap();
+    let original_tags = indexed_files(&conn, "music")
+        .unwrap()
+        .remove(0)
+        .metadata
+        .tags;
+
+    run_from_overview(
+        data.path(),
+        &root,
+        &[("\x1b[?25l", b"enTitle\r\rDiscarded title\rusq")],
+    );
+    assert!(
+        operation_store::recorded_batches(&conn, "music")
+            .unwrap()
+            .is_empty()
+    );
+
+    run_from_overview(
+        data.path(),
+        &root,
+        &[
+            ("\x1b[?25l", b"enTitle\r\rOverview title\ruRs"),
+            ("Scan complete", b"6"),
+            ("Edit tags", b"q"),
+        ],
+    );
+    let batches = operation_store::recorded_batches(&conn, "music").unwrap();
+    assert_eq!(batches.len(), 1);
+    let (id, _, _) = &batches[0];
+    assert_eq!(
+        indexed_files(&conn, "music").unwrap()[0].metadata.tags["title"],
+        ["Overview title"]
+    );
+
+    run_from_overview(
+        data.path(),
+        &root,
+        &[
+            ("\x1b[?25l", b"6"),
+            ("Edit tags", b"\ru"),
+            ("Confirm rollback", b"y"),
+            ("track.mp3", b"q"),
+        ],
+    );
+    synchronize(&mut conn, "music", &tagwise_metadata::LoftyMetadata, |_| {}).unwrap();
+    assert_eq!(
+        indexed_files(&conn, "music").unwrap()[0].metadata.tags,
+        original_tags
+    );
+    assert_eq!(
+        operation_store::load(&conn, id).unwrap().unwrap().status,
+        BatchStatus::Reverted
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn browses_history_and_rolls_back_one_operation_then_the_batch() {
     use tagwise_core::{BatchStatus, ExecutionStatus, OperationBatch, OperationKind, ReviewStatus};
     use tagwise_database::{LibraryService, indexed_files, operation_store, synchronize};

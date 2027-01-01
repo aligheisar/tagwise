@@ -168,6 +168,9 @@ fn run() -> Result<()> {
                     scan = Some(refresh);
                 }
             }
+            if apply.as_ref().is_some_and(apply::Apply::finished_tag_edit) {
+                apply = None;
+            }
             if let Some(review) = &mut review {
                 review.update(&app);
             }
@@ -434,6 +437,18 @@ fn run() -> Result<()> {
                 && screen.question_panel().is_some()
             {
                 screen.assistant_key(key, &mut app);
+                continue;
+            }
+            if let Some(screen) = overview.as_mut().filter(|screen| screen.editing_tags()) {
+                let typing = screen.tag_editor_typing();
+                if !typing && key.code == KeyCode::Char('?') {
+                    if key.kind == KeyEventKind::Press {
+                        shortcuts.clear();
+                        help = Some(workspace::Help::default());
+                    }
+                } else if let Some(code) = shortcuts.key(key, typing, !typing, false, false) {
+                    apply = screen.edit_tags(code, &app);
+                }
                 continue;
             }
             let (typing, remove) = if let Some(screen) = &settings {
@@ -1034,6 +1049,14 @@ fn run() -> Result<()> {
                         if let Some(progress) = &scan {
                             progress.cancel();
                         }
+                    }
+                    KeyCode::Char('e')
+                        if !scan_running
+                            && !writing_files
+                            && !index_load.as_ref().is_some_and(Scan::running)
+                            && key.kind == KeyEventKind::Press =>
+                    {
+                        screen.open_tag_editor();
                     }
                     KeyCode::Char('t') if !scan_running && screen.open_triage() => scan = None,
                     KeyCode::Esc | KeyCode::Char('b') if screen.close_triage() => {}

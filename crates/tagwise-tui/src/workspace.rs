@@ -66,8 +66,8 @@ impl Workspace<'_> {
             ("Producers", producers.editing())
         } else if self.overview.is_some_and(Overview::triage_open) {
             ("Triage", false)
-        } else if self.overview.is_some() {
-            ("Overview", false)
+        } else if let Some(overview) = self.overview {
+            ("Overview", overview.editing_tags())
         } else {
             ("Libraries", self.welcome.editing())
         }
@@ -85,7 +85,7 @@ impl Workspace<'_> {
         } else if let Some(screen) = self.producers {
             screen.searchable()
         } else if let Some(overview) = self.overview {
-            !overview.triage_open()
+            !overview.triage_open() && !overview.editing_tags()
         } else {
             !self.welcome.editing()
         }
@@ -181,10 +181,18 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) -> u16 {
         } else {
             "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  PgUp/PgDn Scroll details  ·  J/K Reorder  ·  a Add producer  ·  cc Replace producer  ·  t Templates  ·  s Save template  ·  Enter Configure  ·  x Run steps  ·  X Run selected  ·  n Create custom  ·  dd/Delete Remove step  ·  u/R Undo/redo  ·  r Refresh  ·  Esc/b Back"
         }
+    } else if let Some(shortcuts) = overview.and_then(Overview::tag_editor_shortcuts) {
+        shortcuts
     } else if overview.is_some_and(Overview::triage_open) {
         "↑↓ j/k Move  ·  Enter Browse/repair  ·  B Repair group  ·  PgUp/PgDn Scroll details  ·  s Rescan  ·  Esc/b Back"
     } else if overview.is_some() && scan.is_some_and(Scan::running) {
         "↑↓ j/k Browse  ·  Home/gg and End/G First/last  ·  -/+ Collapse/expand  ·  PgUp/PgDn Scroll details  ·  Esc Cancel scan  ·  b Libraries"
+    } else if overview.is_some_and(Overview::can_edit_tags) {
+        if overview.is_some_and(Overview::has_failures) {
+            "e Edit tags  ·  ↑↓ j/k Browse  ·  t Triage failed files  ·  s Scan  ·  Esc/b Back"
+        } else {
+            "e Edit tags  ·  ↑↓ j/k Browse  ·  Home/gg and End/G First/last  ·  -/+ Collapse/expand  ·  PgUp/PgDn Scroll details  ·  s Scan  ·  Esc/b Back"
+        }
     } else if overview.is_some_and(Overview::has_failures) {
         "↑↓ j/k Browse  ·  t Triage failed files  ·  s Scan  ·  Esc/b Back"
     } else if overview.is_some() && scan.is_some() {
@@ -436,6 +444,8 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) -> u16 {
         " Producer selection "
     } else if overview.is_some_and(Overview::triage_open) {
         " File triage "
+    } else if overview.is_some_and(Overview::editing_tags) {
+        " Edit tags "
     } else if overview.is_some() {
         " Library overview "
     } else {

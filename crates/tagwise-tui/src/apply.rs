@@ -5,7 +5,9 @@ use std::{
 
 use anyhow::Result;
 use ratatui::text::{Line, Text};
-use tagwise_app::domain::{BatchStatus, ExecutionStatus, OperationBatch, ReviewStatus};
+use tagwise_app::domain::{
+    BatchStatus, ExecutionStatus, IndexedFile, OperationBatch, ReviewStatus, Tags,
+};
 use tagwise_app::{App, ApplyEvent, ApplyOutcome, Scan, Version};
 
 #[derive(Default)]
@@ -51,6 +53,7 @@ pub struct Apply {
     batch: Option<OperationBatch>,
     reviewed: Option<Version>,
     batch_id: String,
+    direct_tag_edit: bool,
     summary: Option<String>,
     total: usize,
     progress: Arc<Mutex<Progress>>,
@@ -63,6 +66,7 @@ impl Apply {
     pub fn new(batch: OperationBatch, summary: Option<String>, reviewed: Option<Version>) -> Self {
         Self {
             batch_id: batch.id.clone(),
+            direct_tag_edit: false,
             summary,
             total: batch
                 .operations
@@ -76,6 +80,35 @@ impl Apply {
             result: None,
             scroll: 0,
         }
+    }
+
+    pub fn tag_edit(app: &App, file: IndexedFile, tags: Tags) -> Self {
+        let progress: Arc<Mutex<Progress>> = Arc::default();
+        let events = Arc::clone(&progress);
+        let result = app.start_tag_edit(file, tags, move |event| {
+            events.lock().unwrap().record(event);
+        });
+        let (worker, result) = match result {
+            Ok(worker) => (Some(worker), None),
+            Err(error) => (None, Some(Err(error.into()))),
+        };
+        Self {
+            batch: None,
+            reviewed: None,
+            batch_id: String::new(),
+            direct_tag_edit: true,
+            summary: None,
+            total: 1,
+            progress,
+            worker,
+            result,
+            scroll: 0,
+        }
+    }
+
+    pub fn finished_tag_edit(&self) -> bool {
+        self.direct_tag_edit
+            && matches!(&self.result, Some(Ok(result)) if result.status == BatchStatus::Applied)
     }
 
     pub fn confirming(&self) -> bool {
@@ -245,7 +278,11 @@ impl Apply {
             _ => crate::components::Status::Working,
         };
         let mut text = crate::components::progress(
-            format!("{} · Batch {:.8}", self.status(), self.batch_id),
+            if self.direct_tag_edit {
+                format!("Edit tags · {}", self.status())
+            } else {
+                format!("{} · Batch {:.8}", self.status(), self.batch_id)
+            },
             status,
             lines,
             theme,
