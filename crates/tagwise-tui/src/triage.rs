@@ -64,7 +64,7 @@ impl Triage {
             KeyCode::PageUp => self.scroll.set(self.scroll.get().saturating_sub(1)),
             KeyCode::PageDown => self.scroll.set(self.scroll.get().saturating_add(1)),
             _ => {
-                let key = tree::navigation_key(key);
+                let key = crate::shortcuts::horizontal_key(key);
                 if let Some(file) = self.state.file_index() {
                     if let Some(next) = list::navigate(file, key, group.files.len()) {
                         self.state.select_file(next);

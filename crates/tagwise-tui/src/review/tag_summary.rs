@@ -1,5 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use ratatui::{
+    Frame,
+    layout::{Constraint, Layout, Rect},
+    widgets::Paragraph,
+};
 use tagwise_app::{
     TagChange, TagEdit as Change, TagTrack as Track, copy_tag_values, plan_tag_edits,
     plan_tag_moves, project_tag_tracks, tag_values as values,
@@ -7,7 +12,7 @@ use tagwise_app::{
 
 use super::*;
 use crate::{
-    components::{Edit, InputKind, TextInput, selectable_rows},
+    components::{Edit, InputKind, TextInput, display_text, selectable_rows},
     list::{self, Viewport},
 };
 
@@ -29,10 +34,9 @@ impl GroupKey {
     }
 
     fn value_label(&self) -> String {
-        self.value.as_ref().map_or_else(
-            || "(Missing)".into(),
-            |value| value.escape_debug().to_string(),
-        )
+        self.value
+            .as_ref()
+            .map_or_else(|| "(Missing)".into(), |value| display_text(value))
     }
 
     fn artist_suffix(&self) -> Option<String> {
@@ -42,7 +46,7 @@ impl GroupKey {
         let artists = self
             .album_artists
             .iter()
-            .map(|artist| artist.escape_debug().to_string())
+            .map(|artist| display_text(artist))
             .collect::<Vec<_>>()
             .join(", ");
         Some(format!(" · {artists}"))
@@ -136,7 +140,7 @@ impl TrackTree {
     }
 
     fn key(&mut self, key: KeyCode) {
-        let key = tree::navigation_key(key);
+        let key = crate::shortcuts::horizontal_key(key);
         if let Some(cursor) = list::navigate(self.cursor, key, self.rows.len()) {
             self.cursor = cursor;
         } else if let TrackRow::Folder(path) = &self.rows[self.cursor].1
@@ -776,7 +780,7 @@ impl TagSummary {
         Ok(())
     }
 
-    pub(super) fn view(&self, height: u16, theme: &Theme) -> Text<'static> {
+    fn heading(&self, theme: &Theme) -> Vec<Line<'static>> {
         let field = self.fields[self.field].replace('_', " ");
         let mut lines = vec![Line::styled(
             format!("Tag Summary · {field}"),
@@ -785,27 +789,121 @@ impl TagSummary {
         if let Some(message) = &self.message {
             lines.push(Line::styled(message.clone(), theme.accent));
         }
+        lines
+    }
+
+    fn group_status(&self, theme: &Theme) -> Line<'static> {
+        Line::from(vec![
+            Span::styled(
+                format!("Field {}/{}  ·  ", self.field + 1, self.fields.len()),
+                theme.muted,
+            ),
+            theme.key_label(self.sort.label()),
+            Span::styled("  ·  ", theme.muted),
+            Span::styled(format!("{} groups", self.groups.len()), theme.folder),
+            Span::styled("  ·  ", theme.muted),
+            Span::styled(
+                format!("{} selected", self.selected.len()),
+                if self.selected.is_empty() {
+                    theme.muted
+                } else {
+                    theme.success
+                },
+            ),
+        ])
+    }
+
+    fn group_row(&self, index: usize, group: &Group, theme: &Theme) -> Line<'static> {
+        let focused = index == self.cursor;
+        let marked = self.selected.contains(&group.key);
+        let mut content = vec![
+            theme.key_label(format!("{:>5}  ", group.tracks.len())),
+            if group.key.value.is_none() {
+                Span::styled(group.key.value_label(), theme.warning)
+            } else {
+                Span::raw(group.key.value_label())
+            },
+        ];
+        if let Some(artists) = group.key.artist_suffix() {
+            content.push(Span::styled(artists, theme.muted));
+        }
+        if focused || marked {
+            content
+                .iter_mut()
+                .for_each(|span| span.style = Default::default());
+        }
+        let row = theme.list_row(0, focused, content);
+        theme.mark_row(row, marked, focused)
+    }
+
+    pub(super) fn draw_input(&self, frame: &mut Frame, area: Rect, theme: &Theme) -> bool {
+        let Mode::Destination(input, groups) = &self.mode else {
+            return false;
+        };
+        let mut heading = self.heading(theme);
+        let action = if groups.len() > 1 {
+            "Merge"
+        } else {
+            "Set value"
+        };
+        heading.push(Line::raw(format!(
+            "{action} · {} selected group(s)",
+            groups.len()
+        )));
+        let [notice, field] = Layout::vertical([
+            Constraint::Length((heading.len() as u16).min(area.height.saturating_sub(1))),
+            Constraint::Length(1),
+        ])
+        .areas(area);
+        frame.render_widget(Paragraph::new(heading).style(theme.text), notice);
+        frame.render_widget(input.widget(Span::raw("Value  "), theme), field);
+        true
+    }
+
+    pub(super) fn draw_groups(&self, frame: &mut Frame, area: Rect, theme: &Theme) -> bool {
+        use ratatui::widgets::Row;
+
+        if !matches!(self.mode, Mode::Groups) || self.groups.is_empty() || area.height < 6 {
+            return false;
+        }
+        let mut heading = self.heading(theme);
+        heading.push(self.group_status(theme));
+        let [status, rows] =
+            Layout::vertical([Constraint::Length(heading.len() as u16), Constraint::Min(2)])
+                .areas(area);
+        frame.render_widget(Paragraph::new(heading).style(theme.text), status);
+        let rows_to_draw =
+            self.viewport
+                .visible(&self.groups, self.cursor, usize::from(rows.height - 1));
+        let table = ratcn::TableWidget::new(
+            rows_to_draw.map(|(index, group)| {
+                let line = self.group_row(index, group, theme);
+                let mut spans = line.spans.into_iter();
+                let marker = Line::from_iter(spans.by_ref().take(1));
+                let count = Line::from_iter(spans.by_ref().take(1));
+                let label = Line::from_iter(spans);
+                Row::new([marker, count, label]).style(line.style)
+            }),
+            [
+                Constraint::Length(2),
+                Constraint::Length(7),
+                Constraint::Min(1),
+            ],
+        )
+        .header(Row::new(["", " Tracks", "Value"]))
+        .themed(&theme.ratcn())
+        .into_inner()
+        .column_spacing(0);
+        frame.render_widget(table, rows);
+        true
+    }
+
+    pub(super) fn view(&self, height: u16, theme: &Theme) -> Text<'static> {
+        let mut lines = self.heading(theme);
         let height = usize::from(height);
         match &self.mode {
             Mode::Groups => {
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        format!("Field {}/{}  ·  ", self.field + 1, self.fields.len()),
-                        theme.muted,
-                    ),
-                    theme.key_label(self.sort.label()),
-                    Span::styled("  ·  ", theme.muted),
-                    Span::styled(format!("{} groups", self.groups.len()), theme.folder),
-                    Span::styled("  ·  ", theme.muted),
-                    Span::styled(
-                        format!("{} selected", self.selected.len()),
-                        if self.selected.is_empty() {
-                            theme.muted
-                        } else {
-                            theme.success
-                        },
-                    ),
-                ]));
+                lines.push(self.group_status(theme));
                 if self.groups.is_empty() {
                     lines.push(Line::raw("No indexed tracks in this library"));
                 }
@@ -814,26 +912,7 @@ impl TagSummary {
                     self.cursor,
                     height.saturating_sub(lines.len()),
                 ) {
-                    let focused = index == self.cursor;
-                    let marked = self.selected.contains(&group.key);
-                    let mut content = vec![
-                        theme.key_label(format!("{:>5}  ", group.tracks.len())),
-                        if group.key.value.is_none() {
-                            Span::styled(group.key.value_label(), theme.warning)
-                        } else {
-                            Span::raw(group.key.value_label())
-                        },
-                    ];
-                    if let Some(artists) = group.key.artist_suffix() {
-                        content.push(Span::styled(artists, theme.muted));
-                    }
-                    if focused || marked {
-                        content
-                            .iter_mut()
-                            .for_each(|span| span.style = Default::default());
-                    }
-                    let row = theme.list_row(0, focused, content);
-                    lines.push(theme.mark_row(row, marked, focused));
+                    lines.push(self.group_row(index, group, theme));
                 }
             }
             Mode::Tracks(track_tree) => {

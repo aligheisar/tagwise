@@ -2,11 +2,11 @@ use ratatui::{
     Frame,
     layout::{Constraint, Flex, Layout, Rect},
     style::Style,
-    text::{Line, Text},
+    text::Text,
     widgets::{Clear, Paragraph, Wrap},
 };
 
-use super::{draw_panel, split_footer};
+use super::draw_panel;
 use crate::theme::Theme;
 
 /// Draws a centered overlay and returns the area inside its frame.
@@ -37,19 +37,25 @@ pub fn confirmation(
     height: u16,
     theme: &Theme,
 ) {
-    let inner = panel(
-        frame,
-        frame.area(),
-        64,
-        height,
-        title,
-        theme.background,
-        theme,
-    );
-    let [message, buttons] = split_footer(inner, 1);
-    frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }), message);
-    frame.render_widget(
-        Paragraph::new(Line::styled("[y] OK    [n] No", theme.accent)).centered(),
-        buttons,
-    );
+    let palette = theme.ratcn();
+    let bounds = frame.area();
+    ratcn::runtime::Ratcn::<(), ()>::new().render(frame, bounds, &(), &palette, |ctx| {
+        let dialog = ratcn::Dialog::new()
+            .title(title)
+            .style(|theme| ratcn::DialogStyle {
+                border_style: ratcn::BorderStyle::Single,
+                ..ratcn::DialogStyle::from_theme(theme)
+            })
+            .outer_width(66)
+            .outer_height(height.saturating_add(3))
+            .content(height.saturating_sub(3), {
+                let text = text.clone();
+                move |ctx| {
+                    ctx.paint_widget(Paragraph::new(text).wrap(Wrap { trim: true }), ctx.area());
+                }
+            })
+            .action("accept", ratcn::Button::new("[y] OK"))
+            .action("decline", ratcn::Button::new("[n] No").secondary());
+        ctx.modal("confirmation", dialog, bounds);
+    });
 }

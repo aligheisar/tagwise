@@ -1,7 +1,7 @@
 use ratatui::{
     Frame,
     layout::{Constraint, Layout},
-    text::{Line, Span},
+    text::{Line, Span, Text},
     widgets::{Paragraph, Wrap},
 };
 
@@ -160,6 +160,8 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) -> u16 {
     let shortcuts = if assistant_overlay {
         if assistant.running() {
             "F4 Cancel assistant  ·  Tab Return to application  ·  Esc Hide chat"
+        } else if assistant.suggesting_commands() {
+            crate::assistant::COMMAND_MENU_SHORTCUTS
         } else {
             "Enter Send  ·  PgUp/PgDn Conversation  ·  Tab Return to application  ·  Esc Hide chat"
         }
@@ -300,10 +302,23 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) -> u16 {
         Constraint::Length(status_height),
     ])
     .areas(area);
-    frame.render_widget(
-        Paragraph::new(Line::styled(" TagWise", theme.accent)),
-        header,
-    );
+    let palette = theme.ratcn();
+    let selected_section = SCREEN_SHORTCUTS
+        .iter()
+        .position(|&(_, name)| name == section || (section == "Triage" && name == "Overview"));
+    let compact_tabs = ratcn::TabsWidget::new(&[
+        "1 Libs", "2 Files", "3 Tags", "4 Steps", "5 Review", "6 Log", ", Setup",
+    ])
+    .themed(&palette)
+    .selected_item(selected_section);
+    if !rail_visible && header.width >= 48 {
+        frame.render_widget(compact_tabs, header);
+    } else {
+        frame.render_widget(
+            Paragraph::new(Line::styled(" TagWise", theme.accent)),
+            header,
+        );
+    }
     if status_lines > usize::from(footer.height) && footer.height > 0 {
         let [hints_area, help_area] = components::split_footer(footer, 1);
         frame.render_widget(
@@ -326,27 +341,38 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) -> u16 {
     .areas(body);
 
     if rail_visible {
+        let inner = components::draw_panel(frame, rail, theme.panel(" Navigate "));
+        let [navigation, library] = Layout::vertical([
+            Constraint::Length(SCREEN_SHORTCUTS.len() as u16),
+            Constraint::Min(0),
+        ])
+        .areas(inner);
         let nav: Vec<_> = SCREEN_SHORTCUTS
             .into_iter()
-            .map(|(key, name)| {
-                let style = if name == section {
-                    theme.accent
-                } else {
-                    theme.muted
-                };
-                Line::styled(format!(" {key} {name}"), style)
-            })
-            .chain([
+            .map(|(key, name)| Text::raw(format!(" {key} {name}")))
+            .collect();
+        frame.render_widget(
+            ratcn::ListWidget::new(&nav)
+                .style(ratcn::ListStyle {
+                    background: palette.background,
+                    focused_background: palette.background,
+                    focused_foreground: palette.secondary_foreground,
+                    focused_row_background: palette.secondary,
+                    ..ratcn::ListStyle::from_theme(&palette)
+                })
+                .focused(true)
+                .focused_item(selected_section)
+                .focus_symbol(""),
+            navigation,
+        );
+        frame.render_widget(
+            Paragraph::new(vec![
                 Line::default(),
                 Line::styled(" Active library", theme.heading),
                 Line::raw(format!(" {active}")),
             ])
-            .collect();
-        frame.render_widget(
-            Paragraph::new(nav)
-                .block(theme.panel(" Navigate "))
-                .wrap(Wrap { trim: true }),
-            rail,
+            .wrap(Wrap { trim: true }),
+            library,
         );
     }
 
@@ -387,7 +413,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) -> u16 {
         }
         frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), details);
         if meter_height > 0 {
-            frame.render_widget(components::progress_meter(apply.ratio(), theme), meter);
+            components::draw_progress(frame, meter, apply.ratio(), None, theme);
         }
     } else if let Some(message) = repair_message
         && activity.height >= 3
@@ -406,7 +432,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) -> u16 {
             details,
         );
         if let Some(ratio) = ratio {
-            frame.render_widget(components::progress_meter(ratio, theme), meter);
+            components::draw_progress(frame, meter, ratio, None, theme);
         }
     } else if let Some(scan) = scan {
         let inner = components::draw_panel(frame, activity, theme.panel(" Scan "));
@@ -421,7 +447,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) -> u16 {
             details,
         );
         if let Some(ratio) = ratio {
-            frame.render_widget(components::progress_meter(ratio, theme), meter);
+            components::draw_progress(frame, meter, ratio, None, theme);
         }
     }
 
@@ -502,13 +528,18 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) -> u16 {
             Constraint::Min(0),
         ])
         .areas(content_area);
-        let panel = Paragraph::new(add).style(theme.text);
-        let panel = if framed {
-            panel.block(theme.panel(" Add library "))
+        let add_inner = if framed {
+            components::draw_panel(frame, add_area, theme.panel(" Add library "))
         } else {
-            panel
+            add_area
         };
-        frame.render_widget(panel, add_area);
+        let [field, suggestions] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(add_inner);
+        frame.render_widget(welcome.folder_input(theme), field);
+        frame.render_widget(
+            Paragraph::new(add.lines.into_iter().skip(1).collect::<Vec<_>>()).style(theme.text),
+            suggestions,
+        );
         content_area = libraries_area;
     }
     let [prompt, content_area] = Layout::vertical([
@@ -550,51 +581,65 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) -> u16 {
         }
     }
     let height = content_area.height;
-    let mut text = if let Some(query) = live_query.as_ref().filter(|_| apply.is_none()) {
-        if settings.is_none() && history.is_none() && apply.is_none() {
+    let drew_content = live_query.is_none()
+        && (last_find.is_none()
+            || producers.is_some_and(Producers::typing)
+            || review.is_some_and(Review::typing)
+            || overview.is_some_and(Overview::tag_editor_typing))
+        && if let Some(settings) = settings {
+            settings.draw_controls(frame, content_area, theme)
+        } else if history.is_none() {
             if let Some(review) = review {
-                review.filter(height, theme, query)
-            } else if producers.is_none()
-                && let Some(overview) = overview
-            {
-                overview.filter(height, theme, query)
+                review.draw_inputs(frame, content_area, theme)
+            } else if let Some(producers) = producers {
+                producers.draw_inputs(frame, content_area, theme)
+            } else {
+                overview.is_some_and(|screen| screen.draw_input(frame, content_area, theme))
+            }
+        } else {
+            false
+        };
+    if !drew_content {
+        let mut text = if let Some(query) = live_query.as_ref().filter(|_| apply.is_none()) {
+            if settings.is_none() && history.is_none() && apply.is_none() {
+                if let Some(review) = review {
+                    review.filter(height, theme, query)
+                } else if producers.is_none()
+                    && let Some(overview) = overview
+                {
+                    overview.filter(height, theme, query)
+                } else {
+                    query.filter_text(view(u16::MAX), height, theme)
+                }
             } else {
                 query.filter_text(view(u16::MAX), height, theme)
             }
         } else {
-            query.filter_text(view(u16::MAX), height, theme)
+            view(height)
+        };
+        if let Some(query) = live_query
+            .as_ref()
+            .or(last_find.filter(|_| search.is_none()))
+            .filter(|_| apply.is_none())
+        {
+            query.highlight(&mut text, theme);
         }
-    } else {
-        view(height)
-    };
-    if let Some(query) = live_query
-        .as_ref()
-        .or(last_find.filter(|_| search.is_none()))
-        .filter(|_| apply.is_none())
-    {
-        query.highlight(&mut text, theme);
+        let content = Paragraph::new(text).style(theme.text);
+        let content = if settings.is_some()
+            || producers.is_some_and(|screen| screen.editing() && !screen.configuring())
+            || welcome.editing()
+        {
+            content.wrap(Wrap { trim: false })
+        } else {
+            content
+        };
+        frame.render_widget(content, content_area);
     }
-    let content = Paragraph::new(text).style(theme.text);
-    let content = if settings.is_some()
-        || producers.is_some_and(|screen| screen.editing() && !screen.configuring())
-        || welcome.editing()
-    {
-        content.wrap(Wrap { trim: false })
-    } else {
-        content
-    };
-    frame.render_widget(content, content_area);
     if let Some(search) = search {
-        frame.render_widget(Paragraph::new(search.line(theme)), prompt);
+        frame.render_widget(search.widget(theme), prompt);
     }
     if let Some((ratio, label)) = progress.filter(|_| meter.height > 0) {
-        let gauge = components::progress_meter(ratio, theme);
-        let gauge = if let Some(label) = label {
-            gauge.label(label)
-        } else {
-            gauge
-        };
-        frame.render_widget(gauge, meter);
+        components::draw_progress(frame, meter, ratio, label.as_deref(), theme);
     }
 
     if inspector_visible || compact_details.height > 0 {
@@ -686,7 +731,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) -> u16 {
             if let Some((keys, action)) = hint.split_once(' ').filter(|_| !hint.ends_with('…')) {
                 help_row(keys, action, theme)
             } else {
-                Line::raw(hint)
+                Line::raw(hint.to_owned())
             }
         }));
         let screen_bindings: Vec<_> = SCREEN_SHORTCUTS
@@ -758,13 +803,23 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) -> u16 {
         let paragraph = Paragraph::new(lines)
             .style(theme.text)
             .wrap(Wrap { trim: true });
-        let scroll = &mut help.scroll;
-        *scroll = components::clamp_scroll(&paragraph, inner, *scroll);
-        frame.render_widget(paragraph.scroll((*scroll, 0)), inner);
+        let content_height =
+            u16::try_from(paragraph.line_count(inner.width.saturating_sub(1))).unwrap_or(u16::MAX);
+        help.scroll = help.scroll.min(content_height.saturating_sub(inner.height));
+        let offset = help.scroll;
+        ratcn::runtime::Ratcn::<u16, u16>::new().render(frame, inner, &offset, &palette, |ctx| {
+            let viewport = ratcn::ScrollArea::new(content_height)
+                .scroll(|offset| *offset, |offset| offset)
+                .content({
+                    let paragraph = paragraph.clone();
+                    move |ctx| ctx.paint_widget(paragraph, ctx.area())
+                });
+            ctx.component("shortcut-list", viewport, inner);
+        });
         let controls = if let Some(input) = &help.search {
             let [prompt, footer] = components::split_footer(controls, 1);
             frame.render_widget(
-                Paragraph::new(input.line(Span::styled(" Find / ", theme.accent), theme)),
+                input.widget(Span::styled(" Find / ", theme.accent), theme),
                 prompt,
             );
             footer

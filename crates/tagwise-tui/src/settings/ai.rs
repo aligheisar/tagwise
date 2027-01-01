@@ -1,6 +1,11 @@
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent};
-use ratatui::text::{Line, Text};
+use ratatui::{
+    Frame,
+    layout::{Constraint, Layout, Rect},
+    text::{Line, Span, Text},
+    widgets::{Paragraph, Wrap},
+};
 use tagwise_app::{AiConfig as Config, App, Model, ModelDiscovery, ProviderKind, set_ai_endpoint};
 
 use crate::{
@@ -122,9 +127,9 @@ impl AiSettings {
         } else if self.input.is_some() {
             "Enter Save  ·  Esc Cancel"
         } else if self.picker.is_some() {
-            "↑↓/Ctrl+N/P Move  ·  / Search  ·  Enter Select  ·  r Refresh models  ·  Esc Back"
+            "↑↓/Ctrl+N/P or h/l Move  ·  / Search  ·  Enter Select  ·  r Refresh models  ·  Esc Back"
         } else {
-            "↑↓ j/k Move  ·  Enter Change  ·  m Edit model ID  ·  t Test connection  ·  Esc Back"
+            "↑↓ j/k Move  ·  Enter Change  ·  ←/→ h/l Cycle  ·  m Edit model ID  ·  t Test connection  ·  Esc Back"
         }
     }
 
@@ -304,7 +309,7 @@ impl AiSettings {
                         }
                     } else {
                         let count = self.models.as_ref().map_or(0, Vec::len);
-                        if let Some(next) = crate::list::navigate(cursor, key, count) {
+                        if let Some(next) = crate::list::navigate_choices(cursor, key, count) {
                             self.picker = Some(next);
                         }
                     }
@@ -312,6 +317,7 @@ impl AiSettings {
             }
             return Ok(false);
         }
+        let key = crate::shortcuts::horizontal_key(key);
         if let Some(cursor) = crate::list::navigate(self.cursor, key, rows.len()) {
             self.cursor = cursor;
         } else if key == KeyCode::Char('m') {
@@ -374,6 +380,159 @@ impl AiSettings {
         Ok(false)
     }
 
+    pub(super) fn draw_controls(&self, frame: &mut Frame, area: Rect, theme: &Theme) -> bool {
+        if self.picker.is_some() {
+            return self.draw_model_picker(frame, area, theme);
+        }
+        let [title, body, notice] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(0),
+            Constraint::Length(u16::from(self.message.is_some())),
+        ])
+        .areas(area);
+        frame.render_widget(Paragraph::new("AI").style(theme.accent), title);
+        let rows: Vec<_> = self.rows().collect();
+        for (y, (index, row)) in (body.y..body.bottom()).zip(self.viewport.visible(
+            &rows,
+            self.cursor,
+            usize::from(body.height),
+        )) {
+            let focused = index == self.cursor;
+            let surface = Rect {
+                y,
+                height: 1,
+                ..body
+            };
+            let [label_area, control] = Layout::horizontal([
+                Constraint::Length(23.min(body.width / 2)),
+                Constraint::Min(0),
+            ])
+            .areas(surface);
+            let name = row.label(self.config.provider);
+            let label = theme.list_row(0, focused, [theme.key_label(name)]);
+            frame
+                .buffer_mut()
+                .set_style(surface, theme.background.patch(label.style));
+            frame.render_widget(Paragraph::new(label), label_area);
+            if let Some(input) = self.input.as_ref().filter(|_| focused) {
+                let widget = input.field(theme);
+                let widget = if matches!(row, Row::ApiKey) {
+                    widget.mask_char('•')
+                } else {
+                    widget
+                };
+                frame.render_widget(widget, control);
+            } else {
+                let value = crate::components::display_text(&row.value(&self.config));
+                match row {
+                    Row::Enabled => frame.render_widget(
+                        ratcn::CheckboxWidget::new(&value, self.config.enabled)
+                            .style(theme.checkbox_style())
+                            .focused(focused),
+                        control,
+                    ),
+                    Row::Provider => frame.render_widget(
+                        ratcn::CycleWidget::new(&value)
+                            .markers("‹", "›")
+                            .style(theme.cycle_style())
+                            .focused(focused),
+                        Rect {
+                            width: control.width.min(20),
+                            ..control
+                        },
+                    ),
+                    _ => frame.render_widget(Paragraph::new(value), control),
+                }
+            }
+        }
+        if let Some(message) = &self.message {
+            frame.render_widget(
+                Paragraph::new(message.escape_debug().to_string()).style(theme.muted),
+                notice,
+            );
+        }
+        true
+    }
+
+    pub(super) fn draw_model_picker(&self, frame: &mut Frame, area: Rect, theme: &Theme) -> bool {
+        let Some(cursor) = self.picker else {
+            return false;
+        };
+        let models = self.matching_models();
+        if area.width < 24 || area.height < 6 || models.is_empty() {
+            return false;
+        }
+        let [title, search_area, picker, footer] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(u16::from(self.model_search.is_some())),
+            Constraint::Min(4),
+            Constraint::Length(u16::from(self.message.is_some())),
+        ])
+        .areas(area);
+        frame.render_widget(Paragraph::new("AI / Models").style(theme.accent), title);
+        if let Some(search) = &self.model_search {
+            frame.render_widget(
+                search.widget(Span::styled("Search  ", theme.accent), theme),
+                search_area,
+            );
+        }
+        let names: Vec<_> = models
+            .iter()
+            .map(|model| crate::components::display_text(&model.name))
+            .collect();
+        let options: Vec<_> = names.iter().map(String::as_str).collect();
+        let visible = self
+            .viewport
+            .visible(&models, cursor, usize::from(picker.height - 3));
+        let mut visible = visible.peekable();
+        let first = visible.peek().map_or(0, |(index, _)| *index);
+        let rows: Vec<_> = visible
+            .map(|(_, model)| Text::from(self.model_line(model, theme)))
+            .collect();
+        let current = crate::components::display_text(&self.config.model);
+        frame.render_widget(
+            ratcn::SelectWidget::new((!current.is_empty()).then_some(current.as_str()))
+                .placeholder("Choose model")
+                .style(theme.select_style())
+                .open(true)
+                .focused(self.model_search.is_none())
+                .options(&options)
+                .visible_item_rows(&rows)
+                .focused_item(Some(cursor))
+                .selected_item(
+                    models
+                        .iter()
+                        .position(|model| model.name == self.config.model),
+                )
+                .first_item(first),
+            picker,
+        );
+        if let Some(message) = &self.message {
+            frame.render_widget(
+                Paragraph::new(message.escape_debug().to_string())
+                    .style(theme.muted)
+                    .wrap(Wrap { trim: true }),
+                footer,
+            );
+        }
+        true
+    }
+
+    fn model_line(&self, model: &Model, theme: &Theme) -> Line<'static> {
+        let name = crate::components::display_text(&model.name);
+        let label = if model.name == self.config.model {
+            format!("{name} (selected)")
+        } else {
+            name
+        };
+        match model.size {
+            Some(size) => Line::from(Vec::from(
+                theme.key_value(label, format!("{:.1} GB", size as f64 / 1e9)),
+            )),
+            None => Line::from(label),
+        }
+    }
+
     pub(super) fn view(&self, height: u16, theme: &Theme) -> Text<'static> {
         let available = usize::from(height.saturating_sub(3)).max(1);
         let mut lines = vec![Line::styled(
@@ -407,20 +566,7 @@ impl AiSettings {
                 Some(cursor),
                 0,
                 theme,
-                |model| {
-                    let name = model.name.escape_debug().to_string();
-                    let label = if model.name == self.config.model {
-                        format!("{name} (selected)")
-                    } else {
-                        name
-                    };
-                    match model.size {
-                        Some(size) => Line::from(Vec::from(
-                            theme.key_value(label, format!("{:.1} GB", size as f64 / 1e9)),
-                        )),
-                        None => Line::from(label),
-                    }
-                },
+                |model| self.model_line(model, theme),
             ));
         } else {
             let rows: Vec<_> = self.rows().collect();
@@ -436,7 +582,7 @@ impl AiSettings {
                     }
                     let label = row.label(self.config.provider);
                     let mut spans =
-                        Vec::from(theme.key_value(label, value.escape_debug().to_string()));
+                        Vec::from(theme.key_value(label, crate::components::display_text(&value)));
                     if let Some(input) = input {
                         spans.truncate(1);
                         spans.extend(input.spans(theme));
@@ -507,20 +653,20 @@ mod tests {
             settings.key(KeyCode::Char(character), &app);
         }
         let theme = Theme::default();
-        assert!(
-            !settings
-                .view(20, &theme)
-                .to_string()
-                .contains("fixture-key")
-        );
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
+        let mut assert_masked = |settings: &AiSettings| {
+            terminal
+                .draw(|frame| assert!(settings.draw_controls(frame, frame.area(), &theme)))
+                .unwrap();
+            let screen = terminal.backend().to_string();
+            assert!(screen.contains("••••"));
+            assert!(!screen.contains("fixture-key"));
+        };
+        assert_masked(&settings);
         assert!(settings.key(KeyCode::Enter, &app));
         assert_eq!(app.ai_config().unwrap().api_key, "fixture-key");
-        assert!(
-            !settings
-                .view(20, &theme)
-                .to_string()
-                .contains("fixture-key")
-        );
+        assert_masked(&settings);
 
         settings.key(KeyCode::Home, &app);
         settings.key(KeyCode::Down, &app);

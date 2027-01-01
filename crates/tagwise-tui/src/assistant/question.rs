@@ -114,29 +114,37 @@ impl Dialog {
             .set(components::clamp_scroll(&text, prompt, self.scroll.get()));
         frame.render_widget(text.scroll((self.scroll.get(), 0)), prompt);
         if let Some(input) = &self.input {
-            let line = components::field_row(
-                "Answer",
-                Some(input.value()),
-                Some((false, input)),
-                0,
-                true,
-                theme,
+            frame.render_widget(
+                input
+                    .field(theme)
+                    .prefix(Span::styled("Answer  ", theme.accent)),
+                controls,
             );
-            frame.render_widget(Paragraph::new(line), controls);
         } else {
             let mut labels: Vec<_> = self.question.choices.iter().map(String::as_str).collect();
             if self.question.allow_other {
                 labels.push("Other…");
             }
-            let lines = components::selectable_rows(
-                list::visible(&labels, self.cursor, controls.height.into()),
-                Some(self.cursor),
-                0,
-                theme,
-                |label| [Span::raw((*label).to_owned())],
-            )
-            .collect::<Vec<_>>();
-            frame.render_widget(Paragraph::new(Text::from(lines)), controls);
+            let palette = theme.ratcn();
+            let labels: Vec<_> = labels
+                .into_iter()
+                .map(|label| Text::raw(label.to_owned()))
+                .collect();
+            let start = (self.cursor + 1).saturating_sub(usize::from(controls.height));
+            frame.render_widget(
+                ratcn::ListWidget::new(&labels[start..])
+                    .first_item(start)
+                    .focused_item(Some(self.cursor))
+                    .focused(true)
+                    .style(ratcn::ListStyle {
+                        background: palette.surface,
+                        focused_background: palette.surface,
+                        focused_foreground: palette.secondary_foreground,
+                        focused_row_background: palette.secondary,
+                        ..ratcn::ListStyle::from_theme(&palette)
+                    }),
+                controls,
+            );
         }
         frame.render_widget(
             Paragraph::new(Line::styled(

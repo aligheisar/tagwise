@@ -2,7 +2,12 @@ mod ai;
 
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent};
-use ratatui::text::{Line, Text};
+use ratatui::{
+    Frame,
+    layout::{Constraint, Layout, Rect},
+    text::{Line, Text},
+    widgets::Paragraph,
+};
 
 use crate::{
     components::selectable_rows,
@@ -142,7 +147,7 @@ impl Settings {
 
     pub fn shortcuts(&self) -> &'static str {
         self.ai.as_ref().map_or(
-            "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  Enter/Space/←/→ Change  ·  d Defaults  ·  u/R Undo/redo  ·  Esc Back",
+            "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  Enter/Space or ←/→ h/l Change  ·  d Defaults  ·  u/R Undo/redo  ·  Esc Back",
             ai::AiSettings::shortcuts,
         )
     }
@@ -170,6 +175,7 @@ impl Settings {
             }
             return true;
         }
+        let key = crate::shortcuts::horizontal_key(key);
         let open = self.cursor == SETTINGS.len() - 1
             && matches!(key, KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Right);
         if open {
@@ -195,6 +201,7 @@ impl Settings {
     }
 
     pub fn key(&mut self, key: KeyCode, app: &App, preferences: &mut Preferences) {
+        let key = crate::shortcuts::horizontal_key(key);
         if let Some(cursor) = crate::list::navigate(self.cursor, key, SETTINGS.len()) {
             self.cursor = cursor;
             return;
@@ -247,16 +254,86 @@ impl Settings {
         }
     }
 
-    pub fn view(&self, height: u16, theme: &Theme) -> Text<'static> {
+    pub fn draw_controls(&self, frame: &mut Frame, area: Rect, theme: &Theme) -> bool {
         if let Some(ai) = &self.ai {
-            return ai.view(height, theme);
+            return ai.draw_controls(frame, area, theme);
         }
+        if area.width < 48 || area.height < SETTINGS.len() as u16 {
+            return false;
+        }
+        let palette = theme.ratcn();
+        let values = self.values();
+        let checkbox_style = theme.checkbox_style();
+        let cycle_style = theme.cycle_style();
+        let button_style = ratcn::ButtonStyle {
+            foreground: palette.primary,
+            background: palette.background,
+            focused_foreground: palette.secondary_foreground,
+            focused_background: palette.secondary,
+            ..ratcn::ButtonStyle::from_theme(&palette, ratcn::ButtonVariant::Ghost)
+        };
+        for (index, label) in SETTINGS.into_iter().enumerate() {
+            let row = Rect {
+                y: area.y + index as u16,
+                height: 1,
+                ..area
+            };
+            let focused = index == self.cursor;
+            let [label_area, control, _] = Layout::horizontal([
+                Constraint::Length(27),
+                Constraint::Length(20),
+                Constraint::Min(0),
+            ])
+            .areas(row);
+            let label = theme.list_row(0, focused, [theme.key_label(label)]);
+            frame
+                .buffer_mut()
+                .set_style(row, theme.background.patch(label.style));
+            frame.render_widget(Paragraph::new(label), label_area);
+            match index {
+                0 => frame.render_widget(
+                    ratcn::CheckboxWidget::new(values[index], self.current.show_inspector)
+                        .style(checkbox_style)
+                        .focused(focused),
+                    control,
+                ),
+                5 => frame.render_widget(
+                    ratcn::ButtonWidget::new("Enter Configure")
+                        .ghost()
+                        .style(button_style)
+                        .focused(focused),
+                    control,
+                ),
+                _ => frame.render_widget(
+                    ratcn::CycleWidget::new(values[index])
+                        .markers("‹", "›")
+                        .style(cycle_style)
+                        .focused(focused),
+                    control,
+                ),
+            }
+        }
+        let details = Rect {
+            y: area.y + SETTINGS.len() as u16,
+            height: area.height - SETTINGS.len() as u16,
+            ..area
+        };
+        frame.render_widget(
+            Paragraph::new(vec![Line::default(), self.description(theme)])
+                .style(theme.text)
+                .wrap(ratatui::widgets::Wrap { trim: false }),
+            details,
+        );
+        true
+    }
+
+    fn values(&self) -> [&'static str; SETTINGS.len()] {
         let inspector = if self.current.show_inspector {
             "On"
         } else {
             "Off"
         };
-        let values = [
+        [
             inspector,
             self.current.history_layout.label(),
             match self.current.review_diff_layout {
@@ -266,34 +343,78 @@ impl Settings {
             self.current.theme.label(),
             review_label(self.current.initial_review),
             "›",
-        ];
-        let rows = SETTINGS.into_iter().zip(values).enumerate();
+        ]
+    }
+
+    pub fn view(&self, height: u16, theme: &Theme) -> Text<'static> {
+        if let Some(ai) = &self.ai {
+            return ai.view(height, theme);
+        }
+        let rows = SETTINGS.into_iter().zip(self.values()).enumerate();
         let mut lines: Vec<_> =
             selectable_rows(rows, Some(self.cursor), 0, theme, |(label, value)| {
                 theme.key_value(label, value)
             })
             .collect();
-        lines.extend([
-            Line::default(),
-            Line::styled(
-                match self.cursor {
-                    0 => "Show contextual details beside the workspace when space permits.",
-                    1 => "Grouped places rollbacks below their source. Tree also indents them.",
-                    2 => "Stack before and after values or highlight edits in place.",
-                    3 => "Use ←/→ to switch themes. Changes take effect immediately.",
-                    4 => "Choose the starting review state of new batch items.",
-                    _ => "Configure Ollama and choose a model.",
-                },
-                theme.muted,
-            ),
-        ]);
+        lines.extend([Line::default(), self.description(theme)]);
         Text::from(lines)
+    }
+
+    fn description(&self, theme: &Theme) -> Line<'static> {
+        Line::styled(
+            match self.cursor {
+                0 => "Show contextual details beside the workspace when space permits.",
+                1 => "Grouped places rollbacks below their source. Tree also indents them.",
+                2 => "Stack before and after values or highlight edits in place.",
+                3 => "Use ←/→ or h/l to switch themes. Changes take effect immediately.",
+                4 => "Choose the starting review state of new batch items.",
+                _ => "Configure Ollama and choose a model.",
+            },
+            theme.muted,
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_focused_preference_row_uses_the_selection_background() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        for choice in [
+            ThemeChoice::Classic,
+            ThemeChoice::RetroVinyl,
+            ThemeChoice::Paper,
+        ] {
+            let theme = Theme::new(choice);
+            let palette = theme.ratcn();
+            let mut settings = Settings::new(Preferences::default());
+            let mut terminal = Terminal::new(TestBackend::new(72, 10)).unwrap();
+            for cursor in [0, 3, 5] {
+                settings.cursor = cursor;
+                terminal
+                    .draw(|frame| assert!(settings.draw_controls(frame, frame.area(), &theme)))
+                    .unwrap();
+                let buffer = terminal.backend().buffer();
+                for index in 0..SETTINGS.len() {
+                    let expected = if index == cursor {
+                        palette.secondary
+                    } else {
+                        palette.background
+                    };
+                    for x in 0..buffer.area.width {
+                        assert_eq!(
+                            buffer[(x, index as u16)].bg,
+                            expected,
+                            "{choice:?} at column {x}, row {index}, cursor {cursor}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn ai_instructions_follows_all_initial_review_states() {
@@ -351,10 +472,10 @@ mod tests {
         assert_eq!(preferences.initial_review, InitialReview::Pending);
         let mut screen = Settings::new(preferences);
         screen.key(KeyCode::Down, &app, &mut preferences);
-        screen.key(KeyCode::Right, &app, &mut preferences);
-        assert_eq!(preferences.history_layout, HistoryLayout::Grouped);
-        screen.key(KeyCode::Right, &app, &mut preferences);
+        screen.key(KeyCode::Char('h'), &app, &mut preferences);
         assert_eq!(preferences.history_layout, HistoryLayout::Tree);
+        screen.key(KeyCode::Char('l'), &app, &mut preferences);
+        assert_eq!(preferences.history_layout, HistoryLayout::Flat);
         assert!(!preferences.show_inspector);
         assert_eq!(Preferences::load(&app).unwrap(), preferences);
     }

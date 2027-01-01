@@ -108,15 +108,6 @@ impl<T> Tree<T> {
     }
 }
 
-pub fn navigation_key(key: crossterm::event::KeyCode) -> crossterm::event::KeyCode {
-    use crossterm::event::KeyCode;
-    match key {
-        KeyCode::Char('h') => KeyCode::Left,
-        KeyCode::Char('l') => KeyCode::Right,
-        key => key,
-    }
-}
-
 pub fn name(path: &str) -> &str {
     Path::new(path)
         .file_name()

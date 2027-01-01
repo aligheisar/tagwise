@@ -374,7 +374,7 @@ impl History {
         }
         match key {
             KeyCode::Left | KeyCode::Right | KeyCode::Char('h' | 'l') if self.detail.is_some() => {
-                self.navigate_tree(tree::navigation_key(key));
+                self.navigate_tree(crate::shortcuts::horizontal_key(key));
             }
             KeyCode::Char(' ') if self.detail.is_some() => {
                 let ids = self.focused_operations();

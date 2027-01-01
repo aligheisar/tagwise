@@ -397,7 +397,7 @@ impl Overview {
             }
             return;
         }
-        let key = tree::navigation_key(key);
+        let key = crate::shortcuts::horizontal_key(key);
         if matches!(key, KeyCode::Left | KeyCode::Right)
             && let Some((_, row)) = self.rows.get(self.cursor)
         {
@@ -441,23 +441,58 @@ impl Overview {
         }
     }
 
+    pub fn draw_input(
+        &self,
+        frame: &mut ratatui::Frame,
+        area: ratatui::layout::Rect,
+        theme: &Theme,
+    ) -> bool {
+        use ratatui::widgets::Paragraph;
+        let Some(editor) = self.editor.as_ref().filter(|editor| editor.typing()) else {
+            return false;
+        };
+        let (fields, row) =
+            editor.lines_with_input(usize::from(area.height.saturating_sub(1)), theme);
+        let Some(row) = row else {
+            return false;
+        };
+        let lines: Vec<_> = std::iter::once(self.editor_heading(theme))
+            .chain(fields)
+            .collect();
+        frame.render_widget(Paragraph::new(lines).style(theme.text), area);
+        editor.draw_input(
+            frame,
+            ratatui::layout::Rect {
+                y: area.y + 1 + row as u16,
+                height: 1,
+                ..area
+            },
+            theme,
+        );
+        true
+    }
+
     pub fn view(&self, height: u16, theme: &Theme) -> Text<'static> {
         if let Some(triage) = &self.triage {
             return triage.view(height, theme);
         }
         if let Some(editor) = &self.editor {
-            let mut lines = vec![Line::styled(
-                self.selected_track()
-                    .unwrap()
-                    .path
-                    .escape_debug()
-                    .to_string(),
-                theme.heading,
-            )];
+            let mut lines = vec![self.editor_heading(theme)];
             lines.extend(editor.lines(0, usize::from(height).saturating_sub(lines.len()), theme));
             return Text::from(lines);
         }
         self.render(height, theme, &self.rows, self.cursor, None)
+    }
+
+    fn editor_heading(&self, theme: &Theme) -> Line<'static> {
+        Line::styled(
+            self.selected_track()
+                .unwrap()
+                .path
+                .escape_debug()
+                .to_string(),
+            theme.heading,
+        )
     }
 
     pub fn filter(&self, height: u16, theme: &Theme, query: &SearchQuery) -> Text<'static> {

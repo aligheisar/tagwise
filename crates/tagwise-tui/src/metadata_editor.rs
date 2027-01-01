@@ -339,11 +339,55 @@ impl MetadataEditor {
     }
 
     pub fn lines(&self, depth: usize, height: usize, theme: &Theme) -> Vec<Line<'static>> {
-        self.render_lines(depth, height, theme, false)
+        self.render_lines(depth, height, theme, false).0
     }
 
     pub fn inline_lines(&self, height: usize, theme: &Theme) -> Vec<Line<'static>> {
-        self.render_lines(0, height, theme, true)
+        self.render_lines(0, height, theme, true).0
+    }
+
+    pub fn lines_with_input(
+        &self,
+        height: usize,
+        theme: &Theme,
+    ) -> (Vec<Line<'static>>, Option<usize>) {
+        self.render_lines(0, height, theme, false)
+    }
+
+    pub fn draw_input(
+        &self,
+        frame: &mut ratatui::Frame,
+        area: ratatui::layout::Rect,
+        theme: &Theme,
+    ) {
+        let Some((editing_field, input)) = &self.input else {
+            return;
+        };
+        let Some((field, value)) = self.rows.get(self.cursor) else {
+            return;
+        };
+        // The input widget adds one cell after its prefix.
+        let prefix = if *editing_field {
+            ">".to_owned()
+        } else {
+            format!("> {} ", crate::components::display_text(field))
+        };
+        let widget = input
+            .field(theme)
+            .prefix(Span::styled(prefix, theme.accent));
+        let suffix = value
+            .as_ref()
+            .map(|value| format!("  {}", crate::components::display_text(value)));
+        let widget = if *editing_field
+            && let Some(suffix) = suffix
+            && Line::raw(&suffix).width() <= usize::from(area.width / 2)
+        {
+            widget.suffix(Span::styled(suffix, theme.muted))
+        } else {
+            widget
+        };
+        frame.render_widget(ratatui::widgets::Clear, area);
+        frame.render_widget(widget, area);
     }
 
     fn render_lines(
@@ -352,16 +396,19 @@ impl MetadataEditor {
         height: usize,
         theme: &Theme,
         inline: bool,
-    ) -> Vec<Line<'static>> {
+    ) -> (Vec<Line<'static>>, Option<usize>) {
         if height == 0 {
-            return Vec::new();
+            return (Vec::new(), None);
         }
         if self.rows.is_empty() {
-            return vec![theme.list_row(
-                depth,
-                false,
-                [Span::styled("No fields · n Add field", theme.muted)],
-            )];
+            return (
+                vec![theme.list_row(
+                    depth,
+                    false,
+                    [Span::styled("No fields · n Add field", theme.muted)],
+                )],
+                None,
+            );
         }
         let suggestions = self.suggestions();
         let popup_height = suggestions.len().min(5).min(height.saturating_sub(1));
@@ -393,7 +440,7 @@ impl MetadataEditor {
             |name| Span::raw(*name),
         );
         overlay_suggestions(&mut lines, active, above, popup);
-        lines
+        (lines, self.input.as_ref().map(|_| active))
     }
 }
 
@@ -526,7 +573,22 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert!(rows[0].to_string().contains("Destination  old.mp3"));
 
-        for key in [KeyCode::Enter, KeyCode::Delete, KeyCode::Char('x')] {
+        use ratatui::{Terminal, backend::TestBackend, widgets::Paragraph};
+        let theme = Theme::default();
+        let mut terminal = Terminal::new(TestBackend::new(40, 1)).unwrap();
+        terminal
+            .draw(|frame| frame.render_widget(Paragraph::new(rows), frame.area()))
+            .unwrap();
+        let value_column = "> Destination  ".len() as u16;
+        assert_eq!(terminal.backend().buffer()[(value_column, 0)].symbol(), "o");
+
+        assert!(editor.key(KeyCode::Enter).unwrap().is_none());
+        terminal
+            .draw(|frame| editor.draw_input(frame, frame.area(), &theme))
+            .unwrap();
+        assert_eq!(terminal.backend().buffer()[(value_column, 0)].symbol(), "o");
+
+        for key in [KeyCode::Delete, KeyCode::Char('x')] {
             assert!(editor.key(key).unwrap().is_none());
         }
         assert_eq!(

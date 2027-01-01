@@ -24,6 +24,9 @@ use tagwise_app::{
 
 const WORKING: &str = "Working…";
 
+pub const COMMAND_MENU_SHORTCUTS: &str =
+    "↑↓/Ctrl+N/P Select  ·  Enter Run  ·  Tab Complete  ·  Esc Dismiss";
+
 const COMMANDS: [(&str, &str); 8] = [
     ("/clear", "Start a fresh conversation"),
     ("/detach", "Remove attached workspace items"),
@@ -267,17 +270,18 @@ impl Panel {
     }
 
     fn suggestions(&self) -> Vec<(&'static str, &'static str)> {
-        let prefix = self.prompt.value().trim_start();
-        if self.suggestions_dismissed
-            || !prefix.starts_with('/')
-            || COMMANDS.iter().any(|(name, _)| *name == prefix)
-        {
+        let input = self.prompt.value().trim_start();
+        let Some(query) = input.strip_prefix('/') else {
+            return Vec::new();
+        };
+        if self.suggestions_dismissed || COMMANDS.iter().any(|(name, _)| *name == input) {
             return Vec::new();
         }
+        let query = query.to_ascii_lowercase();
         COMMANDS
             .into_iter()
             .filter(|(name, _)| {
-                name.starts_with(prefix) && (*name != "/detach" || self.workspace.is_some())
+                name[1..].contains(&query) && (*name != "/detach" || self.workspace.is_some())
             })
             .collect()
     }
@@ -291,7 +295,7 @@ impl Panel {
             .unwrap_or_else(|| Autocomplete::navigation_key(event, self.suggesting_commands()))
     }
 
-    fn complete_command(&mut self, key: KeyCode) -> bool {
+    fn handle_command_menu_key(&mut self, key: KeyCode) -> bool {
         let matches = self.suggestions();
         if matches.is_empty() {
             return false;
@@ -305,6 +309,8 @@ impl Panel {
                 if let Some((name, _)) = self.command_selection.selected(&matches) {
                     self.prompt = TextInput::new((*name).into(), InputKind::Text);
                 }
+                // Enter submits the completed command through the regular prompt path.
+                return key == KeyCode::Tab;
             }
             _ => return false,
         }
@@ -348,7 +354,7 @@ impl Panel {
         } else {
             None
         };
-        if answer.is_none() && !self.running() && self.complete_command(key) {
+        if answer.is_none() && !self.running() && self.handle_command_menu_key(key) {
             return Ok(());
         }
         match if answer.is_some() {
@@ -679,17 +685,24 @@ impl Panel {
         } else {
             Vec::new()
         };
-        let suggestion_height = (matches.len() as u16).min(inner.height.saturating_sub(2));
+        let palette_open = !matches.is_empty() && inner.height >= 6;
+        let composer_height = if palette_open {
+            // Reserve two border rows, the prompt, and the divider before the results.
+            4 + u16::try_from(matches.len())
+                .unwrap_or(u16::MAX)
+                .min(inner.height - 5)
+        } else {
+            u16::from(composing)
+        };
         let attachment_count = self
             .workspace
             .as_ref()
             .map_or(0, |context| context.references.len());
-        let [history, status, attachments, composer, suggestions] = Layout::vertical([
+        let [history, status, attachments, composer] = Layout::vertical([
             Constraint::Min(0),
             Constraint::Length(u16::from(!self.status.is_empty())),
             Constraint::Length(u16::from(attachment_count > 0)),
-            Constraint::Length(u16::from(composing)),
-            Constraint::Length(suggestion_height),
+            Constraint::Length(composer_height),
         ])
         .areas(inner);
 
@@ -786,25 +799,47 @@ impl Panel {
                 attachments,
             );
         }
-        if suggestion_height > 0 {
-            let rows = self.command_selection.rows(
-                &matches,
-                usize::from(suggestion_height),
-                0,
-                theme,
-                |(name, description)| Span::raw(format!("{name:<8} {description}")),
-            );
+        if palette_open {
+            let items: Vec<_> = matches
+                .iter()
+                .map(|&(name, description)| {
+                    ratcn::CommandPaletteItem::new(name, format!("{name:<8} {description}"))
+                })
+                .collect();
+            let state = self.prompt.ratcn_state();
+            let mut palette = theme.ratcn();
+            palette.field = palette.surface;
             frame.render_widget(
-                Paragraph::new(Text::from(rows)).style(theme.assistant_surface),
-                suggestions,
+                ratcn::CommandPaletteWidget::new(&items, &state)
+                    .style(ratcn::CommandPaletteStyle {
+                        border_style: ratcn::BorderStyle::Single,
+                        focused_row_foreground: palette.secondary_foreground,
+                        focused_row_background: palette.secondary,
+                        ..ratcn::CommandPaletteStyle::from_theme(&palette)
+                    })
+                    .filter(false)
+                    .focused(true)
+                    .focused_item(
+                        self.command_selection
+                            .selected(&matches)
+                            .map(|(name, _)| name),
+                    ),
+                composer,
             );
-        }
-        if composing {
-            let line = self.prompt.line(Span::styled("> ", theme.accent), theme);
-            let cursor_end = line.spans.iter().take(3).map(Span::width).sum::<usize>();
-            let offset = cursor_end.saturating_sub(usize::from(composer.width));
+        } else if let Some((name, description)) = self.command_selection.selected(&matches) {
             frame.render_widget(
-                Paragraph::new(line).scroll((0, offset.min(u16::MAX as usize) as u16)),
+                self.prompt
+                    .widget(Span::styled("> ", theme.accent), theme)
+                    .suffix(Span::styled(format!("  {name} {description}"), theme.muted)),
+                composer,
+            );
+        } else if composing {
+            let mut palette = theme.ratcn();
+            palette.field = palette.surface;
+            frame.render_widget(
+                self.prompt
+                    .widget(Span::styled("> ", theme.accent), theme)
+                    .themed(&palette),
                 composer,
             );
         }
@@ -841,7 +876,7 @@ fn message(lines: &mut Vec<Line<'static>>, speaker: &'static str, text: &str, th
     if speaker == "You" {
         lines.extend(
             text.lines()
-                .map(|line| Line::from(line.escape_debug().to_string())),
+                .map(|line| Line::from(crate::components::display_text(line))),
         );
     } else {
         lines.extend(markdown::render(text, theme));
@@ -869,10 +904,12 @@ mod tests {
             (KeyCode::Esc, AssistantPermission::Review),
             (KeyCode::Enter, AssistantPermission::Full),
         ] {
+            panel.prompt = TextInput::new("/mission".into(), InputKind::Text);
             panel
-                .command(&mut app, "", &mut version, "/permission")
+                .key(KeyCode::Enter, &mut app, String::new(), &mut version, None)
                 .unwrap();
             assert_eq!(panel.permission_picker, Some(1));
+            assert!(panel.prompt.value().is_empty());
             assert!(panel.question_open());
             panel
                 .key(KeyCode::Down, &mut app, String::new(), &mut version, None)
@@ -916,14 +953,42 @@ mod tests {
         panel.prompt.key(KeyCode::Char('/'));
         assert_eq!(panel.suggestions().len(), COMMANDS.len() - 1);
         let next = panel.navigation_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
-        assert!(panel.complete_command(next));
-        assert!(panel.complete_command(KeyCode::Tab));
+        assert!(panel.handle_command_menu_key(next));
+        assert!(panel.handle_command_menu_key(KeyCode::Tab));
         assert_eq!(panel.prompt.value(), "/help");
         assert!(!panel.suggesting_commands());
 
-        panel.prompt = TextInput::new("/cl".into(), InputKind::Text);
-        assert!(panel.complete_command(KeyCode::Enter));
+        panel.prompt = TextInput::new("/EAR".into(), InputKind::Text);
+        assert!(panel.handle_command_menu_key(KeyCode::Tab));
         assert_eq!(panel.prompt.value(), "/clear");
+    }
+
+    #[test]
+    fn slash_menu_displays_the_remaining_match_after_typing() {
+        let mut panel = Panel::default();
+        panel.focused = true;
+        panel.prompt.key(KeyCode::Char('/'));
+        let mut terminal = Terminal::new(TestBackend::new(72, 14)).unwrap();
+        let theme = Theme::default();
+        let mut draw = |panel: &Panel| {
+            terminal
+                .draw(|frame| panel.draw(frame, frame.area(), &theme))
+                .unwrap();
+            terminal.backend().to_string()
+        };
+        let all_commands = draw(&panel);
+        assert!(all_commands.contains("/clear"));
+        assert!(all_commands.contains("Show chat commands"));
+
+        panel.prompt.key(KeyCode::Char('c'));
+        let filtered = draw(&panel);
+        assert!(filtered.contains("/clear"));
+        assert!(!filtered.contains("Show chat commands"));
+
+        panel.prompt = TextInput::new("/ear".into(), InputKind::Text);
+        let filtered = draw(&panel);
+        assert!(filtered.contains("/clear"));
+        assert!(!filtered.contains("Show chat commands"));
     }
 
     #[test]

@@ -1134,7 +1134,7 @@ fn run() -> Result<()> {
                         overview = None;
                     }
                     _ => {
-                        let movement = tree::navigation_key(key.code);
+                        let movement = crate::shortcuts::horizontal_key(key.code);
                         if !scan_running
                             && (matches!(
                                 movement,

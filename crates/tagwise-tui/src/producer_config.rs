@@ -2,7 +2,12 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
 use crossterm::event::KeyCode;
-use ratatui::text::{Line, Span, Text};
+use ratatui::{
+    Frame,
+    layout::{Constraint, Layout, Rect},
+    text::{Line, Span, Text},
+    widgets::Paragraph,
+};
 use tagwise_app::domain::{ArgumentKind, ArgumentValue, ProducerArgument};
 
 use crate::{
@@ -70,13 +75,13 @@ impl Config {
         if self.choices.is_some()
             && matches!(self.fields[self.cursor].kind, ArgumentKind::String { .. })
         {
-            "↑↓ j/k Move  ·  Enter/Space Choose  ·  Esc Cancel edit"
+            "↑↓ j/k or h/l Move  ·  Enter/Space Choose  ·  Esc Cancel edit"
         } else if self.choices.is_some() {
-            "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  Space Toggle  ·  J/K Reorder selected  ·  Enter Confirm  ·  Esc Cancel edit"
+            "↑↓ j/k or h/l Move  ·  Home/gg and End/G First/last  ·  Space Toggle  ·  J/K Reorder selected  ·  Enter Confirm  ·  Esc Cancel edit"
         } else if self.editing() {
             "Enter Set value  ·  Ctrl+Backspace/Ctrl+W Delete word  ·  Delete Clear text  ·  Esc Cancel edit"
         } else {
-            "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  Enter/Space Edit  ·  ←/→ Cycle  ·  d Reset  ·  u/R Undo/redo  ·  PgUp/PgDn Scroll details  ·  Esc Back"
+            "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  Enter/Space Edit  ·  ←/→ h/l Cycle  ·  d Reset  ·  u/R Undo/redo  ·  PgUp/PgDn Scroll details  ·  Esc Back"
         }
     }
 
@@ -95,6 +100,11 @@ impl Config {
     }
 
     pub fn key(&mut self, key: KeyCode) {
+        let key = if self.editing() {
+            key
+        } else {
+            crate::shortcuts::horizontal_key(key)
+        };
         if !self.editing()
             && let Some(direction) = Direction::from_key(key)
         {
@@ -251,6 +261,165 @@ impl Config {
         self.values.insert(field.name.clone(), value);
     }
 
+    pub fn draw(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        let [title, body] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+        frame.render_widget(
+            Paragraph::new(self.title.escape_debug().to_string()).style(theme.heading),
+            title,
+        );
+        if let Some(editor) = &self.choices {
+            editor.draw(
+                frame,
+                body,
+                choices_for(&self.fields[self.cursor].kind),
+                theme,
+                |choice| crate::components::display_text(choice),
+            );
+        } else if self.fields.is_empty() {
+            frame.render_widget(
+                Paragraph::new("This producer has no arguments").style(theme.muted),
+                body,
+            );
+        } else {
+            let label_width = self
+                .fields
+                .iter()
+                .map(|field| {
+                    Line::raw(field.name.escape_debug().to_string()).width()
+                        + usize::from(field.required)
+                })
+                .max()
+                .unwrap_or_default()
+                .saturating_add(4);
+            let label_width = u16::try_from(label_width)
+                .unwrap_or(u16::MAX)
+                .min(body.width / 2);
+            let extra_rows = if self.input.is_some()
+                && self.instruction_presets.is_some()
+                && self.fields[self.cursor].name == "instruction"
+            {
+                body.height.saturating_sub(1).min(2)
+            } else {
+                0
+            };
+            let mut y = body.y;
+            for (index, field) in list::visible(
+                &self.fields,
+                self.cursor,
+                usize::from(body.height - extra_rows),
+            ) {
+                let focused = index == self.cursor;
+                let height = 1 + if focused { extra_rows } else { 0 };
+                self.draw_field(
+                    frame,
+                    Rect { y, height, ..body },
+                    label_width,
+                    field,
+                    focused,
+                    theme,
+                );
+                y += height;
+            }
+        }
+    }
+
+    fn draw_field(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        label_width: u16,
+        field: &ProducerArgument,
+        focused: bool,
+        theme: &Theme,
+    ) {
+        let input = self.input.as_ref().filter(|_| focused);
+        let default =
+            input.is_none() && field.value.is_some() && !self.values.contains_key(&field.name);
+        let [name, control, badge] = Layout::horizontal([
+            Constraint::Length(label_width),
+            Constraint::Min(0),
+            Constraint::Length(if default && area.width >= label_width + 19 {
+                10
+            } else {
+                0
+            }),
+        ])
+        .areas(area);
+        let required = if field.required { "*" } else { "" };
+        let label = theme.list_row(
+            0,
+            focused,
+            [theme.key_label(format!("{}{required}", field.name.escape_debug()))],
+        );
+        frame
+            .buffer_mut()
+            .set_style(area, theme.background.patch(label.style));
+        frame.render_widget(Paragraph::new(label), name);
+        if default {
+            frame.render_widget(Paragraph::new(" [default]").style(theme.muted), badge);
+        }
+
+        let value = self.value(field);
+        if let Some(input) = input {
+            if control.height > 1 {
+                frame.render_widget(input.text_area(theme), control);
+            } else {
+                frame.render_widget(input.field(theme), control);
+            }
+        } else {
+            let display = value
+                .map(display_value)
+                .map(|value| crate::components::display_text(&value));
+            let text = display.as_deref().unwrap_or("(unset)");
+            match &field.kind {
+                ArgumentKind::Boolean if let Some(ArgumentValue::Boolean(checked)) = value => {
+                    frame.render_widget(
+                        ratcn::CheckboxWidget::new(if *checked { "On" } else { "Off" }, *checked)
+                            .style(theme.checkbox_style())
+                            .focused(focused),
+                        control,
+                    );
+                }
+                ArgumentKind::String { choices: Some(_) }
+                    if field.name != "preset" || self.instruction_presets.is_none() =>
+                {
+                    frame.render_widget(
+                        ratcn::CycleWidget::new(text)
+                            .markers("‹", "›")
+                            .style(theme.cycle_style())
+                            .focused(focused),
+                        control,
+                    );
+                }
+                ArgumentKind::MultiSelect { .. } | ArgumentKind::String { choices: Some(_) } => {
+                    let palette = theme.ratcn();
+                    let style = ratcn::SelectStyle {
+                        trigger_background: palette.background,
+                        focused_trigger_background: palette.secondary,
+                        active_value_foreground: palette.secondary_foreground,
+                        ..theme.select_style()
+                    };
+                    frame.render_widget(
+                        ratcn::SelectWidget::new(display.as_deref())
+                            .placeholder("(unset)")
+                            .style(style)
+                            .focused(focused),
+                        control,
+                    );
+                }
+                _ => frame.render_widget(
+                    Paragraph::new(text).style(if display.is_some() {
+                        theme.text
+                    } else {
+                        theme.muted
+                    }),
+                    control,
+                ),
+            }
+        }
+    }
+
     pub fn view(&self, height: u16, theme: &Theme) -> Text<'static> {
         let mut lines = vec![Line::styled(
             self.title.escape_debug().to_string(),
@@ -261,7 +430,7 @@ impl Config {
             let field = &self.fields[self.cursor];
             let choices = choices_for(&field.kind);
             lines.extend(editor.view(choices, count, theme, |choice| {
-                choice.escape_debug().to_string()
+                crate::components::display_text(choice)
             }));
         } else if self.fields.is_empty() {
             lines.push(Line::styled("This producer has no arguments", theme.muted));
@@ -316,7 +485,10 @@ impl Config {
                                 checkbox(*checked, label, theme)
                             }
                             Some(value) => Span::styled(
-                                format!("{label}: {}", display_value(value).escape_debug()),
+                                format!(
+                                    "{label}: {}",
+                                    crate::components::display_text(&display_value(value))
+                                ),
                                 theme.text,
                             ),
                             None => Span::styled(format!("{label}: (unset)"), theme.muted),
@@ -441,7 +613,7 @@ mod tests {
         );
         config.instruction_presets = Some(&tagwise_app::AI_INSTRUCTION_PRESETS);
         config.key(KeyCode::Enter);
-        config.key(KeyCode::Down);
+        config.key(KeyCode::Char('l'));
         config.key(KeyCode::Enter);
         assert!(display_value(&config.values["instruction"]).starts_with("Fill missing titles"));
         config.key(KeyCode::Char('u'));
@@ -561,7 +733,7 @@ mod tests {
             rows(&config),
             ["> [x] Deezer", "[x] MusicBrainz", "[x] iTunes"]
         );
-        config.key(KeyCode::Down);
+        config.key(KeyCode::Char('l'));
         config.key(KeyCode::Char(' '));
         assert_eq!(
             rows(&config),
@@ -572,7 +744,7 @@ mod tests {
             rows(&config),
             ["[x] Deezer", "[x] iTunes", "> [x] MusicBrainz"]
         );
-        config.key(KeyCode::Up);
+        config.key(KeyCode::Char('h'));
         config.key(KeyCode::Char(' '));
         assert_eq!(
             rows(&config),

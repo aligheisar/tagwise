@@ -187,6 +187,61 @@ impl Default for Theme {
 }
 
 impl Theme {
+    pub fn ratcn(&self) -> ratcn::Theme {
+        let mut theme = ratcn::Theme::default_dark();
+        theme.foreground = self.text.fg.unwrap_or(Color::Reset);
+        theme.muted_foreground = self.muted.fg.unwrap_or(Color::Gray);
+        theme.background = self.background.bg.unwrap_or(Color::Reset);
+        theme.surface = self.assistant_surface.bg.unwrap_or(Color::Black);
+        theme.field = theme.background;
+        theme.primary = self.accent.fg.unwrap_or(Color::Cyan);
+        theme.primary_foreground = if theme.background == Color::Reset {
+            Color::Black
+        } else {
+            theme.background
+        };
+        theme.secondary = self.selection.bg.unwrap_or(theme.surface);
+        theme.secondary_foreground = self.selection.fg.unwrap_or(theme.foreground);
+        theme.accent = self.folder.fg.unwrap_or(theme.primary);
+        theme.destructive = self.danger.fg.unwrap_or(Color::Red);
+        theme.warning = self.warning.fg.unwrap_or(Color::Yellow);
+        theme.border = self.border.fg.unwrap_or(Color::Reset);
+        theme.ring = theme.primary;
+        theme.cursor = theme.primary;
+        theme
+    }
+
+    pub fn checkbox_style(&self) -> ratcn::CheckboxStyle {
+        let palette = self.ratcn();
+        ratcn::CheckboxStyle {
+            focused_background: palette.secondary,
+            focused_foreground: palette.secondary_foreground,
+            ..ratcn::CheckboxStyle::from_theme(&palette)
+        }
+    }
+
+    pub fn cycle_style(&self) -> ratcn::CycleStyle {
+        let palette = self.ratcn();
+        ratcn::CycleStyle {
+            background: palette.background,
+            focused_background: palette.secondary,
+            focused_foreground: palette.secondary_foreground,
+            ..ratcn::CycleStyle::from_theme(&palette)
+        }
+    }
+
+    pub fn select_style(&self) -> ratcn::SelectStyle {
+        let palette = self.ratcn();
+        ratcn::SelectStyle {
+            border_style: ratcn::BorderStyle::Single,
+            focused_option_foreground: palette.secondary_foreground,
+            focused_option_background: palette.secondary,
+            selected_focused_foreground: palette.secondary_foreground,
+            selected_focused_background: palette.secondary,
+            ..ratcn::SelectStyle::from_theme(&palette)
+        }
+    }
+
     pub fn new(choice: ThemeChoice) -> Self {
         let palette = choice.palette();
         let bold = |color| Style::new().fg(color).add_modifier(Modifier::BOLD);

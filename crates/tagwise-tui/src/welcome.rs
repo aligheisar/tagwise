@@ -332,6 +332,13 @@ impl Welcome {
         }
     }
 
+    pub fn folder_input(&self, theme: &crate::theme::Theme) -> ratcn::InputWidget<'static> {
+        self.input
+            .widget(Span::styled("Folder path  ", theme.muted), theme)
+            .focused(self.input_focused)
+            .placeholder("~/Music")
+    }
+
     pub fn add_view(&self, height: u16, theme: &crate::theme::Theme) -> Text<'static> {
         let label = "Folder path  ";
         let mut field = vec![Span::styled(label, theme.muted)];
@@ -348,7 +355,9 @@ impl Welcome {
         } else if self.input_focused {
             field.extend(self.input.spans(theme));
         } else {
-            field.push(Span::raw(self.input.value().escape_debug().to_string()));
+            field.push(Span::raw(crate::components::display_text(
+                self.input.value(),
+            )));
         }
         let mut lines = vec![Line::from(field)];
         if self.input_focused {
@@ -362,7 +371,10 @@ impl Welcome {
                             .file_name()
                             .and_then(|name| name.to_str())
                             .unwrap_or(path);
-                        Span::styled(format!("{}/", name.escape_debug()), theme.folder)
+                        Span::styled(
+                            format!("{}/", crate::components::display_text(name)),
+                            theme.folder,
+                        )
                     })
                     .into_iter()
                     .map(|mut row| {

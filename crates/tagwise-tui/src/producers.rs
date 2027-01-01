@@ -850,6 +850,42 @@ impl Producers {
         None
     }
 
+    pub fn draw_inputs(
+        &self,
+        frame: &mut ratatui::Frame,
+        area: ratatui::layout::Rect,
+        theme: &crate::theme::Theme,
+    ) -> bool {
+        use ratatui::{
+            layout::{Constraint, Layout},
+            widgets::{Paragraph, Wrap},
+        };
+
+        if self.estimating.is_some() || self.creating.is_some() || self.loading() {
+            return false;
+        }
+        if let Some(config) = self.creation.as_ref().or(self.config.as_ref()) {
+            config.draw(frame, area, theme);
+        } else if let Some(input) = &self.template_name {
+            let message = Paragraph::new(
+                self.message
+                    .as_ref()
+                    .map_or_else(String::new, |message| message.escape_debug().to_string()),
+            )
+            .wrap(Wrap { trim: false });
+            let height = message
+                .line_count(area.width)
+                .min(usize::from(area.height.saturating_sub(1))) as u16;
+            let [notice, field] =
+                Layout::vertical([Constraint::Length(height), Constraint::Length(1)]).areas(area);
+            frame.render_widget(message, notice);
+            frame.render_widget(input.widget(Span::raw("Template name: "), theme), field);
+        } else {
+            return false;
+        }
+        true
+    }
+
     pub fn view(&self, height: u16, theme: &crate::theme::Theme) -> Text<'static> {
         if self.estimating.is_some() {
             return Text::from("Estimating AI run…");
