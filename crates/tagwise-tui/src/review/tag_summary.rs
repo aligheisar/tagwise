@@ -21,21 +21,31 @@ struct GroupKey {
 
 impl GroupKey {
     fn label(&self) -> String {
-        let value = self
-            .value
-            .as_ref()
-            .map_or_else(|| "(Missing)".into(), |value| format!("{value:?}"));
-        if self.album_artists.is_empty() {
-            value
-        } else {
-            let artists = self
-                .album_artists
-                .iter()
-                .map(|artist| artist.escape_debug().to_string())
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("{value}  ·  {artists}")
+        let mut label = self.value_label();
+        if let Some(artists) = self.artist_suffix() {
+            label.push_str(&artists);
         }
+        label
+    }
+
+    fn value_label(&self) -> String {
+        self.value.as_ref().map_or_else(
+            || "(Missing)".into(),
+            |value| value.escape_debug().to_string(),
+        )
+    }
+
+    fn artist_suffix(&self) -> Option<String> {
+        if self.album_artists.is_empty() {
+            return None;
+        }
+        let artists = self
+            .album_artists
+            .iter()
+            .map(|artist| artist.escape_debug().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(format!(" · {artists}"))
     }
 }
 
@@ -780,17 +790,24 @@ impl TagSummary {
         let height = usize::from(height);
         match &self.mode {
             Mode::Groups => {
-                lines.push(Line::styled(
-                    format!(
-                        "Field {}/{}  ·  {}  ·  {} groups  ·  {} selected",
-                        self.field + 1,
-                        self.fields.len(),
-                        self.sort.label(),
-                        self.groups.len(),
-                        self.selected.len()
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("Field {}/{}  ·  ", self.field + 1, self.fields.len()),
+                        theme.muted,
                     ),
-                    theme.muted,
-                ));
+                    theme.key_label(self.sort.label()),
+                    Span::styled("  ·  ", theme.muted),
+                    Span::styled(format!("{} groups", self.groups.len()), theme.folder),
+                    Span::styled("  ·  ", theme.muted),
+                    Span::styled(
+                        format!("{} selected", self.selected.len()),
+                        if self.selected.is_empty() {
+                            theme.muted
+                        } else {
+                            theme.success
+                        },
+                    ),
+                ]));
                 if self.groups.is_empty() {
                     lines.push(Line::raw("No indexed tracks in this library"));
                 }
@@ -799,29 +816,35 @@ impl TagSummary {
                     self.cursor,
                     height.saturating_sub(lines.len()),
                 ) {
-                    let row = theme.list_row(
-                        0,
-                        index == self.cursor,
-                        [Span::raw(format!(
-                            "{:>5}  {}",
-                            group.tracks.len(),
-                            group.key.label()
-                        ))],
-                    );
-                    lines.push(theme.mark_row(
-                        row,
-                        self.selected.contains(&group.key),
-                        index == self.cursor,
-                    ));
+                    let focused = index == self.cursor;
+                    let marked = self.selected.contains(&group.key);
+                    let mut content = vec![
+                        theme.key_label(format!("{:>5}  ", group.tracks.len())),
+                        if group.key.value.is_none() {
+                            Span::styled(group.key.value_label(), theme.warning)
+                        } else {
+                            Span::raw(group.key.value_label())
+                        },
+                    ];
+                    if let Some(artists) = group.key.artist_suffix() {
+                        content.push(Span::styled(artists, theme.muted));
+                    }
+                    if focused || marked {
+                        content
+                            .iter_mut()
+                            .for_each(|span| span.style = Default::default());
+                    }
+                    let row = theme.list_row(0, focused, content);
+                    lines.push(theme.mark_row(row, marked, focused));
                 }
             }
             Mode::Tracks(track_tree) => {
                 let group = &self.groups[track_tree.group];
-                lines.push(Line::raw(format!(
-                    "{}  ·  {} tracks",
-                    group.key.label(),
-                    group.tracks.len()
-                )));
+                lines.push(Line::from(vec![
+                    Span::styled(group.key.label(), theme.folder),
+                    Span::styled("  ·  ", theme.muted),
+                    theme.key_label(format!("{} tracks", group.tracks.len())),
+                ]));
                 for (index, (depth, row)) in self.viewport.visible(
                     &track_tree.rows,
                     track_tree.cursor,
@@ -944,8 +967,14 @@ impl TagSummary {
                         self.tracks[change.track].path.escape_debug().to_string(),
                         theme.heading,
                     ),
-                    Line::raw(format!("Before  {}", display_tag_values(&change.before))),
-                    Line::raw(format!("After   {}", display_tag_values(&change.after))),
+                    Line::from(vec![
+                        Span::styled("Before  ", theme.warning),
+                        Span::raw(display_tag_values(&change.before)),
+                    ]),
+                    Line::from(vec![
+                        Span::styled("After   ", theme.success),
+                        Span::raw(display_tag_values(&change.after)),
+                    ]),
                 ];
                 if let Some(destination) = &change.destination {
                     lines.push(Line::raw(format!(
