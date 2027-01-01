@@ -32,6 +32,41 @@ artist and album artist values into separate values. Combine Artist Tags
 joins multiple values into a comma-separated value. Splitting a combined
 tag can also split values that originally contained a comma.
 
+Add **Look Up Tags Online** from the producer picker to prepare catalog-based
+edits for the current library. Run the step with `X` and inspect the proposed
+changes in Review. It fills missing tags by default. Enable
+`replace_existing` to also propose corrections to existing values.
+
+The default source order is MusicBrainz, iTunes, then Deezer. To change it,
+open the step configuration and edit `sources`. Use Space to include or
+exclude a catalog, uppercase `K` to move it earlier or `J` to move it later,
+and Enter to confirm. Enabled catalogs appear in lookup order, with disabled
+catalogs at the bottom.
+
+MusicBrainz searches by ISRC when available, or by title and artist. iTunes
+and Deezer search by title and artist. Fallbacks require a unique exact
+title and artist match and check the album when it is present. An ISRC can
+identify a recording in MusicBrainz even when its title or artist is missing
+or incorrect. Tagwise checks eligible catalogs concurrently at startup and
+skips those that fail the startup check. Each catalog can have up to three
+requests in flight. MusicBrainz and Deezer start at most one request per
+second. iTunes spaces request starts by a random three to four seconds and
+keeps a rolling budget of 20 searches per minute. If iTunes throttles a
+request, Tagwise pauses its iTunes queue and retries once. Tagwise shows the
+wait and resumes automatically when the next search slot opens. Individual timeouts
+let the affected track try the next source and the catalog continue its queue. An HTTP 404 counts as a lookup miss
+and does not stop the catalog. Review reports separate counts for tracks
+with insufficient identifying tags, tracks with no clear match, and tracks
+with no usable catalog response.
+
+When at least three tracks share an album and album artist, iTunes can use one
+track search to identify the edition and fetch its track list for the group.
+Tracks without a confident album match still get individual searches.
+Successful catalog responses are cached locally for up to seven days so later
+runs can reuse them without spending another request. Enable
+`force_refresh` to bypass saved results for a run and refresh the cache.
+The `replace_existing` setting still controls which tags may change.
+
 ## Library picker
 
 Tagwise remembers the selected library across launches. Number keys
@@ -98,7 +133,10 @@ In producer configuration, use `Enter` or `Space` to edit a field and
 or unset it if it has no default. Press `Esc` to cancel the current text or choice
 edit, or close configuration and keep the confirmed values.
 
-In Producers, press `x` to run the steps in order. Each step sees the tags
+In Producers, press `x` to run the steps in order. The progress bar at the
+bottom of Operation review tracks the run. Press `F9`
+to stop and save the proposals gathered so far for review, or `F4` in Review
+to cancel the run. Each step sees the tags
 and paths projected by the preceding steps. Use `X` to run the highlighted
 step, including producers that propose
 directory changes. **Set Album Artist** takes the first artist using its

@@ -1,3 +1,5 @@
+pub mod catalog;
+
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
@@ -22,12 +24,17 @@ pub enum Builtin {
     RemoveRemixTag,
     Renamer,
     OrganizeByArtist,
+    OnlineTags,
 }
 
 impl Producer for Builtin {
     fn metadata(&self) -> ProducerMetadata {
         use Builtin::*;
+        if matches!(self, OnlineTags) {
+            return catalog::metadata();
+        }
         let (name, title, description, tags) = match self {
+            OnlineTags => unreachable!(),
             SplitArtistTags => (
                 "split-artist-tags",
                 "Split Artist Tags",
@@ -111,6 +118,7 @@ impl Producer for Builtin {
             vec![]
         };
         let (uses, changes): (&[_], &[_]) = match self {
+            OnlineTags => unreachable!(),
             SplitArtistTags => (
                 &[
                     "artist tag",
@@ -189,6 +197,10 @@ impl Producer for Builtin {
             .metadata()
             .resolve_arguments(arguments)
             .map_err(|e| e.to_string())?;
+        if matches!(self, Self::OnlineTags) {
+            return catalog::run(library, &arguments, None, || false, || false, |_| {})
+                .map_err(|error| error.to_string());
+        }
         if matches!(self, Self::OrganizeByArtist) {
             let skip_single_track_albums = !matches!(
                 arguments.get(SKIP_SINGLE_TRACK_ALBUMS),

@@ -221,7 +221,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) -> u16 {
             .map(|_| "F6 Cancel scan"),
         background_review.map(|screen| {
             if screen.running() {
-                "5 Generating proposals…"
+                "5 Generating proposals…  ·  F9 Stop & review"
             } else {
                 "5 Proposal run finished"
             }
@@ -425,7 +425,22 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) -> u16 {
         }
     }
 
-    let progress = history.and_then(History::progress_ratio);
+    let progress = if section == "Review" {
+        review.and_then(|screen| {
+            screen.generation_ratio().map(|ratio| {
+                let label = format!(
+                    "{} · {}%",
+                    screen.generation_label(),
+                    (100.0 * ratio) as usize
+                );
+                (ratio, Some(label))
+            })
+        })
+    } else {
+        history
+            .and_then(History::progress_ratio)
+            .map(|ratio| (ratio, None))
+    };
     let block = theme.panel(if settings.is_some() {
         " Preferences "
     } else if history.is_some() {
@@ -572,8 +587,14 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) -> u16 {
     if let Some(search) = search {
         frame.render_widget(Paragraph::new(search.line(theme)), prompt);
     }
-    if let Some(ratio) = progress.filter(|_| meter.height > 0) {
-        frame.render_widget(components::progress_meter(ratio, theme), meter);
+    if let Some((ratio, label)) = progress.filter(|_| meter.height > 0) {
+        let gauge = components::progress_meter(ratio, theme);
+        let gauge = if let Some(label) = label {
+            gauge.label(label)
+        } else {
+            gauge
+        };
+        frame.render_widget(gauge, meter);
     }
 
     if inspector_visible || compact_details.height > 0 {

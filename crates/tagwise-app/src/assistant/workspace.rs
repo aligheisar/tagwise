@@ -506,8 +506,15 @@ impl Workspace<'_> {
                         .context("Producer catalog is unavailable")?,
                     steps,
                     InitialReview::Pending,
-                    &self.cancel,
-                    progress,
+                    &crate::ProposalControl::from(self.cancel.clone()),
+                    |event| match event {
+                        crate::ProposalProgress::Message(message) => progress(message),
+                        crate::ProposalProgress::TracksChecked { completed, total } => {
+                            progress(format!("Checked {completed} of {total} tracks"))
+                        }
+                        crate::ProposalProgress::StepCompleted | crate::ProposalProgress::Saved => {
+                        }
+                    },
                 )?;
                 Ok(Some((library, batch, count)))
             }

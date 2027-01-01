@@ -13,8 +13,8 @@ use tagwise_plugin_protocol::LibrarySnapshot;
 use tagwise_producer_manager::{ProducerRun, Registry, estimate_folder_requests};
 
 use crate::{
-    AI_INSTRUCTIONS_ID, App, Cancel, InitialReview, PluginDiagnostic, ProducerMetadata,
-    ProducerStep, ProposalSummary, Template, TemplateStep, logging::timed, new_id, timestamp,
+    AI_INSTRUCTIONS_ID, App, InitialReview, PluginDiagnostic, ProducerMetadata, ProducerStep,
+    ProposalSummary, Template, TemplateStep, logging::timed, new_id, timestamp,
 };
 
 pub type OrderedProducers = (ProducerCatalog, Vec<String>);
@@ -286,16 +286,17 @@ impl App {
         catalog: Arc<ProducerCatalog>,
         steps: Vec<ProducerStep>,
         initial_review: InitialReview,
-        cancel: Cancel,
-        progress: impl Fn(String) + Send + 'static,
+        control: impl Into<crate::ProposalControl>,
+        progress: impl Fn(crate::ProposalProgress) + Send + 'static,
     ) -> std::io::Result<JoinHandle<Result<String>>> {
+        let control = control.into();
         self.start_mutable_background("tagwise-proposals", move |mut app| {
             let (batch, _) = app.generate_proposals(
                 &library,
                 &catalog.0,
                 steps,
                 initial_review,
-                &cancel,
+                &control,
                 progress,
             )?;
             Ok(batch)
@@ -308,8 +309,8 @@ impl App {
         registry: &Registry,
         steps: Vec<ProducerStep>,
         initial_review: InitialReview,
-        cancel: &Cancel,
-        progress: impl Fn(String),
+        control: &crate::ProposalControl,
+        progress: impl Fn(crate::ProposalProgress),
     ) -> Result<(String, usize)> {
         timed("generate operations", || {
             let batch = new_id(&self.conn)?;
@@ -320,14 +321,33 @@ impl App {
                     &steps,
                     library,
                     &batch,
-                    cancel,
+                    control,
                     &progress,
                 )
             })?;
-            ensure!(!cancel.cancelled(), "Proposal generation cancelled");
+            ensure!(!control.cancelled(), "Proposal generation cancelled");
             let count = run.batch.operations.len();
-            progress(format!("Saving {count} proposals for review"));
-            let producer_ids: Vec<_> = steps.iter().map(|step| step.producer_id.as_str()).collect();
+            if control.finishing() {
+                ensure!(count > 0, "Stopped before any proposals were ready");
+                run.diagnostics.push(tagwise_plugin_protocol::Diagnostic {
+                    severity: tagwise_plugin_protocol::Severity::Info,
+                    message: "Generation stopped early. This batch contains the proposals gathered so far.".into(),
+                    placement: None,
+                });
+            }
+            progress(crate::ProposalProgress::Message(format!(
+                "Saving {count} proposals for review"
+            )));
+            let completed_steps = if control.finishing() {
+                run.summaries.len()
+            } else {
+                steps.len()
+            };
+            let producer_ids: Vec<_> = steps
+                .iter()
+                .take(completed_steps)
+                .map(|step| step.producer_id.as_str())
+                .collect();
             save_run(
                 &mut self.conn,
                 &mut run,
@@ -344,6 +364,7 @@ impl App {
                     .insert(step.producer_id, summary.clone());
                 history.by_step.insert(step.instance_id, summary);
             }
+            progress(crate::ProposalProgress::Saved);
             Ok((batch, count))
         })
     }
