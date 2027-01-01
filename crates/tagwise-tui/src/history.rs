@@ -90,8 +90,11 @@ impl History {
             tag_edit_batches,
             rollback_sources,
             outcomes,
-            warning: message,
+            warning,
         } = app.history(&library);
+        if let Some(warning) = warning {
+            crate::notifications::error(warning);
+        }
         let rows = batch_rows(&batches, &rollback_sources, layout);
         Self {
             library,
@@ -116,7 +119,7 @@ impl History {
             worker: None,
             show_source_after_rollback: false,
             progress: None,
-            message,
+            message: None,
         }
     }
 
@@ -201,18 +204,24 @@ impl History {
                     } else {
                         format!("Rollback: {:?}", batch.status)
                     };
-                    (refreshed.batch_position(&batch.id), status)
+                    if reverted < batch.operations.len() {
+                        crate::notifications::error(&status);
+                        (refreshed.batch_position(&batch.id), String::new())
+                    } else {
+                        (refreshed.batch_position(&batch.id), status)
+                    }
                 }
                 Ok(Err(error)) => {
                     return_to_source = true;
-                    (None, format!("Undo failed · {error}"))
+                    crate::notifications::error(format!("Undo failed: {error:#}"));
+                    (None, String::new())
                 }
                 Err(_) => {
                     return_to_source = true;
-                    (
-                        None,
-                        "Undo stopped unexpectedly. Check recorded history.".into(),
-                    )
+                    crate::notifications::error(
+                        "Undo stopped unexpectedly. Check recorded history.",
+                    );
+                    (None, String::new())
                 }
             };
             if let Some(index) = if return_to_source {
@@ -238,7 +247,9 @@ impl History {
                     .cursor
                     .min(refreshed.detail_rows.len().saturating_sub(1));
             }
-            refreshed.message.get_or_insert(status);
+            if !status.is_empty() {
+                refreshed.message.get_or_insert(status);
+            }
             *self = refreshed;
         }
     }
@@ -263,7 +274,7 @@ impl History {
                 self.detail = Some(detail);
                 self.scroll = 0;
             }
-            Err(error) => self.message = Some(error.to_string()),
+            Err(error) => crate::notifications::error(error),
         }
     }
 
@@ -317,7 +328,7 @@ impl History {
         match crate::review::Review::open_archived(app, self.library.clone(), id) {
             Ok(review) => Some(review),
             Err(error) => {
-                self.message = Some(error.to_string());
+                crate::notifications::error(error);
                 None
             }
         }
@@ -435,7 +446,7 @@ impl History {
                         });
                         self.message = None;
                     } else {
-                        self.message = Some("No eligible applied operations to undo".into());
+                        crate::notifications::error("No eligible applied operations to undo");
                     }
                 }
             }
@@ -504,7 +515,7 @@ impl History {
                 self.show_source_after_rollback = show_source;
                 self.progress = (confirmation.total > 1).then_some(progress);
             }
-            Err(error) => self.message = Some(error.to_string()),
+            Err(error) => crate::notifications::error(error),
         }
     }
 

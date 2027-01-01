@@ -169,8 +169,8 @@ impl Panel {
             turn: None,
         };
         if let Err(error) = self.key(key, app, String::new(), &mut version, None) {
-            self.status = format!("{error:#}");
-            self.failed = true;
+            self.status.clear();
+            crate::notifications::error(format!("{error:#}"));
         }
     }
 
@@ -186,9 +186,15 @@ impl Panel {
     }
 
     pub fn load(&mut self, app: &App, batch: &str, version: Version) {
-        self.transcript = app
-            .conversation(batch, version.turn, 24)
-            .unwrap_or_default();
+        self.transcript = match app.conversation(batch, version.turn, 24) {
+            Ok(transcript) => transcript,
+            Err(error) => {
+                crate::notifications::error(format!(
+                    "Could not load assistant conversation: {error:#}"
+                ));
+                Vec::new()
+            }
+        };
         if self.batch != batch
             || self.attention_turn != version.turn
             || !self
@@ -500,8 +506,8 @@ impl Panel {
             }
             _ => {
                 self.command_help = true;
-                self.failed = true;
-                self.status = "Unknown chat command".into();
+                self.status.clear();
+                crate::notifications::error("Unknown chat command");
                 self.scroll.set(0);
             }
         }
@@ -547,7 +553,10 @@ impl Panel {
                             self.status.clear();
                             self.sync_question();
                         }
-                        Err(error) => self.status = format!("{error:#}"),
+                        Err(error) => {
+                            self.status.clear();
+                            crate::notifications::error(format!("{error:#}"));
+                        }
                     }
                     return true;
                 }
@@ -587,7 +596,10 @@ impl Panel {
                             outcome.version.revision, outcome.changes
                         ),
                         Ok(_) => String::new(),
-                        Err(error) => format!("{error:#}"),
+                        Err(error) => {
+                            crate::notifications::error(format!("{error:#}"));
+                            String::new()
+                        }
                     };
                     if let Some((id, reason)) = self.attention.get(self.attention_index)
                         && self.focus_proposal.as_ref() == Some(id)
@@ -606,7 +618,8 @@ impl Panel {
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.turn = None;
                     self.failed = true;
-                    self.status = "Assistant worker stopped".into();
+                    self.status.clear();
+                    crate::notifications::error("Assistant worker stopped");
                     return true;
                 }
                 Err(mpsc::TryRecvError::Empty) => return false,

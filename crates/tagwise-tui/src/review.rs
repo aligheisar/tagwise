@@ -232,12 +232,9 @@ impl Review {
     }
 
     fn open_failed(&mut self, message: String) {
+        crate::notifications::error(message);
         if std::mem::take(&mut self.opening_tag_summary) {
-            let mut summary = tag_summary::TagSummary::new(self);
-            summary.set_message(Some(message));
-            self.tag_summary = Some(summary);
-        } else {
-            self.message = Some(message);
+            self.tag_summary = Some(tag_summary::TagSummary::new(self));
         }
     }
 
@@ -245,11 +242,9 @@ impl Review {
         let mut screen = Self::new(library);
         screen.initial_review = initial_review;
         if let Err(error) = screen.load_library(app) {
-            screen.message = Some(error.to_string());
+            crate::notifications::error(error);
         }
-        let mut summary = tag_summary::TagSummary::new(&screen);
-        summary.set_message(screen.message.take());
-        screen.tag_summary = Some(summary);
+        screen.tag_summary = Some(tag_summary::TagSummary::new(&screen));
         screen
     }
 
@@ -339,7 +334,7 @@ impl Review {
         );
         match spawn {
             Ok(worker) => screen.generation = Some(worker),
-            Err(error) => screen.message = Some(error.to_string()),
+            Err(error) => crate::notifications::error(error),
         }
         screen
     }
@@ -488,8 +483,8 @@ impl Review {
                     loaded.initial_review = self.initial_review;
                     *self = *loaded;
                 }
-                Ok(Err(error)) => self.message = Some(error.to_string()),
-                Err(_) => self.message = Some("Review loading stopped unexpectedly".into()),
+                Ok(Err(error)) => crate::notifications::error(error),
+                Err(_) => crate::notifications::error("Review loading stopped unexpectedly"),
             }
         }
         if !self.running() {
@@ -518,14 +513,14 @@ impl Review {
                         Ok(screen)
                     }) {
                         Ok(worker) => self.generated_review = Some(worker),
-                        Err(error) => self.message = Some(error.to_string()),
+                        Err(error) => crate::notifications::error(error),
                     }
                 }
                 Ok(Err(error)) => {
                     tracing::warn!(library = %self.library, %error, "proposal generation failed");
-                    self.message = Some(error.to_string());
+                    crate::notifications::error(error);
                 }
-                Err(_) => self.message = Some("Producer stopped unexpectedly".into()),
+                Err(_) => crate::notifications::error("Producer stopped unexpectedly"),
             }
         }
     }
@@ -556,7 +551,7 @@ impl Review {
         self.rebuild_rows();
         self.cursor = 0;
         self.details_scroll.set(0);
-        self.message = result.err().map(|error| error.to_string());
+        crate::notifications::report(result);
     }
 
     fn load_library(&mut self, app: &App) -> Result<()> {
@@ -589,8 +584,8 @@ impl Review {
 
     pub fn batch_to_apply(&mut self) -> Option<OperationBatch> {
         if self.historical || self.assistant.running() {
-            self.message = Some(
-                "Return to current review and finish the assistant turn before applying".into(),
+            crate::notifications::error(
+                "Return to current review and finish the assistant turn before applying",
             );
             return None;
         }
@@ -599,7 +594,7 @@ impl Review {
             .as_ref()
             .filter(|batch| has_accepted_operations(batch));
         if batch.is_none() {
-            self.message = Some("Accept at least one operation before applying".into());
+            crate::notifications::error("Accept at least one operation before applying");
         }
         batch.cloned()
     }
@@ -720,7 +715,7 @@ impl Review {
         }
         if key == KeyCode::Char('T') && !self.historical && !self.editing() {
             if self.assistant.running() {
-                self.message = Some("Finish the assistant turn before opening Tag Summary".into());
+                crate::notifications::error("Finish the assistant turn before opening Tag Summary");
             } else {
                 self.details_scroll.set(0);
                 self.tag_summary = Some(tag_summary::TagSummary::new(self));
@@ -728,10 +723,7 @@ impl Review {
             return;
         }
         if self.revision_menu.is_some() || (key == KeyCode::F(2) && !self.editing()) {
-            self.message = self
-                .revision_key(key, app)
-                .err()
-                .map(|error| error.to_string());
+            crate::notifications::report(self.revision_key(key, app));
             return;
         }
         if self.historical && !self.archived && key == KeyCode::F(3) {
@@ -757,10 +749,7 @@ impl Review {
         if !self.typing()
             && let Some(direction) = Direction::from_key(key)
         {
-            self.message = self
-                .restore_review(app, direction)
-                .err()
-                .map(|error| error.to_string());
+            crate::notifications::report(self.restore_review(app, direction));
             return;
         }
         if let Some(mut editor) = self.metadata_editor.take() {
@@ -818,7 +807,7 @@ impl Review {
                 }
                 Err(error) => {
                     self.metadata_editor = previous.or(Some(editor));
-                    self.message = Some(error.to_string());
+                    crate::notifications::error(error);
                 }
             }
             return;
@@ -833,10 +822,7 @@ impl Review {
                     KeyCode::Enter => self.edit_file_row(&rows, cursor, key),
                     KeyCode::Char('+' | 'f') => self.edit_file_row(&rows, cursor, key),
                     KeyCode::Delete => {
-                        self.message = self
-                            .remove_manual_row(app, &rows, cursor)
-                            .err()
-                            .map(|error| error.to_string());
+                        crate::notifications::report(self.remove_manual_row(app, &rows, cursor));
                     }
                     KeyCode::Char('n') => {
                         if let Some(row) = rows.get(cursor) {
@@ -918,7 +904,7 @@ impl Review {
                     self.advance_after_review(key);
                     self.refresh_rows();
                 }
-                self.message = result.err().map(|error| error.to_string());
+                crate::notifications::report(result);
             }
             _ => {}
         }
@@ -987,16 +973,15 @@ impl Review {
                     .with_target(&op.target)
                     .restrict_fields(op.producer_id == MANUAL_REVIEW_PRODUCER)
             });
-        self.message = self
-            .metadata_editor
-            .is_none()
-            .then(|| "Artwork changes are no longer supported".into());
+        if self.metadata_editor.is_none() {
+            crate::notifications::error("Artwork changes are no longer supported");
+        }
     }
 
     fn open_manual_editor(&mut self, index: usize) -> bool {
         let op = &self.batch.as_ref().unwrap().operations[index];
         if op.file_id.is_none() {
-            self.message = Some("Manual fields require an indexed file".into());
+            crate::notifications::error("Manual fields require an indexed file");
             return false;
         }
         let mut editor = crate::metadata_editor::MetadataEditor::new(&OperationKind::UpdateTags {
@@ -1783,11 +1768,13 @@ impl Review {
         if self.assistant.focused || self.assistant.question_open() {
             if let (Some(batch), Some(mut version)) = (&self.batch, self.version) {
                 let focus = self.selected().map(|op| op.id.clone());
-                self.message = self
-                    .assistant
-                    .key(key, app, batch.id.clone(), &mut version, focus)
-                    .err()
-                    .map(|error| error.to_string());
+                crate::notifications::report(self.assistant.key(
+                    key,
+                    app,
+                    batch.id.clone(),
+                    &mut version,
+                    focus,
+                ));
                 self.version = Some(version);
                 self.focus_assistant_proposal();
             }

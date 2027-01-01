@@ -24,6 +24,19 @@ fn run_terminal(key: &[u8], data: &std::path::Path, folder: Option<&std::path::P
     run_terminal_steps(data, folder, &[("\x1b[?25l", key)])
 }
 
+#[test]
+fn invalid_startup_folder_draws_an_error_notification() {
+    let data = tempfile::tempdir().unwrap();
+    let folder = data.path().join("missing-library");
+    let output = run_terminal_steps(
+        data.path(),
+        Some(&folder),
+        &[("missing-library", b"\x1b[24~\x1b[Zq")],
+    );
+    let output = String::from_utf8_lossy(&output);
+    assert!(output.contains("Error · F12 Dismiss"));
+}
+
 fn run_from_overview(
     data: &std::path::Path,
     folder: &std::path::Path,

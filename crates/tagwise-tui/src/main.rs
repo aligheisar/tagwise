@@ -7,6 +7,7 @@ mod history;
 mod list;
 mod logging;
 mod metadata_editor;
+mod notifications;
 mod overview;
 mod producer_config;
 mod producers;
@@ -69,12 +70,12 @@ fn run() -> Result<()> {
         ),
     };
     let mut welcome = welcome::Welcome::new(&mut app, folder)?;
-    let (mut preferences, mut settings_warning) = match settings::Preferences::load(&app) {
-        Ok(preferences) => (preferences, None),
-        Err(error) => (
-            settings::Preferences::default(),
-            Some(format!("Could not load preferences: {error}")),
-        ),
+    let mut preferences = match settings::Preferences::load(&app) {
+        Ok(preferences) => preferences,
+        Err(error) => {
+            notifications::error(format!("Could not load preferences: {error}"));
+            settings::Preferences::default()
+        }
     };
     enable_raw_mode()?;
     let result = (|| -> Result<_> {
@@ -106,8 +107,17 @@ fn run() -> Result<()> {
         let mut workspace_chat = assistant::Panel::default();
         let folder_check_interval = Duration::from_secs(2);
         let mut next_folder_check = Instant::now() + folder_check_interval;
+        let mut notifications = notifications::Notifications::default();
         loop {
-            if workspace_chat.poll() && welcome.sync_libraries(&mut app)? {
+            let libraries_changed = workspace_chat.poll()
+                && match welcome.sync_libraries(&mut app) {
+                    Ok(changed) => changed,
+                    Err(error) => {
+                        notifications::error(format!("Could not refresh libraries: {error}"));
+                        false
+                    }
+                };
+            if libraries_changed {
                 workspace_chat.sync_workspace_library(
                     welcome.active_library().map(|library| library.id.clone()),
                 );
@@ -134,6 +144,14 @@ fn run() -> Result<()> {
                 let result = worker
                     .join()
                     .unwrap_or_else(|_| Err(anyhow::anyhow!("Repair worker stopped unexpectedly")));
+                match &result {
+                    Ok(report) if report.failed_count() > 0 => notifications::error(format!(
+                        "Batch repair failed for {} files. See Triage for details.",
+                        report.failed_count()
+                    )),
+                    Err(error) => notifications::error(format!("Batch repair failed: {error:#}")),
+                    _ => {}
+                }
                 if let Some(screen) = &mut overview
                     && screen.report_triage_batch(result)
                     && let Some(library) = welcome.active_library()
@@ -188,7 +206,10 @@ fn run() -> Result<()> {
             }
             if let Some(worker) = &mut index_load {
                 worker.update();
-                if !worker.running() && worker.succeeded() {
+                if let Some(error) = worker.error() {
+                    notifications::error(format!("Could not load library index: {error}"));
+                    index_load = None;
+                } else if !worker.running() && worker.succeeded() {
                     overview = worker.take_index().map(overview::Overview::from_index);
                     index_load = None;
                 }
@@ -206,7 +227,17 @@ fn run() -> Result<()> {
                 {
                     overview = Some(overview::Overview::from_index(preview));
                 }
-                if was_running && worker.succeeded() {
+                if let Some(error) = worker.error() {
+                    notifications::error(format!("Scan failed: {error}"));
+                    scan = None;
+                } else if was_running && worker.succeeded() {
+                    if let Some((_, _, _, failed)) = worker.progress().summary
+                        && failed > 0
+                    {
+                        notifications::error(format!(
+                            "Scan could not index {failed} files. See Triage for details."
+                        ));
+                    }
                     let index = worker.take_index();
                     if show_index {
                         if let Some(mut loaded) = index.map(overview::Overview::from_index) {
@@ -263,7 +294,11 @@ fn run() -> Result<()> {
             let searchable = workspace.searchable();
             workspace.last_find = last_find.as_ref().filter(|_| searchable);
             let mut navigation_height = 0;
-            terminal.draw(|frame| navigation_height = workspace::draw(frame, workspace))?;
+            notifications.update(Instant::now());
+            terminal.draw(|frame| {
+                navigation_height = workspace::draw(frame, workspace);
+                notifications.draw(frame, &theme);
+            })?;
             let working = workspace_chat.running()
                 || review
                     .as_ref()
@@ -330,6 +365,12 @@ fn run() -> Result<()> {
                 }
                 _ => continue,
             };
+            if key.kind == KeyEventKind::Press
+                && key.code == KeyCode::F(12)
+                && notifications.dismiss()
+            {
+                continue;
+            }
             if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
                 continue;
             }
@@ -529,6 +570,9 @@ fn run() -> Result<()> {
                                 match batch {
                                     Ok(worker) => triage_batch = Some(worker),
                                     Err(error) => {
+                                        notifications::error(format!(
+                                            "Could not start batch repair: {error}"
+                                        ));
                                         screen.report_triage_batch(Err(error.into()));
                                     }
                                 }
@@ -876,10 +920,7 @@ fn run() -> Result<()> {
                     }
                 }
             } else if key.code == KeyCode::Char(',') && can_navigate {
-                settings = Some(settings::Settings::new(
-                    preferences,
-                    settings_warning.take(),
-                ));
+                settings = Some(settings::Settings::new(preferences));
             } else if let Some(screen) = &mut history {
                 if key.code == KeyCode::Char(' ') && key.kind != KeyEventKind::Press {
                     continue;
@@ -1032,10 +1073,10 @@ fn run() -> Result<()> {
                                         ));
                                     }
                                     Ok(None) => {}
-                                    Err(error) => screen.show_message(&error.to_string()),
+                                    Err(error) => notifications::error(error),
                                 }
                             } else {
-                                screen.show_message("Open a library before generating proposals");
+                                notifications::error("Open a library before generating proposals");
                             }
                         }
                         KeyCode::Char('a') => screen.begin_picker(false),

@@ -18,14 +18,6 @@ pub fn view(scan: &Scan, theme: &crate::theme::Theme) -> Text<'static> {
     if scan.cancelled() {
         return progress("Scan cancelled", Status::Muted, [], theme);
     }
-    if let Some(error) = scan.error() {
-        return progress(
-            "Scan failed",
-            Status::Error,
-            [error.escape_debug().to_string()],
-            theme,
-        );
-    }
     if scan.running() && scan.cancellation_requested() {
         return progress("Cancelling scan…", Status::Working, [], theme);
     }

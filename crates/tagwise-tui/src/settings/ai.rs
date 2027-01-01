@@ -85,7 +85,7 @@ pub(super) struct AiSettings {
     model_search: Option<TextInput>,
     open_picker: bool,
     discovery: Option<ModelDiscovery>,
-    message: Option<(String, bool)>,
+    message: Option<String>,
 }
 
 impl Drop for AiSettings {
@@ -170,10 +170,7 @@ impl AiSettings {
             Ok(Ok((version, mut models))) => {
                 models.sort_by(|a, b| a.name.cmp(&b.name));
                 models.dedup_by(|a, b| a.name == b.name);
-                self.message = Some((
-                    format!("{version} · {} available models", models.len()),
-                    false,
-                ));
+                self.message = Some(format!("{version} · {} available models", models.len()));
                 self.models = Some(models);
                 if open_picker {
                     self.show_picker();
@@ -190,7 +187,7 @@ impl AiSettings {
             return Ok(());
         }
         self.discovery = Some(ModelDiscovery::start(&self.config)?);
-        self.message = Some(("Checking connection…".into(), false));
+        self.message = Some("Checking connection…".into());
         Ok(())
     }
 
@@ -212,7 +209,8 @@ impl AiSettings {
     }
 
     fn error(&mut self, error: impl std::fmt::Display) {
-        self.message = Some((error.to_string(), true));
+        self.message = None;
+        crate::notifications::error(error);
     }
 
     pub(super) fn close_requested(&self, key: KeyCode) -> bool {
@@ -339,10 +337,8 @@ impl AiSettings {
                 }
                 Row::ApiKey => {
                     self.input = Some(TextInput::new(String::new(), InputKind::Text));
-                    self.message = Some((
-                        "Enter a new key, or save an empty field to clear it".into(),
-                        false,
-                    ));
+                    self.message =
+                        Some("Enter a new key, or save an empty field to clear it".into());
                 }
                 Row::Enabled => {
                     let mut next = self.config.clone();
@@ -452,10 +448,10 @@ impl AiSettings {
                 },
             ));
         }
-        if let Some((message, error)) = &self.message {
+        if let Some(message) = &self.message {
             lines.push(Line::styled(
                 message.escape_debug().to_string(),
-                if *error { theme.warning } else { theme.muted },
+                theme.muted,
             ));
         }
         Text::from(lines)

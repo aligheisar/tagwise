@@ -29,6 +29,12 @@ pub struct BatchReport {
     details: Vec<String>,
 }
 
+impl BatchReport {
+    pub fn failed_count(&self) -> usize {
+        self.details.len() - self.repaired.len()
+    }
+}
+
 pub type BatchWorker = std::thread::JoinHandle<anyhow::Result<BatchReport>>;
 
 pub struct TriageFailure {
@@ -161,15 +167,15 @@ impl TriageState {
                 self.message = Some(format!(
                     "Batch repair: {} repaired · {} failed · See details for results",
                     report.repaired.len(),
-                    report.details.len() - report.repaired.len(),
+                    report.failed_count(),
                 ));
                 self.batch_details = report.details;
                 self.remove_repaired(|path| report.repaired.contains(path));
                 !report.repaired.is_empty()
             }
-            Err(error) => {
+            Err(_) => {
                 self.progress = None;
-                self.message = Some(format!("Batch repair failed: {error:#}"));
+                self.message = None;
                 false
             }
         }
@@ -195,22 +201,6 @@ impl TriageState {
         } else if let Some(file) = &mut self.file {
             *file = (*file).min(group.files.len() - 1);
         }
-    }
-
-    fn report_repair(&mut self, result: anyhow::Result<std::path::PathBuf>) -> bool {
-        let (message, success) = match result {
-            Ok(backup) => (
-                format!("Repaired. Original backup: {}", backup.display()),
-                true,
-            ),
-            Err(error) => (format!("Repair failed: {error:#}"), false),
-        };
-        if success && let Some(file) = self.selected() {
-            let path = file.path.clone();
-            self.remove_repaired(|candidate| candidate == path);
-        }
-        self.message = Some(message);
-        success
     }
 
     pub fn refresh(&self, files: &[(IndexedFile, usize)]) -> Self {
@@ -239,10 +229,21 @@ impl TriageState {
         self.file.take().is_some()
     }
 
-    pub fn confirm_repair(&mut self, app: &App, library: &RegisteredLibrary) -> Option<bool> {
+    pub fn confirm_repair(
+        &mut self,
+        app: &App,
+        library: &RegisteredLibrary,
+    ) -> Option<anyhow::Result<()>> {
         let (path, error, repair) = self.repair_target()?;
         let result = app.repair_scan_failure(library, path, error, repair);
-        Some(self.report_repair(result))
+        self.message = None;
+        Some(result.map(|backup| {
+            if let Some(file) = self.selected() {
+                let path = file.path.clone();
+                self.remove_repaired(|candidate| candidate == path);
+            }
+            self.message = Some(format!("Repaired. Original backup: {}", backup.display()));
+        }))
     }
 
     pub fn groups(&self) -> &[TriageGroup] {

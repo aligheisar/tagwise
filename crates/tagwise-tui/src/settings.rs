@@ -117,18 +117,16 @@ pub struct Settings {
     current: Preferences,
     cursor: usize,
     undo: crate::undo::Undo<Preferences>,
-    message: Option<String>,
     ai: Option<ai::AiSettings>,
     ai_changed: bool,
 }
 
 impl Settings {
-    pub fn new(preferences: Preferences, message: Option<String>) -> Self {
+    pub fn new(preferences: Preferences) -> Self {
         Self {
             current: preferences,
             cursor: 0,
             undo: crate::undo::Undo::default(),
-            message,
             ai: None,
             ai_changed: false,
         }
@@ -179,9 +177,8 @@ impl Settings {
                 Ok(ai) => {
                     self.cursor = SETTINGS.len() - 1;
                     self.ai = Some(ai);
-                    self.message = None;
                 }
-                Err(error) => self.message = Some(error.to_string()),
+                Err(error) => crate::notifications::error(error),
             }
         }
         open
@@ -243,9 +240,10 @@ impl Settings {
                 }
                 self.current = next;
                 *preferences = next;
-                self.message = None;
             }
-            Err(error) => self.message = Some(format!("Could not update preferences: {error}")),
+            Err(error) => {
+                crate::notifications::error(format!("Could not update preferences: {error}"))
+            }
         }
     }
 
@@ -289,11 +287,6 @@ impl Settings {
                 theme.muted,
             ),
         ]);
-        lines.extend(
-            self.message
-                .iter()
-                .map(|message| Line::styled(message.escape_debug().to_string(), theme.warning)),
-        );
         Text::from(lines)
     }
 }
@@ -356,7 +349,7 @@ mod tests {
         let mut preferences = Preferences::load(&app).unwrap();
         assert_eq!(preferences.history_layout, HistoryLayout::Flat);
         assert_eq!(preferences.initial_review, InitialReview::Pending);
-        let mut screen = Settings::new(preferences, None);
+        let mut screen = Settings::new(preferences);
         screen.key(KeyCode::Down, &app, &mut preferences);
         screen.key(KeyCode::Right, &app, &mut preferences);
         assert_eq!(preferences.history_layout, HistoryLayout::Grouped);
@@ -371,7 +364,7 @@ mod tests {
         let app = crate::test_app(tagwise_database::open_in_memory().unwrap());
         let mut preferences = Preferences::load(&app).unwrap();
         assert_eq!(preferences.review_diff_layout, ReviewDiffLayout::Stacked);
-        let mut screen = Settings::new(preferences, None);
+        let mut screen = Settings::new(preferences);
         screen.key(KeyCode::Down, &app, &mut preferences);
         screen.key(KeyCode::Down, &app, &mut preferences);
         screen.key(KeyCode::Enter, &app, &mut preferences);
@@ -387,7 +380,7 @@ mod tests {
     fn default_batch_item_state_cycles_and_persists() {
         let app = crate::test_app(tagwise_database::open_in_memory().unwrap());
         let mut preferences = Preferences::load(&app).unwrap();
-        let mut screen = Settings::new(preferences, None);
+        let mut screen = Settings::new(preferences);
         screen.key(KeyCode::End, &app, &mut preferences);
         screen.key(KeyCode::Up, &app, &mut preferences);
 
@@ -409,7 +402,7 @@ mod tests {
         let mut preferences: Preferences =
             serde_json::from_str(r#"{"show_inspector":false}"#).unwrap();
         assert_eq!(preferences.theme, ThemeChoice::Classic);
-        let mut screen = Settings::new(preferences, None);
+        let mut screen = Settings::new(preferences);
         screen.key(KeyCode::End, &app, &mut preferences);
         screen.key(KeyCode::Up, &app, &mut preferences);
         screen.key(KeyCode::Up, &app, &mut preferences);
@@ -436,7 +429,7 @@ mod tests {
         let app = crate::test_app(tagwise_database::open_in_memory().unwrap());
         let mut preferences = Preferences::load(&app).unwrap();
         assert_eq!(preferences, Preferences::default());
-        let mut screen = Settings::new(preferences, None);
+        let mut screen = Settings::new(preferences);
         screen.key(KeyCode::Enter, &app, &mut preferences);
 
         assert!(!preferences.show_inspector);
