@@ -874,12 +874,26 @@ impl Producers {
             ));
             return Text::from(rows);
         }
-        if let Some(diagnostic) = self.catalog.diagnostics().first() {
-            lines.push(format!("{} unavailable", self.catalog.diagnostics().len()));
-            lines.extend(diagnostic.message.lines().take(4).map(str::to_owned));
-        }
         let mut lines: Vec<Line> = lines.into_iter().map(Line::raw).collect();
-        let count = usize::from(height).saturating_sub(lines.len());
+        let mut footer = Vec::new();
+        if let Some(diagnostic) = self.catalog.diagnostics().first() {
+            let mut summary = format!("{} unavailable", self.catalog.diagnostics().len());
+            if let Some(project) = diagnostic.path.file_name() {
+                summary.push_str(" · ");
+                summary.push_str(&project.to_string_lossy());
+            }
+            footer.push(crate::components::Status::Warning.line(summary, theme));
+            footer.extend(
+                diagnostic
+                    .message
+                    .lines()
+                    .take(3)
+                    .map(|line| Line::raw(line.to_owned())),
+            );
+        }
+        let available = usize::from(height).saturating_sub(lines.len());
+        footer.truncate(available.saturating_sub(1));
+        let count = available - footer.len();
         if let Some(cursor) = self.picker {
             if self.ids.is_empty() {
                 lines.push(crate::components::Status::Muted.line("No producers available", theme));
@@ -918,6 +932,10 @@ impl Producers {
                     theme,
                 ));
             }
+        }
+        if !footer.is_empty() {
+            lines.resize(usize::from(height) - footer.len(), Line::default());
+            lines.extend(footer);
         }
         Text::from(lines)
     }

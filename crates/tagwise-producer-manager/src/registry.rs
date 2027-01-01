@@ -1090,19 +1090,27 @@ pub(crate) fn checked(command: &mut Command, label: &str) -> Result<Output> {
         .output()
         .map_err(|error| anyhow!("could not start {label}: {error}"))?;
     if !output.status.success() {
-        let mut detail = String::from_utf8_lossy(&output.stderr).into_owned();
-        for message in cargo_messages(&output.stdout) {
-            if let Some(rendered) = message["message"]["rendered"].as_str() {
-                detail.push_str(rendered);
-            }
-        }
-        return Err(anyhow!(format!(
-            "{label} failed ({}): {}",
-            output.status,
-            detail.trim()
-        )));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = command_failure_detail(&output.stdout, &stderr);
+        return Err(anyhow!("{label} failed ({}):\n{detail}", output.status,));
     }
     Ok(output)
+}
+
+fn command_failure_detail(stdout: &[u8], stderr: &str) -> String {
+    let mut detail = String::new();
+    for message in cargo_messages(stdout) {
+        let diagnostic = &message["message"];
+        if message["reason"] == "compiler-message"
+            && diagnostic["level"] == "error"
+            && let Some(rendered) = diagnostic["rendered"].as_str()
+        {
+            detail.push_str(rendered.trim_end());
+            detail.push_str("\n\n");
+        }
+    }
+    detail.push_str(stderr.trim());
+    detail.trim_end().to_owned()
 }
 
 fn hash_field(hash: &mut Sha256, bytes: &[u8]) {
@@ -1113,6 +1121,15 @@ fn hash_field(hash: &mut Sha256, bytes: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compiler_error_precedes_cargo_build_progress() {
+        let stdout = br#"{"reason":"compiler-message","message":{"level":"warning","rendered":"warning: unused import"}}
+{"reason":"compiler-message","message":{"level":"error","rendered":"error[E0063]: missing field `impact`\n  --> src/main.rs:10:9\n"}}"#;
+        let detail = command_failure_detail(stdout, "Compiling example v0.1.0");
+        assert!(detail.starts_with("error[E0063]: missing field `impact`\n  --> src/main.rs:10:9"));
+        assert!(detail.ends_with("Compiling example v0.1.0"));
+    }
 
     #[test]
     fn fingerprint_tracks_toolchain_target_and_lockfile() {
