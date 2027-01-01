@@ -74,7 +74,7 @@ impl Config {
         {
             "↑↓ j/k Move  ·  Enter/Space Choose  ·  Esc Cancel edit"
         } else if self.choices.is_some() {
-            "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  Space Toggle  ·  Enter Confirm  ·  Esc Cancel edit"
+            "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  Space Toggle  ·  J/K Reorder selected  ·  Enter Confirm  ·  Esc Cancel edit"
         } else if self.editing() {
             "Enter Set value  ·  Ctrl+Backspace/Ctrl+W Delete word  ·  Delete Clear text  ·  Esc Cancel edit"
         } else {
@@ -395,7 +395,18 @@ pub fn display_value(value: &ArgumentValue) -> String {
         ArgumentValue::Number(value) => value.to_string(),
         ArgumentValue::Integer(value) => value.to_string(),
         ArgumentValue::String(value) => value.clone(),
-        ArgumentValue::MultiSelect(values) => format!("{values:?}"),
+        ArgumentValue::MultiSelect(values) if values.is_empty() => "(none)".into(),
+        ArgumentValue::MultiSelect(values) => values
+            .iter()
+            .map(|value| {
+                if value.trim().is_empty() {
+                    "(blank)"
+                } else {
+                    value.as_str()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" · "),
     }
 }
 
@@ -529,5 +540,80 @@ mod tests {
             config.value(&config.fields[0]),
             Some(&ArgumentValue::Integer(3))
         );
+    }
+    #[test]
+    fn multi_select_reorders_enabled_choices() {
+        let choices = ["MusicBrainz", "iTunes", "Deezer"]
+            .map(str::to_owned)
+            .to_vec();
+        let field = ProducerArgument {
+            name: "sources".into(),
+            description: String::new(),
+            required: false,
+            kind: ArgumentKind::MultiSelect {
+                choices: choices.clone(),
+            },
+            value: Some(ArgumentValue::MultiSelect(choices)),
+        };
+        let mut config = Config::new("test".into(), "Test".into(), vec![field], BTreeMap::new());
+        for key in [
+            KeyCode::Enter,
+            KeyCode::End,
+            KeyCode::Char('K'),
+            KeyCode::Char('K'),
+        ] {
+            config.key(key);
+        }
+        let theme = Theme::default();
+        let rows = |config: &Config| {
+            config
+                .view(10, &theme)
+                .lines
+                .into_iter()
+                .skip(1)
+                .map(|line| line.to_string().trim().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            rows(&config),
+            ["> [x] Deezer", "[x] MusicBrainz", "[x] iTunes"]
+        );
+        config.key(KeyCode::Down);
+        config.key(KeyCode::Char(' '));
+        assert_eq!(
+            rows(&config),
+            ["[x] Deezer", "[x] iTunes", "> [ ] MusicBrainz"]
+        );
+        config.key(KeyCode::Char(' '));
+        assert_eq!(
+            rows(&config),
+            ["[x] Deezer", "[x] iTunes", "> [x] MusicBrainz"]
+        );
+        config.key(KeyCode::Up);
+        config.key(KeyCode::Char(' '));
+        assert_eq!(
+            rows(&config),
+            ["[x] Deezer", "[x] MusicBrainz", "> [ ] iTunes"]
+        );
+        config.key(KeyCode::Enter);
+        assert_eq!(
+            config.values["sources"],
+            ArgumentValue::MultiSelect(["Deezer", "MusicBrainz"].map(str::to_owned).into()),
+        );
+    }
+    #[test]
+    fn list_arguments_display_as_separated_values() {
+        assert_eq!(
+            display_value(&ArgumentValue::MultiSelect(vec![
+                "MusicBrainz".into(),
+                "iTunes".into()
+            ])),
+            "MusicBrainz · iTunes"
+        );
+        assert_eq!(
+            display_value(&ArgumentValue::MultiSelect(vec![",".into(), ";".into()])),
+            ", · ;"
+        );
+        assert_eq!(display_value(&ArgumentValue::MultiSelect(vec![])), "(none)");
     }
 }

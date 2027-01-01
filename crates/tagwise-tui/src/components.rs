@@ -418,6 +418,7 @@ pub fn cycle_choice<'a, T: PartialEq>(
 pub struct MultiSelect<T> {
     cursor: usize,
     selected: Vec<T>,
+    ordered: bool,
 }
 
 impl<T: Clone + PartialEq> MultiSelect<T> {
@@ -425,6 +426,7 @@ impl<T: Clone + PartialEq> MultiSelect<T> {
         Self {
             cursor: 0,
             selected,
+            ordered: true,
         }
     }
 
@@ -435,6 +437,7 @@ impl<T: Clone + PartialEq> MultiSelect<T> {
                 .position(|choice| Some(choice) == selected)
                 .unwrap_or_default(),
             selected: selected.cloned().into_iter().collect(),
+            ordered: false,
         }
     }
 
@@ -463,14 +466,32 @@ impl<T: Clone + PartialEq> MultiSelect<T> {
                 KeyCode::Esc => return Edit::Cancel,
                 KeyCode::Enter => return Edit::Confirm(&self.selected),
                 KeyCode::Char(' ') => {
-                    if let Some(choice) = choices.get(self.cursor) {
-                        if let Some(index) = self.selected.iter().position(|value| value == choice)
-                        {
-                            self.selected.remove(index);
+                    let choice = self
+                        .rows(choices)
+                        .get(self.cursor)
+                        .map(|choice| (*choice).clone());
+                    if let Some(choice) = choice {
+                        if self.cursor < self.selected.len() {
+                            self.selected.remove(self.cursor);
+                            if let Some(index) =
+                                self.rows(choices).iter().position(|row| **row == choice)
+                            {
+                                self.cursor = index;
+                            }
                         } else {
-                            self.selected.push(choice.clone());
+                            self.cursor = self.selected.len();
+                            self.selected.push(choice);
                         }
                     }
+                }
+                KeyCode::Char('J' | 'K') if self.cursor < self.selected.len() => {
+                    let destination = if key == KeyCode::Char('K') {
+                        self.cursor.saturating_sub(1)
+                    } else {
+                        (self.cursor + 1).min(self.selected.len() - 1)
+                    };
+                    self.selected.swap(self.cursor, destination);
+                    self.cursor = destination;
                 }
                 _ => {}
             }
@@ -478,9 +499,24 @@ impl<T: Clone + PartialEq> MultiSelect<T> {
         Edit::Pending
     }
 
+    fn rows<'a>(&'a self, choices: &'a [T]) -> Vec<&'a T> {
+        if !self.ordered {
+            return choices.iter().collect();
+        }
+        self.selected
+            .iter()
+            .chain(
+                choices
+                    .iter()
+                    .filter(|choice| !self.selected.contains(choice)),
+            )
+            .collect()
+    }
+
     pub fn find(&mut self, query: &SearchQuery, choices: &[T], label: impl Fn(&T) -> &str) -> bool {
+        let choices = self.rows(choices);
         let found = query.find(self.cursor, choices.len(), |index| {
-            query.matches(&[label(&choices[index])])
+            query.matches(&[label(choices[index])])
         });
         if let Some(index) = found {
             self.cursor = index;
@@ -494,20 +530,22 @@ impl<T: Clone + PartialEq> MultiSelect<T> {
         height: usize,
         theme: &Theme,
         label: impl Fn(&T) -> String,
-    ) -> impl Iterator<Item = Line<'static>> {
+    ) -> Vec<Line<'static>> {
+        let choices = self.rows(choices);
         selectable_rows(
-            list::visible(choices, self.cursor, height),
+            list::visible(&choices, self.cursor, height),
             Some(self.cursor),
             0,
             theme,
             move |choice| {
                 [checkbox(
-                    self.selected.contains(choice),
+                    self.selected.contains(*choice),
                     label(choice),
                     theme,
                 )]
             },
         )
+        .collect()
     }
 }
 

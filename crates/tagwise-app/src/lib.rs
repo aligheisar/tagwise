@@ -50,6 +50,7 @@ pub use triage::{
     TriageState,
 };
 
+pub use tagwise_builtins::catalog::{ID as ONLINE_TAGS_ID, TITLE as ONLINE_TAGS_TITLE};
 pub use tagwise_builtins::organization_tags;
 pub use tagwise_core as domain;
 pub use tagwise_database::{
@@ -64,6 +65,7 @@ pub use tagwise_metadata::{canonical_field, editable_fields};
 pub use tagwise_operations::ApplyEvent;
 pub use tagwise_producer_manager::{
     AI_INSTRUCTION_PRESETS, AI_INSTRUCTIONS_ID, PluginDiagnostic, ProducerMetadata, ProducerStep,
+    ProposalControl, ProposalProgress,
 };
 pub use tagwise_review::{Outcome, Question, ToolActivity};
 

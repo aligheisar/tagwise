@@ -277,7 +277,7 @@ impl Registry {
             batch_id,
             crate::RunOptions {
                 cancel,
-                progress: None,
+                ..Default::default()
             },
         )
     }
@@ -288,8 +288,8 @@ impl Registry {
         steps: &[ProducerStep],
         library_id: &str,
         batch_id: &str,
-        cancel: &tagwise_llm::Cancel,
-        progress: impl Fn(String),
+        control: &crate::ProposalControl,
+        progress: impl Fn(crate::ProposalProgress),
     ) -> Result<ProducerRun> {
         self.run_steps_with_options(
             conn,
@@ -297,7 +297,8 @@ impl Registry {
             library_id,
             batch_id,
             crate::RunOptions {
-                cancel: Some(cancel),
+                cancel: Some(&control.interrupt),
+                control: Some(control),
                 progress: Some(&progress),
             },
         )
@@ -313,14 +314,24 @@ impl Registry {
     ) -> Result<ProducerRun> {
         let preflight = ProposalPreflight::CheckFileAttributes;
         if let [step] = steps {
-            return Ok(self.get(&step.producer_id)?.run_with_preflight(
-                conn,
-                library_id,
-                batch_id,
-                step.arguments.clone(),
-                preflight,
-                options,
-            )?);
+            let run = self
+                .get(&step.producer_id)?
+                .run_with_preflight(
+                    conn,
+                    library_id,
+                    batch_id,
+                    step.arguments.clone(),
+                    preflight,
+                    options,
+                )
+                .map_err(|error| match error {
+                    crate::Error::Cancelled if options.finishing() => {
+                        anyhow!("Stopped before any proposals were ready")
+                    }
+                    error => error.into(),
+                })?;
+            options.emit(crate::ProposalProgress::StepCompleted);
+            return Ok(run);
         }
         let producers = steps
             .iter()
@@ -429,10 +440,10 @@ impl Registry {
             summaries: Vec::new(),
         };
         for (producer, args) in producers {
-            anyhow::ensure!(
-                !options.cancel.is_some_and(tagwise_llm::Cancel::cancelled),
-                "proposal generation cancelled"
-            );
+            if options.finishing() {
+                break;
+            }
+            anyhow::ensure!(!options.interrupted(), "Proposal generation cancelled");
             let metadata = producer.metadata();
             anyhow::ensure!(
                 metadata.id != crate::ai::ID
@@ -443,9 +454,12 @@ impl Registry {
                 "Run AI Instructions with whole directories individually using X"
             );
             options.report(format!("Running {}", metadata.title));
-            let (mut output, stderr, reasons) = producer
-                .request(projection.clone(), args, options)
-                .map_err(|error| anyhow!("{}: {error}", metadata.title))?;
+            let (mut output, stderr, reasons) =
+                match producer.request(conn.path(), projection.clone(), args, options) {
+                    Ok(result) => result,
+                    Err(crate::Error::Cancelled) if options.finishing() => break,
+                    Err(error) => return Err(anyhow!("{}: {error}", metadata.title)),
+                };
             options.report(format!(
                 "Validating {} proposals from {}",
                 output.proposals.len(),
@@ -619,6 +633,7 @@ impl Registry {
                     &run.batch.operations[start..],
                 ));
             }
+            options.emit(crate::ProposalProgress::StepCompleted);
         }
         if batch_id.is_some() {
             run.batch.validate().map_err(anyhow::Error::msg)?;
@@ -746,6 +761,7 @@ impl ProducerManager {
                 RemoveRemixTag,
                 Renamer,
                 OrganizeByArtist,
+                OnlineTags,
             ] {
                 let producer = ProducerRunner::builtin(builtin);
                 let id = producer.metadata().id.clone();

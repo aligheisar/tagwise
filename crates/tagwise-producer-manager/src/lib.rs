@@ -28,6 +28,8 @@ pub enum Error {
     Protocol(#[from] tagwise_plugin_protocol::Error),
     #[error("producer process I/O: {0}")]
     Io(#[from] std::io::Error),
+    #[error("Proposal generation cancelled")]
+    Cancelled,
     #[error("producer exceeded its {0:?} timeout")]
     Timeout(Duration),
     #[error("producer exited with {status}: {stderr}")]
@@ -63,16 +65,76 @@ pub struct ProducerRun {
     pub summaries: Vec<ProposalSummary>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum ProposalProgress {
+    Message(String),
+    TracksChecked { completed: usize, total: usize },
+    StepCompleted,
+    Saved,
+}
+
+#[derive(Clone, Default)]
+pub struct ProposalControl {
+    interrupt: tagwise_llm::Cancel,
+    partial: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl From<tagwise_llm::Cancel> for ProposalControl {
+    fn from(interrupt: tagwise_llm::Cancel) -> Self {
+        Self {
+            interrupt,
+            ..Self::default()
+        }
+    }
+}
+
+impl ProposalControl {
+    pub fn cancel(&self) {
+        self.partial
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.interrupt.cancel();
+    }
+
+    pub fn finish(&self) {
+        if !self.interrupt.cancelled() {
+            self.partial
+                .store(true, std::sync::atomic::Ordering::Release);
+            self.interrupt.cancel();
+        }
+    }
+
+    pub fn finishing(&self) -> bool {
+        self.partial.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.interrupt.cancelled() && !self.finishing()
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct RunOptions<'a> {
     cancel: Option<&'a tagwise_llm::Cancel>,
-    progress: Option<&'a dyn Fn(String)>,
+    control: Option<&'a ProposalControl>,
+    progress: Option<&'a dyn Fn(ProposalProgress)>,
 }
 
 impl RunOptions<'_> {
+    fn finishing(self) -> bool {
+        self.control.is_some_and(ProposalControl::finishing)
+    }
+
+    fn interrupted(self) -> bool {
+        self.cancel.is_some_and(tagwise_llm::Cancel::cancelled)
+    }
+
     fn report(self, message: impl Into<String>) {
+        self.emit(ProposalProgress::Message(message.into()));
+    }
+
+    fn emit(self, event: ProposalProgress) {
         if let Some(progress) = self.progress {
-            progress(message.into());
+            progress(event);
         }
     }
 }
@@ -116,6 +178,7 @@ impl ProducerRunner {
             &mut Command::new(&executable),
             timeout,
             &Request::Describe {},
+            || false,
         )?;
         let Response::Metadata { metadata } = response else {
             return Err(Error::UnexpectedResponse("output"));
@@ -136,6 +199,7 @@ impl ProducerRunner {
 
     fn request(
         &self,
+        database_path: Option<&str>,
         library: LibrarySnapshot,
         arguments: Arguments,
         options: RunOptions<'_>,
@@ -151,10 +215,48 @@ impl ProducerRunner {
                         library,
                         arguments,
                         options.cancel.cloned().unwrap_or_default(),
+                        || options.finishing(),
                         |message| options.report(message),
                     )
                     .map(|result| (result.output, String::new(), result.reasons))
-                    .map_err(|error| Error::Producer(format!("{error:#}")));
+                    .map_err(|error| {
+                        if matches!(
+                            error.downcast_ref::<tagwise_llm::Error>(),
+                            Some(tagwise_llm::Error::Cancelled)
+                        ) {
+                            Error::Cancelled
+                        } else {
+                            Error::Producer(format!("{error:#}"))
+                        }
+                    });
+            }
+            Backend::Builtin(tagwise_builtins::Builtin::OnlineTags) => {
+                let arguments = self.metadata.resolve_arguments(arguments)?;
+                let cancel = options.cancel;
+                let control = options.control;
+                let cache_path = database_path
+                    .filter(|path| !path.is_empty())
+                    .map(|path| Path::new(path).with_extension("catalog-cache.sqlite3"));
+                return tagwise_builtins::catalog::run(
+                    library,
+                    &arguments,
+                    cache_path.as_deref(),
+                    || cancel.is_some_and(tagwise_llm::Cancel::cancelled),
+                    || control.is_some_and(ProposalControl::finishing),
+                    |event| match event {
+                        tagwise_builtins::catalog::LookupProgress::Message(message) => {
+                            options.report(message)
+                        }
+                        tagwise_builtins::catalog::LookupProgress::TracksChecked {
+                            completed,
+                            total,
+                        } => {
+                            options.emit(ProposalProgress::TracksChecked { completed, total });
+                        }
+                    },
+                )
+                .map(|output| (output, String::new(), Vec::new()))
+                .map_err(|error| Error::Producer(error.to_string()));
             }
             Backend::Builtin(builtin) => {
                 use tagwise_sdk::Producer;
@@ -169,7 +271,7 @@ impl ProducerRunner {
         let request = Request::Run { library, arguments };
         let mut command = Command::new(executable);
         let started = std::time::Instant::now();
-        let result = process::exchange(&mut command, timeout, &request);
+        let result = process::exchange(&mut command, timeout, &request, || options.interrupted());
         tracing::info!(target: "tagwise::producer", producer = %self.metadata.id, duration_ms = started.elapsed().as_secs_f64() * 1000.0, success = result.is_ok(), "producer process finished");
         let (response, stderr) = result?;
         match response {
@@ -257,6 +359,9 @@ impl ProducerRunner {
         preflight: ProposalPreflight,
         options: RunOptions<'_>,
     ) -> Result<ProducerRun, Error> {
+        if options.interrupted() {
+            return Err(Error::Cancelled);
+        }
         if batch_id.trim().is_empty() {
             return Err(Error::Proposal("batch ID is empty".into()));
         }
@@ -278,7 +383,8 @@ impl ProducerRunner {
         let root = library.root.clone();
         let snapshot = snapshot(library, files.values().copied());
         options.report(format!("Running {}", self.metadata.title));
-        let (mut output, stderr, reasons) = self.request(snapshot, arguments, options)?;
+        let (mut output, stderr, reasons) =
+            self.request(conn.path(), snapshot, arguments, options)?;
         options.report(format!("Validating {} proposals", output.proposals.len()));
         self.filter_organizer_conflicts(&root, &mut output, |id| {
             files.get(id).map(|file| file.path.as_str())

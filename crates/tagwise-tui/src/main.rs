@@ -333,6 +333,17 @@ fn run() -> Result<()> {
             if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
                 continue;
             }
+            if key.code == KeyCode::F(9)
+                && key.kind == KeyEventKind::Press
+                && (review
+                    .as_ref()
+                    .is_some_and(review::Review::finish_generation)
+                    || background_review
+                        .as_ref()
+                        .is_some_and(review::Review::finish_generation))
+            {
+                continue;
+            }
             if key.code == shortcuts::WORKSPACE_ASSISTANT {
                 if key.kind != KeyEventKind::Press {
                     continue;

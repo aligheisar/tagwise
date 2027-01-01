@@ -15,7 +15,11 @@ pub(super) fn exchange(
     command: &mut Command,
     timeout: Duration,
     request: &Request,
+    interrupted: impl Fn() -> bool,
 ) -> Result<(Response, String), Error> {
+    if interrupted() {
+        return Err(Error::Cancelled);
+    }
     let bytes = encode(request)?;
     check_size(&bytes, "stdin", MAX_REQUEST_BYTES)?;
     // A seekable stdin lets the host enforce the deadline even if the child
@@ -57,6 +61,9 @@ pub(super) fn exchange(
         let mut streams: [Option<Vec<u8>>; 2] = [None, None];
         let mut status = None;
         loop {
+            if interrupted() {
+                return Err(Error::Cancelled);
+            }
             let remaining = timeout.saturating_sub(started.elapsed());
             if remaining.is_zero() {
                 return Err(Error::Timeout(timeout));

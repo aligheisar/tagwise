@@ -254,7 +254,7 @@ impl Producer for Instructions {
     }
 
     fn run(&self, library: LibrarySnapshot, args: Arguments) -> Result<ProducerOutput, String> {
-        self.run_cancellable(library, args, Cancel::default(), |_| {})
+        self.run_cancellable(library, args, Cancel::default(), || false, |_| {})
             .map(|result| result.output)
             .map_err(|error| format!("{error:#}"))
     }
@@ -266,6 +266,7 @@ impl Instructions {
         mut library: LibrarySnapshot,
         args: Arguments,
         cancel: Cancel,
+        keep_partial: impl Fn() -> bool,
         progress: impl Fn(String),
     ) -> anyhow::Result<AiOutput> {
         use anyhow::ensure;
@@ -342,148 +343,168 @@ impl Instructions {
         };
         progress(format!("Using {mode} · {field_summary}"));
         let limit = self.config.max_calls - 1;
-        let (processed, total) = match plan.mode {
-            Mode::Map => {
-                ensure!(!fields.is_empty(), "a mapping needs at least one field");
-                self.mappings(
-                    instruction,
-                    &library.files,
-                    &fields,
-                    &control,
-                    &mut result,
-                    &progress,
-                )?
-            }
-            Mode::Files => {
-                let groups = related_groups(&library.files, &control)?;
-                let pages = groups
-                    .values()
-                    .map(|group| group.len().div_ceil(FILE_PAGE))
-                    .sum::<usize>();
-                let pages_iter = groups.values().flat_map(|group| {
-                    let count = group.len();
-                    group.chunks(FILE_PAGE).map(move |page| (page, count))
-                });
-                for (index, (page, group_size)) in pages_iter.take(limit).enumerate() {
-                    progress(format!(
-                        "Reviewing file group {}/{} · {} proposals so far",
-                        index + 1,
-                        pages.min(limit),
-                        result.output.proposals.len()
-                    ));
-                    let records=page.iter().enumerate().map(|(i,file)| json!({"handle":format!("f{i}"),"path":short(&file.path,220),
-                        "tags":fields.iter().filter_map(|&name| file.tags.get(name).map(|values|(name,values.iter().take(2).map(|value|short(value,100)).collect::<Vec<_>>()))).collect::<BTreeMap<_,_>>() })).collect::<Vec<_>>();
-                    let page_result = self.edits(
+        let collected = (|| -> anyhow::Result<_> {
+            Ok(match plan.mode {
+                Mode::Map => {
+                    ensure!(!fields.is_empty(), "a mapping needs at least one field");
+                    self.mappings(
                         instruction,
-                        json!({"related_group_size":group_size,"tracks":records}),
-                        false,
+                        &library.files,
+                        &fields,
                         &control,
-                    )?;
-                    ensure_disjoint(&page_result)?;
-                    record_skips(
-                        &mut result.skips,
-                        page_result.skipped,
-                        "f",
-                        &page
-                            .iter()
-                            .map(|file| file.path.as_str())
-                            .collect::<Vec<_>>(),
-                    )?;
-                    for edit in page_result.edits {
-                        let reason = edit.evidence();
-                        let handle = match &edit {
-                            Edit::Tags { handle, .. } | Edit::MoveFile { handle, .. } => handle,
-                            _ => anyhow::bail!("directory action requires whole-directories mode"),
-                        };
-                        let file = &page[handle_index(handle, "f", page.len())?];
-                        let kind = match edit {
-                            Edit::Tags { tags, .. } => OperationKind::UpdateTags {
-                                tags: checked_tags(file, tags)?,
-                            },
-                            Edit::MoveFile { destination, .. } => {
-                                check_destination(&destination)?;
-                                OperationKind::MoveFile {
-                                    destination,
-                                    remove_empty_source_folders: false,
+                        &mut result,
+                        &progress,
+                    )?
+                }
+                Mode::Files => {
+                    let groups = related_groups(&library.files, &control)?;
+                    let pages = groups
+                        .values()
+                        .map(|group| group.len().div_ceil(FILE_PAGE))
+                        .sum::<usize>();
+                    let pages_iter = groups.values().flat_map(|group| {
+                        let count = group.len();
+                        group.chunks(FILE_PAGE).map(move |page| (page, count))
+                    });
+                    for (index, (page, group_size)) in pages_iter.take(limit).enumerate() {
+                        progress(format!(
+                            "Reviewing file group {}/{} · {} proposals so far",
+                            index + 1,
+                            pages.min(limit),
+                            result.output.proposals.len()
+                        ));
+                        let records=page.iter().enumerate().map(|(i,file)| json!({"handle":format!("f{i}"),"path":short(&file.path,220),
+                        "tags":fields.iter().filter_map(|&name| file.tags.get(name).map(|values|(name,values.iter().take(2).map(|value|short(value,100)).collect::<Vec<_>>()))).collect::<BTreeMap<_,_>>() })).collect::<Vec<_>>();
+                        let page_result = self.edits(
+                            instruction,
+                            json!({"related_group_size":group_size,"tracks":records}),
+                            false,
+                            &control,
+                        )?;
+                        ensure_disjoint(&page_result)?;
+                        record_skips(
+                            &mut result.skips,
+                            page_result.skipped,
+                            "f",
+                            &page
+                                .iter()
+                                .map(|file| file.path.as_str())
+                                .collect::<Vec<_>>(),
+                        )?;
+                        for edit in page_result.edits {
+                            let reason = edit.evidence();
+                            let handle = match &edit {
+                                Edit::Tags { handle, .. } | Edit::MoveFile { handle, .. } => handle,
+                                _ => anyhow::bail!(
+                                    "directory action requires whole-directories mode"
+                                ),
+                            };
+                            let file = &page[handle_index(handle, "f", page.len())?];
+                            let kind = match edit {
+                                Edit::Tags { tags, .. } => OperationKind::UpdateTags {
+                                    tags: checked_tags(file, tags)?,
+                                },
+                                Edit::MoveFile { destination, .. } => {
+                                    check_destination(&destination)?;
+                                    OperationKind::MoveFile {
+                                        destination,
+                                        remove_empty_source_folders: false,
+                                    }
                                 }
+                                _ => unreachable!(),
+                            };
+                            if matches!(&kind,OperationKind::UpdateTags{tags} if tags.is_empty())
+                                || matches!(&kind,OperationKind::MoveFile{destination,..} if destination==&file.path)
+                            {
+                                continue;
                             }
-                            _ => unreachable!(),
-                        };
-                        if matches!(&kind,OperationKind::UpdateTags{tags} if tags.is_empty())
-                            || matches!(&kind,OperationKind::MoveFile{destination,..} if destination==&file.path)
-                        {
-                            continue;
-                        }
-                        result.reasons.push(reason);
-                        result.output.proposals.push(Proposal {
-                            target: ProposalTarget::File {
-                                id: file.id.clone(),
-                            },
-                            kind,
-                        });
-                    }
-                }
-                (pages.min(limit), pages)
-            }
-            Mode::Directories => {
-                ensure!(
-                    directories,
-                    "directory action requires whole-directories mode"
-                );
-                let mut groups = BTreeMap::<&str, (usize, &FileSnapshot)>::new();
-                for file in &library.files {
-                    if let Some(directory) = Path::new(&file.path)
-                        .parent()
-                        .and_then(Path::to_str)
-                        .filter(|path| !path.is_empty())
-                    {
-                        groups.entry(directory).or_insert((0, file)).0 += 1;
-                    }
-                }
-                let groups: Vec<_> = groups.into_iter().collect();
-                let pages = groups.len().div_ceil(DIRECTORY_PAGE);
-                for (index, page) in groups.chunks(DIRECTORY_PAGE).take(limit).enumerate() {
-                    progress(format!(
-                        "Reviewing directory group {}/{} · {} proposals so far",
-                        index + 1,
-                        pages.min(limit),
-                        result.output.proposals.len()
-                    ));
-                    let records=page.iter().enumerate().map(|(i,(path,(count,file)))| json!({"handle":format!("d{i}"),"path":short(path,200),"count":count,
-                        "example":fields.iter().filter_map(|&name|file.tags.get(name).and_then(|values|values.first()).map(|value|(name,short(value,90)))).collect::<BTreeMap<_,_>>() })).collect::<Vec<_>>();
-                    let page_result = self.edits(instruction, json!(records), true, &control)?;
-                    ensure_disjoint(&page_result)?;
-                    record_skips(
-                        &mut result.skips,
-                        page_result.skipped,
-                        "d",
-                        &page.iter().map(|(path, _)| *path).collect::<Vec<_>>(),
-                    )?;
-                    for edit in page_result.edits {
-                        let reason = edit.evidence();
-                        let Edit::MoveDirectory {
-                            handle,
-                            destination,
-                            ..
-                        } = edit
-                        else {
-                            anyhow::bail!("expected a directory move");
-                        };
-                        check_destination(&destination)?;
-                        let path = page[handle_index(&handle, "d", page.len())?].0;
-                        if path != destination {
                             result.reasons.push(reason);
                             result.output.proposals.push(Proposal {
-                                target: ProposalTarget::Directory { path: path.into() },
-                                kind: OperationKind::MoveDirectory { destination },
+                                target: ProposalTarget::File {
+                                    id: file.id.clone(),
+                                },
+                                kind,
                             });
                         }
                     }
+                    (pages.min(limit), pages)
                 }
-                (pages.min(limit), pages)
+                Mode::Directories => {
+                    ensure!(
+                        directories,
+                        "directory action requires whole-directories mode"
+                    );
+                    let mut groups = BTreeMap::<&str, (usize, &FileSnapshot)>::new();
+                    for file in &library.files {
+                        if let Some(directory) = Path::new(&file.path)
+                            .parent()
+                            .and_then(Path::to_str)
+                            .filter(|path| !path.is_empty())
+                        {
+                            groups.entry(directory).or_insert((0, file)).0 += 1;
+                        }
+                    }
+                    let groups: Vec<_> = groups.into_iter().collect();
+                    let pages = groups.len().div_ceil(DIRECTORY_PAGE);
+                    for (index, page) in groups.chunks(DIRECTORY_PAGE).take(limit).enumerate() {
+                        progress(format!(
+                            "Reviewing directory group {}/{} · {} proposals so far",
+                            index + 1,
+                            pages.min(limit),
+                            result.output.proposals.len()
+                        ));
+                        let records=page.iter().enumerate().map(|(i,(path,(count,file)))| json!({"handle":format!("d{i}"),"path":short(path,200),"count":count,
+                        "example":fields.iter().filter_map(|&name|file.tags.get(name).and_then(|values|values.first()).map(|value|(name,short(value,90)))).collect::<BTreeMap<_,_>>() })).collect::<Vec<_>>();
+                        let page_result =
+                            self.edits(instruction, json!(records), true, &control)?;
+                        ensure_disjoint(&page_result)?;
+                        record_skips(
+                            &mut result.skips,
+                            page_result.skipped,
+                            "d",
+                            &page.iter().map(|(path, _)| *path).collect::<Vec<_>>(),
+                        )?;
+                        for edit in page_result.edits {
+                            let reason = edit.evidence();
+                            let Edit::MoveDirectory {
+                                handle,
+                                destination,
+                                ..
+                            } = edit
+                            else {
+                                anyhow::bail!("expected a directory move");
+                            };
+                            check_destination(&destination)?;
+                            let path = page[handle_index(&handle, "d", page.len())?].0;
+                            if path != destination {
+                                result.reasons.push(reason);
+                                result.output.proposals.push(Proposal {
+                                    target: ProposalTarget::Directory { path: path.into() },
+                                    kind: OperationKind::MoveDirectory { destination },
+                                });
+                            }
+                        }
+                    }
+                    (pages.min(limit), pages)
+                }
+            })
+        })();
+        let inspected = match collected {
+            Ok(counts) => Some(counts),
+            Err(error)
+                if keep_partial()
+                    && matches!(
+                        error.downcast_ref::<tagwise_llm::Error>(),
+                        Some(tagwise_llm::Error::Cancelled)
+                    ) =>
+            {
+                None
             }
+            Err(error) => return Err(error),
         };
-        control.check()?;
+        if !keep_partial() {
+            control.check()?;
+        }
         ensure!(
             result.output.proposals.len() <= 10_000,
             "AI proposal limit exceeded"
@@ -505,23 +526,25 @@ impl Instructions {
                 "conflicting AI move proposals"
             );
         }
-        let remaining = total - processed;
-        let scope = if remaining == 0 {
-            format!("AI inspected all {total} evidence pages.")
-        } else {
-            format!(
-                "AI inspected {processed} of {total} evidence pages. {remaining} pages exceeded the request budget and were left unchanged."
-            )
-        };
-        result.output.diagnostics.push(Diagnostic {
-            severity: if remaining == 0 {
-                Severity::Info
+        if let Some((processed, total)) = inspected {
+            let remaining = total - processed;
+            let scope = if remaining == 0 {
+                format!("AI inspected all {total} evidence pages.")
             } else {
-                Severity::Warning
-            },
-            message: scope,
-            placement: None,
-        });
+                format!(
+                    "AI inspected {processed} of {total} evidence pages. {remaining} pages exceeded the request budget and were left unchanged."
+                )
+            };
+            result.output.diagnostics.push(Diagnostic {
+                severity: if remaining == 0 {
+                    Severity::Info
+                } else {
+                    Severity::Warning
+                },
+                message: scope,
+                placement: None,
+            });
+        }
         for (reason, (count, examples)) in std::mem::take(&mut result.skips) {
             result.output.diagnostics.push(Diagnostic {
                 severity: Severity::Warning,
@@ -944,6 +967,7 @@ mod tests {
             )]
             .into(),
             Cancel::default(),
+            || false,
             progress,
         )
     }

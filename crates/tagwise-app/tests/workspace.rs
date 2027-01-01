@@ -118,18 +118,22 @@ fn producer_history_survives_reopening_with_zero_proposals() {
         .unwrap()
         .unwrap();
     let step = app.new_producer_step(&catalog, "renamer".into()).unwrap();
+    let (send, events) = std::sync::mpsc::channel();
     app.start_batch_generation(
         library.clone(),
         std::sync::Arc::new(catalog),
         vec![step.clone()],
         InitialReview::Pending,
         tagwise_app::Cancel::default(),
-        |_| {},
+        move |event| send.send(event).unwrap(),
     )
     .unwrap()
     .join()
     .unwrap()
     .unwrap();
+    let events: Vec<_> = events.into_iter().collect();
+    assert!(events.contains(&tagwise_app::ProposalProgress::StepCompleted));
+    assert_eq!(events.last(), Some(&tagwise_app::ProposalProgress::Saved));
     assert_eq!(
         app.latest_producer_runs(&library).unwrap().by_step[&step.instance_id].total,
         0
@@ -146,4 +150,101 @@ fn producer_history_survives_reopening_with_zero_proposals() {
             .unwrap();
         assert_eq!(saved.get("renamer").map(|run| run.total), expected);
     }
+}
+
+#[test]
+fn stopping_generation_saves_completed_steps_for_review() {
+    use tagwise_app::{ProposalControl, ProposalProgress, domain::OperationKind};
+    use tagwise_metadata::{LoftyMetadata, MetadataEdit, MetadataStore, TagEdit};
+
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path().join("music");
+    fs::create_dir(&root).unwrap();
+    let source = workspace.path().join("source.mp3");
+    fs::write(
+        &source,
+        include_bytes!("../../tagwise-metadata/tests/fixtures/silence.mp3"),
+    )
+    .unwrap();
+    let track = root.join("track.mp3");
+    LoftyMetadata
+        .write_copy(
+            &source,
+            &track,
+            &MetadataEdit {
+                tags: vec![TagEdit::Set {
+                    field: "title".into(),
+                    values: vec!["Track".into()],
+                }],
+                ..MetadataEdit::default()
+            },
+        )
+        .unwrap();
+    let original = fs::read(&track).unwrap();
+    let mut app = App::open_at(workspace.path(), workspace.path()).unwrap();
+    let library = app.open_folder(&root).unwrap().id;
+    finish_scan(&mut app.scan(library.clone(), ScanMode::Open));
+    let (catalog, _) = app
+        .start_ordered_producer_discovery()
+        .unwrap()
+        .join()
+        .unwrap()
+        .unwrap();
+    let steps = ["remix-tag", "remove-remix-tag"]
+        .into_iter()
+        .map(|id| app.new_producer_step(&catalog, id.into()).unwrap())
+        .collect::<Vec<_>>();
+    let catalog = std::sync::Arc::new(catalog);
+    let control = ProposalControl::default();
+    let stop = control.clone();
+    let id = app
+        .start_batch_generation(
+            library.clone(),
+            catalog.clone(),
+            steps.clone(),
+            InitialReview::Pending,
+            control,
+            move |event| {
+                if event == ProposalProgress::StepCompleted {
+                    stop.finish();
+                }
+            },
+        )
+        .unwrap()
+        .join()
+        .unwrap()
+        .unwrap();
+
+    let review = app.review_batch(&library, &id).unwrap();
+    assert_eq!(review.batch.operations.len(), 1);
+    let operation = &review.batch.operations[0];
+    assert!(
+        matches!(&operation.kind, OperationKind::UpdateTags { tags } if tags["title"] == ["Track (Remix)"])
+    );
+    assert_eq!(operation.review, ReviewStatus::Pending);
+    let history = app.latest_producer_runs(&library).unwrap();
+    assert!(history.by_step.contains_key(&steps[0].instance_id));
+    assert!(!history.by_step.contains_key(&steps[1].instance_id));
+    assert_eq!(fs::read(&track).unwrap(), original);
+
+    let control = ProposalControl::default();
+    let cancel = control.clone();
+    let result = app
+        .start_batch_generation(
+            library.clone(),
+            catalog,
+            steps,
+            InitialReview::Pending,
+            control,
+            move |event| {
+                if event == ProposalProgress::StepCompleted {
+                    cancel.cancel();
+                }
+            },
+        )
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(result.is_err());
+    assert_eq!(app.prepared_batches(&library).unwrap(), [id]);
 }

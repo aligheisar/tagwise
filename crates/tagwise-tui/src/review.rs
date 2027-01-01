@@ -16,10 +16,10 @@ use tagwise_app::domain::{
     BatchNotice, ExpectedFileState, Operation, OperationBatch, OperationKind, ReviewStatus, Tags,
 };
 use tagwise_app::{
-    AI_REVIEW_PRODUCER, App, Cancel, FolderState, MANUAL_REVIEW_PRODUCER, ProducerCatalog,
-    ProducerStep, ReviewBatch, ReviewDecision, Revision, Version, apply_tag_changes, baseline_tags,
-    effective_proposals, folder_state, has_accepted_operations, is_review_producer,
-    renamer_title_inputs,
+    AI_REVIEW_PRODUCER, App, FolderState, MANUAL_REVIEW_PRODUCER, ProducerCatalog, ProducerStep,
+    ProposalControl, ProposalProgress, ReviewBatch, ReviewDecision, Revision, Version,
+    apply_tag_changes, baseline_tags, effective_proposals, folder_state, has_accepted_operations,
+    is_review_producer, renamer_title_inputs,
 };
 
 use crate::{
@@ -70,6 +70,41 @@ struct ReviewSummary {
     messages: usize,
 }
 
+#[derive(Default)]
+struct GenerationProgress {
+    steps: usize,
+    completed_steps: usize,
+    step_fraction: f64,
+    saved: bool,
+}
+
+impl GenerationProgress {
+    fn ratio(&self) -> f64 {
+        if self.saved {
+            return 1.0;
+        }
+        (self.completed_steps as f64 + self.step_fraction) / (self.steps as f64 + 1.0)
+    }
+
+    fn update(&mut self, event: ProposalProgress) -> Option<String> {
+        match event {
+            ProposalProgress::Message(message) => return Some(message),
+            ProposalProgress::TracksChecked { completed, total } => {
+                if total > 0 {
+                    self.step_fraction = completed.min(total) as f64 / total as f64;
+                }
+                return Some(format!("Checked {completed} of {total} tracks"));
+            }
+            ProposalProgress::StepCompleted => {
+                self.completed_steps += 1;
+                self.step_fraction = 0.0;
+            }
+            ProposalProgress::Saved => self.saved = true,
+        }
+        None
+    }
+}
+
 pub struct Review {
     library: String,
     initial_review: InitialReview,
@@ -82,8 +117,9 @@ pub struct Review {
     generated_review: Option<JoinHandle<Result<Box<Self>>>>,
     opening: Option<JoinHandle<Result<Box<Self>>>>,
     opening_tag_summary: bool,
-    generation_cancel: Option<Cancel>,
-    generation_events: Option<std::sync::mpsc::Receiver<String>>,
+    generation_control: Option<ProposalControl>,
+    generation_events: Option<std::sync::mpsc::Receiver<ProposalProgress>>,
+    generation_progress: GenerationProgress,
     generation_stages: std::collections::VecDeque<String>,
     batches: Vec<String>,
     batch: Option<OperationBatch>,
@@ -128,8 +164,9 @@ impl Review {
             generated_review: None,
             opening: None,
             opening_tag_summary: false,
-            generation_cancel: None,
+            generation_control: None,
             generation_events: None,
+            generation_progress: GenerationProgress::default(),
             generation_stages: Default::default(),
             batches: Vec::new(),
             batch: None,
@@ -282,8 +319,9 @@ impl Review {
     ) -> Self {
         let mut screen = Self::new(library.clone());
         screen.initial_review = initial_review;
-        let cancel = Cancel::default();
-        screen.generation_cancel = Some(cancel.clone());
+        let control = ProposalControl::default();
+        screen.generation_control = Some(control.clone());
+        screen.generation_progress.steps = steps.len();
         screen
             .generation_stages
             .push_back("Loading indexed library".into());
@@ -294,7 +332,7 @@ impl Review {
             catalog,
             steps,
             initial_review,
-            cancel,
+            control,
             move |message| {
                 let _ = send.send(message);
             },
@@ -311,8 +349,34 @@ impl Review {
     }
 
     pub fn cancel_generation(&self) {
-        if let Some(cancel) = &self.generation_cancel {
+        if let Some(cancel) = &self.generation_control {
             cancel.cancel();
+        }
+    }
+
+    pub fn finish_generation(&self) -> bool {
+        let Some(control) = &self.generation_control else {
+            return false;
+        };
+        control.finish();
+        true
+    }
+
+    pub fn generation_label(&self) -> &'static str {
+        if self
+            .generation_control
+            .as_ref()
+            .is_some_and(ProposalControl::finishing)
+        {
+            "Saving partial proposals"
+        } else if self
+            .generation_control
+            .as_ref()
+            .is_some_and(ProposalControl::cancelled)
+        {
+            "Cancelling proposal generation"
+        } else {
+            "Generating proposals"
         }
     }
 
@@ -322,6 +386,10 @@ impl Review {
 
     pub fn running(&self) -> bool {
         self.generation.is_some() || self.generated_review.is_some()
+    }
+
+    pub fn generation_ratio(&self) -> Option<f64> {
+        self.running().then(|| self.generation_progress.ratio())
     }
 
     pub fn library(&self) -> &str {
@@ -400,11 +468,13 @@ impl Review {
         }
 
         if let Some(events) = &self.generation_events {
-            for message in events.try_iter() {
-                if self.generation_stages.len() == 16 {
-                    self.generation_stages.pop_front();
+            for event in events.try_iter() {
+                if let Some(message) = self.generation_progress.update(event) {
+                    if self.generation_stages.len() == 16 {
+                        self.generation_stages.pop_front();
+                    }
+                    self.generation_stages.push_back(message);
                 }
-                self.generation_stages.push_back(message);
             }
         }
 
@@ -435,7 +505,7 @@ impl Review {
             .as_ref()
             .is_some_and(|worker| worker.is_finished())
         {
-            self.generation_cancel = None;
+            self.generation_control = None;
             self.generation_events = None;
             match self.generation.take().unwrap().join() {
                 Ok(Ok(id)) => {
@@ -593,7 +663,7 @@ impl Review {
             )
             .into();
         } else if self.running() {
-            "Generating proposals…  ·  F4 Cancel  ·  Esc/b Back"
+            "F9 Stop & review  ·  F4 Cancel  ·  Esc/b Back"
         } else if let Some(summary) = &self.tag_summary {
             summary.shortcuts()
         } else if let Some(editor) = &self.metadata_editor {
@@ -1758,16 +1828,7 @@ impl Review {
             return Text::from(Line::styled(label, theme.accent));
         }
         if self.running() {
-            let title = if self
-                .generation_cancel
-                .as_ref()
-                .is_some_and(Cancel::cancelled)
-            {
-                "Cancelling proposal generation…"
-            } else {
-                "Generating proposals"
-            };
-            let mut lines = vec![Line::styled(title, theme.heading)];
+            let mut lines = vec![Line::styled(self.generation_label(), theme.heading)];
             let skip = self
                 .generation_stages
                 .len()
@@ -2391,12 +2452,10 @@ impl Review {
     fn detail_lines(&self, theme: &Theme, layout: ReviewDiffLayout) -> Vec<Line<'static>> {
         match self.rows.get(self.cursor).map(|(_, row)| row) {
             Some(Row::Diagnostics) => {
-                let mut lines = Vec::new();
+                let mut lines = vec![Line::styled("Producer notices", theme.heading)];
                 for notice in &self.diagnostics {
                     if let BatchNotice::Message(message) = notice {
-                        if !lines.is_empty() {
-                            lines.push(Line::default());
-                        }
+                        lines.push(Line::default());
                         lines.extend(crate::assistant::markdown::render(message, theme));
                     }
                 }
@@ -2728,6 +2787,7 @@ fn review_editor_source(op: &Operation) -> &str {
     match op.producer_id.as_str() {
         MANUAL_REVIEW_PRODUCER => "Manual",
         AI_REVIEW_PRODUCER => "AI Assistant",
+        tagwise_app::ONLINE_TAGS_ID => tagwise_app::ONLINE_TAGS_TITLE,
         _ => &op.producer_id,
     }
 }
@@ -2785,6 +2845,30 @@ fn destination(kind: &OperationKind) -> Option<&str> {
 mod tests {
     use super::*;
     use tagwise_database::operation_store;
+
+    #[test]
+    fn proposal_progress_combines_steps_and_waits_for_save() {
+        let mut progress = GenerationProgress {
+            steps: 2,
+            ..GenerationProgress::default()
+        };
+        assert_eq!(progress.ratio(), 0.0);
+        progress.update(ProposalProgress::StepCompleted);
+        assert_eq!(progress.ratio(), 1.0 / 3.0);
+        progress.update(ProposalProgress::TracksChecked {
+            completed: 1,
+            total: 2,
+        });
+        assert_eq!(progress.ratio(), 0.5);
+        progress.update(ProposalProgress::TracksChecked {
+            completed: 2,
+            total: 2,
+        });
+        progress.update(ProposalProgress::StepCompleted);
+        assert_eq!(progress.ratio(), 2.0 / 3.0);
+        progress.update(ProposalProgress::Saved);
+        assert_eq!(progress.ratio(), 1.0);
+    }
 
     #[test]
     fn undo_and_redo_persist_proposal_edits_and_bulk_decisions() {
