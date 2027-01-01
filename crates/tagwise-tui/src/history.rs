@@ -12,6 +12,7 @@ use ratatui::{
 };
 
 use crate::{
+    list::Viewport,
     settings::HistoryLayout,
     theme::Theme,
     tree::{self, Entry, Tree},
@@ -63,9 +64,11 @@ pub struct History {
     layout: HistoryLayout,
     outcomes: BTreeMap<String, Vec<(String, usize)>>,
     batch_cursor: usize,
+    batch_viewport: Viewport,
     attached_batches: std::collections::BTreeSet<String>,
     detail: Option<BatchDetail>,
     detail_rows: Vec<(usize, DetailRow)>,
+    detail_viewport: Viewport,
     collapsed_folders: HashSet<String>,
     collapsed_tracks: HashSet<usize>,
     selected_operations: HashSet<String>,
@@ -99,9 +102,11 @@ impl History {
             tag_edit_batches,
             rollback_sources,
             batch_cursor: 0,
+            batch_viewport: Viewport::default(),
             attached_batches: Default::default(),
             detail: None,
             detail_rows: Vec::new(),
+            detail_viewport: Viewport::default(),
             collapsed_folders: HashSet::new(),
             collapsed_tracks: HashSet::new(),
             selected_operations: HashSet::new(),
@@ -254,6 +259,7 @@ impl History {
                 );
                 self.selected_operations.clear();
                 self.cursor = 0;
+                self.detail_viewport = Viewport::default();
                 self.detail = Some(detail);
                 self.scroll = 0;
             }
@@ -552,7 +558,9 @@ impl History {
                 Span::styled(format!(" · {:?}", batch.status), theme.heading),
             ]);
             lines.push(theme.mark_row(header, self.attached_batches.contains(&batch.id), false));
-            for (index, (depth, row)) in crate::list::visible(&self.detail_rows, self.cursor, count)
+            for (index, (depth, row)) in
+                self.detail_viewport
+                    .visible(&self.detail_rows, self.cursor, count)
             {
                 let (applied, reverted) = row.outcomes(batch);
                 let mut selected = 0;
@@ -623,7 +631,8 @@ impl History {
                 .into(),
             );
             for (index, &(batch, depth)) in
-                crate::list::visible(&self.rows, self.batch_cursor, count)
+                self.batch_viewport
+                    .visible(&self.rows, self.batch_cursor, count)
             {
                 let (id, state, created) = &self.batches[batch];
                 let row = theme.list_row(
