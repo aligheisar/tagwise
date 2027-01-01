@@ -5,13 +5,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ratatui::{
-    Frame,
-    layout::Rect,
-    widgets::{Clear, Paragraph, Wrap},
-};
+use ratatui::Frame;
+use ratcn::{Toast, ToastEntry, ToasterWidget};
 
-use crate::theme::Theme;
+use crate::{components::display_text, theme::Theme};
 
 static ERRORS: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 
@@ -50,30 +47,21 @@ impl Notifications {
         let Some((message, _)) = &self.active else {
             return;
         };
-        let area = frame.area();
-        if area.width < 3 || area.height < 3 {
-            return;
-        }
-        let width = area.width.min(72);
-        let paragraph = Paragraph::new(message.escape_debug().to_string())
-            .style(theme.assistant_surface)
-            .wrap(Wrap { trim: true })
-            .block(
-                theme
-                    .panel(" Error · F12 Dismiss ")
-                    .border_style(theme.danger),
-            );
-        let height = paragraph
-            .line_count(width - 2)
-            .min(usize::from(area.height)) as u16;
-        let footer = area.height.saturating_sub(height).min(2);
-        let popup = Rect::new(
-            area.right() - width,
-            area.bottom() - height - footer,
-            width,
-            height,
+        let entries = [ToastEntry::new(
+            Toast::error("Error · F12 Dismiss")
+                .with_description(display_text(message))
+                .persistent(),
+            Duration::ZERO,
+        )];
+        frame.render_widget(
+            ToasterWidget::from_entries(&entries, Duration::ZERO)
+                .style(ratcn::ToasterStyle {
+                    border_style: ratcn::BorderStyle::Single,
+                    ..ratcn::ToasterStyle::from_theme(&theme.ratcn())
+                })
+                .toast_width(72)
+                .inset(0, 2),
+            frame.area(),
         );
-        frame.render_widget(Clear, popup);
-        frame.render_widget(paragraph, popup);
     }
 }

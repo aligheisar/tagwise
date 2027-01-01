@@ -638,7 +638,7 @@ impl Review {
         let shortcuts = if self.opening() {
             "Esc/b Back"
         } else if self.assistant.focused && self.assistant.suggesting_commands() {
-            "↑↓/Ctrl+N/P Select  ·  Tab/Enter Complete  ·  Esc Dismiss"
+            crate::assistant::COMMAND_MENU_SHORTCUTS
         } else if self.assistant.focused {
             "Enter Send  ·  Tab Review  ·  Esc Hide  ·  F4 Cancel  ·  PgUp/PgDn Conversation"
         } else if self.revision_menu.is_some() && self.archived {
@@ -834,7 +834,7 @@ impl Review {
             }
             return;
         }
-        let key = tree::navigation_key(key);
+        let key = crate::shortcuts::horizontal_key(key);
         if let Some(position) = crate::list::edge(key, self.rows.len()) {
             self.cursor = position;
             self.details_scroll.set(0);
@@ -1805,6 +1805,46 @@ impl Review {
         (self.assistant.visible && self.tag_summary.is_none()).then_some(&self.assistant)
     }
 
+    pub fn draw_inputs(
+        &self,
+        frame: &mut ratatui::Frame,
+        area: ratatui::layout::Rect,
+        theme: &Theme,
+    ) -> bool {
+        use ratatui::{layout::Rect, widgets::Paragraph};
+        if self.opening() || self.running() {
+            return false;
+        }
+        if let Some(summary) = &self.tag_summary {
+            return summary.draw_input(frame, area, theme)
+                || summary.draw_groups(frame, area, theme);
+        }
+        if !self.editing_proposal() {
+            return false;
+        }
+        let Some(editor) = self
+            .metadata_editor
+            .as_ref()
+            .filter(|editor| editor.typing())
+        else {
+            return false;
+        };
+        let (text, row) = self.proposal_fields(area.height, theme);
+        frame.render_widget(Paragraph::new(text).style(theme.text), area);
+        if let Some(row) = row.filter(|row| *row < usize::from(area.height)) {
+            editor.draw_input(
+                frame,
+                Rect {
+                    y: area.y + row as u16,
+                    height: 1,
+                    ..area
+                },
+                theme,
+            );
+        }
+        true
+    }
+
     pub fn view(&self, height: u16, theme: &Theme) -> Text<'static> {
         if self.opening() {
             let label = if self.in_tag_summary() {
@@ -1885,6 +1925,116 @@ impl Review {
         self.render(height, theme, &rows, Some(query))
     }
 
+    fn proposal_fields(&self, height: u16, theme: &Theme) -> (Text<'static>, Option<usize>) {
+        let mut lines = Vec::new();
+        let mut draft = None;
+        let title = if let Some((_, Row::File(path))) = self.rows.get(self.cursor) {
+            format!("Editing {}", path.escape_debug())
+        } else {
+            match tree::parent(&self.rows, self.cursor).map(|index| &self.rows[index].1) {
+                Some(Row::File(path)) => format!("Editing {}", path.escape_debug()),
+                _ => "Edit proposal".into(),
+            }
+        };
+        lines.push(Line::styled(title, theme.heading));
+        if let Some(message) = &self.message {
+            lines.push(
+                crate::components::Status::Working.line(message.escape_debug().to_string(), theme),
+            );
+        }
+        lines.truncate(usize::from(height).saturating_sub(1));
+        let remaining = usize::from(height).saturating_sub(lines.len());
+        if let Some(mut cursor) = self.file_editor_cursor {
+            let mut rows = self.file_editor_rows();
+            if self.adding_manual {
+                cursor = rows.len();
+                rows.push(FileEditorRow {
+                    operation: 0,
+                    source: "Manual".into(),
+                    field: String::new(),
+                    value: None,
+                });
+            }
+            if self
+                .metadata_editor
+                .as_ref()
+                .is_some_and(|editor| editor.inserting_value())
+                && let Some(row) = rows.get(cursor)
+            {
+                let draft = FileEditorRow {
+                    operation: row.operation,
+                    source: row.source.clone(),
+                    field: String::new(),
+                    value: None,
+                };
+                cursor += 1;
+                rows.insert(cursor, draft);
+            }
+            let mut inline = self
+                .metadata_editor
+                .as_ref()
+                .map(|editor| editor.inline_lines(remaining, theme).into_iter());
+            let active = inline.as_mut().and_then(Iterator::next);
+            let start = lines.len();
+            let mut active_line = None;
+            let mut entries = Vec::new();
+            let mut selected = 0;
+            let mut previous_source = None;
+            for (position, change) in rows.iter().enumerate() {
+                if previous_source != Some(change.source.as_str()) {
+                    entries.push((position, true));
+                    previous_source = Some(change.source.as_str());
+                }
+                if position == cursor {
+                    selected = entries.len();
+                }
+                entries.push((position, false));
+            }
+            for (_, &(position, heading)) in crate::list::visible(&entries, selected, remaining) {
+                let change = &rows[position];
+                if heading {
+                    lines.push(Line::styled(
+                        format!("{}:", change.source.escape_debug()),
+                        theme.heading,
+                    ));
+                } else if position == cursor
+                    && let Some(row) = &active
+                {
+                    active_line = Some(lines.len());
+                    lines.push(row.clone());
+                } else {
+                    lines.push(crate::components::field_row(
+                        &change.field,
+                        change.value.as_deref(),
+                        None,
+                        0,
+                        position == cursor,
+                        theme,
+                    ));
+                }
+            }
+            if let Some(active) = active_line {
+                draft = Some(active);
+                let below = (start + remaining).saturating_sub(active + 1);
+                let popup_height = inline.as_ref().map_or(0, ExactSizeIterator::len);
+                let popup = inline.into_iter().flatten();
+                let above = popup_height > below && active - start > below;
+                let available = if above { active - start } else { below };
+                crate::metadata_editor::overlay_suggestions(
+                    &mut lines,
+                    active,
+                    above,
+                    popup.take(available).collect(),
+                );
+            }
+        } else if let Some(editor) = &self.metadata_editor {
+            let (fields, field_row) = editor.lines_with_input(remaining, theme);
+            draft = field_row.map(|row| lines.len() + row);
+            lines.extend(fields);
+        }
+        (Text::from(lines), draft)
+    }
+
     fn render(
         &self,
         height: u16,
@@ -1894,111 +2044,7 @@ impl Review {
     ) -> Text<'static> {
         let filtering = query.is_some();
         if self.editing_proposal() {
-            let mut lines = Vec::new();
-            let title = if let Some((_, Row::File(path))) = self.rows.get(self.cursor) {
-                format!("Editing {}", path.escape_debug())
-            } else {
-                match tree::parent(&self.rows, self.cursor).map(|index| &self.rows[index].1) {
-                    Some(Row::File(path)) => format!("Editing {}", path.escape_debug()),
-                    _ => "Edit proposal".into(),
-                }
-            };
-            lines.push(Line::styled(title, theme.heading));
-            if let Some(message) = &self.message {
-                lines.push(
-                    crate::components::Status::Working
-                        .line(message.escape_debug().to_string(), theme),
-                );
-            }
-            lines.truncate(usize::from(height).saturating_sub(1));
-            let remaining = usize::from(height).saturating_sub(lines.len());
-            if let Some(mut cursor) = self.file_editor_cursor {
-                let mut rows = self.file_editor_rows();
-                if self.adding_manual {
-                    cursor = rows.len();
-                    rows.push(FileEditorRow {
-                        operation: 0,
-                        source: "Manual".into(),
-                        field: String::new(),
-                        value: None,
-                    });
-                }
-                if self
-                    .metadata_editor
-                    .as_ref()
-                    .is_some_and(|editor| editor.inserting_value())
-                    && let Some(row) = rows.get(cursor)
-                {
-                    let draft = FileEditorRow {
-                        operation: row.operation,
-                        source: row.source.clone(),
-                        field: String::new(),
-                        value: None,
-                    };
-                    cursor += 1;
-                    rows.insert(cursor, draft);
-                }
-                let mut inline = self
-                    .metadata_editor
-                    .as_ref()
-                    .map(|editor| editor.inline_lines(remaining, theme).into_iter());
-                let active = inline.as_mut().and_then(Iterator::next);
-                let start = lines.len();
-                let mut active_line = None;
-                let mut entries = Vec::new();
-                let mut selected = 0;
-                let mut previous_source = None;
-                for (position, change) in rows.iter().enumerate() {
-                    if previous_source != Some(change.source.as_str()) {
-                        entries.push((position, true));
-                        previous_source = Some(change.source.as_str());
-                    }
-                    if position == cursor {
-                        selected = entries.len();
-                    }
-                    entries.push((position, false));
-                }
-                for (_, &(position, heading)) in crate::list::visible(&entries, selected, remaining)
-                {
-                    let change = &rows[position];
-                    if heading {
-                        lines.push(Line::styled(
-                            format!("{}:", change.source.escape_debug()),
-                            theme.heading,
-                        ));
-                    } else if position == cursor
-                        && let Some(row) = &active
-                    {
-                        active_line = Some(lines.len());
-                        lines.push(row.clone());
-                    } else {
-                        lines.push(crate::components::field_row(
-                            &change.field,
-                            change.value.as_deref(),
-                            None,
-                            0,
-                            position == cursor,
-                            theme,
-                        ));
-                    }
-                }
-                if let Some(active) = active_line {
-                    let below = (start + remaining).saturating_sub(active + 1);
-                    let popup_height = inline.as_ref().map_or(0, ExactSizeIterator::len);
-                    let popup = inline.into_iter().flatten();
-                    let above = popup_height > below && active - start > below;
-                    let available = if above { active - start } else { below };
-                    crate::metadata_editor::overlay_suggestions(
-                        &mut lines,
-                        active,
-                        above,
-                        popup.take(available).collect(),
-                    );
-                }
-            } else if let Some(editor) = &self.metadata_editor {
-                lines.extend(editor.lines(0, remaining, theme));
-            }
-            return Text::from(lines);
+            return self.proposal_fields(height, theme).0;
         }
         let mut lines = Vec::new();
         if let Some(message) = &self.message {

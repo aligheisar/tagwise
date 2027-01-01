@@ -16,6 +16,15 @@ pub fn navigate(cursor: usize, key: KeyCode, len: usize) -> Option<usize> {
     })
 }
 
+pub fn navigate_choices(cursor: usize, key: KeyCode, len: usize) -> Option<usize> {
+    let key = match crate::shortcuts::horizontal_key(key) {
+        KeyCode::Left => KeyCode::Up,
+        KeyCode::Right => KeyCode::Down,
+        key => key,
+    };
+    navigate(cursor, key, len)
+}
+
 pub fn visible<T>(items: &[T], cursor: usize, height: usize) -> impl Iterator<Item = (usize, &T)> {
     let start = (cursor + 1).saturating_sub(height);
     items.iter().enumerate().skip(start).take(height)

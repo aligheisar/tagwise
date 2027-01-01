@@ -35,6 +35,7 @@ fn invalid_startup_folder_draws_an_error_notification() {
     );
     let output = String::from_utf8_lossy(&output);
     assert!(output.contains("Error · F12 Dismiss"));
+    assert!(!output.contains(['╭', '╮', '╰', '╯']));
 }
 
 fn run_from_overview(
@@ -627,12 +628,11 @@ fn keeps_confirmed_arguments_when_reopening_a_step() {
             ("Press a to add a producer", b"a"),
             ("test-category", b"\x1b[6~\x1b[6~\x1b[6~\x1b[6~"),
             ("[default]", b"\r j\r9\r"),
-            ("constraints", b"\x7f3\rj j\rMix\r"),
-            ("x▏", b"\rextraq"),
-            ("q▏", b"\x1b"),
+            ("constraints", b"\x7f3\rjlj\rMilch\r"),
+            ("Milch", b"\rextraq\x1b"),
             ("Reset", b"\x1b"),
             ("1. Typed Producer", b"\r"),
-            ("Mix", b"q"),
+            ("Milch", b"q"),
         ],
     );
 }
@@ -651,7 +651,7 @@ fn redirects_runs_to_missing_required_arguments() {
             {"name":"artist","description":"Artist name","required":true,"kind":{"type":"string","choices":null},"value":null}
         ]),
     );
-    run_from_overview(
+    let output = run_from_overview(
         data.path(),
         &library,
         &[
@@ -664,6 +664,7 @@ fn redirects_runs_to_missing_required_arguments() {
             ("selection", b"q"),
         ],
     );
+    assert!(String::from_utf8_lossy(&output).contains(r#"Required argument "artist" is empty"#));
 }
 
 #[test]
@@ -1403,8 +1404,7 @@ fn edits_local_ai_settings_without_a_daemon() {
         &[
             ("\x1b[?25l", b","),
             ("AI", b"G\r"),
-            ("Enable AI", b"\rjj\r\x1b[3~http://127.0.0.1:11435\r"),
-            ("11435", b"q"),
+            ("Enable AI", b"\rjj\r\x1b[3~http://127.0.0.1:11435\rq"),
         ],
     );
     let screen = String::from_utf8_lossy(&output);
@@ -1568,7 +1568,10 @@ fn attaches_selected_tracks_and_opens_the_assistants_review() {
             ("1 attached", b"\t3"),
             ("Tag Summary · artist", b"\r"),
             ("Space Select track", b" \x1bOR"),
-            ("> ▏", b"Correct this track's title using its filename.\r"),
+            (
+                "Workspace assistant",
+                b"Correct this track's title using its filename.\r",
+            ),
             (
                 "F7 Open assistant review",
                 b"\x1b[19~\x1b[19~Are there any attached tracks?\r",

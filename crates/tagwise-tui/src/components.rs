@@ -15,6 +15,18 @@ use crate::{
     theme::Theme,
 };
 
+/// Keep literal punctuation while making control sequences safe to display.
+pub fn display_text(value: &str) -> String {
+    let mut display = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '\'' | '"' | '\\' => display.push(character),
+            _ => display.extend(character.escape_debug()),
+        }
+    }
+    display
+}
+
 pub enum Edit<T> {
     Pending,
     Confirm(T),
@@ -120,16 +132,57 @@ impl TextInput {
         }
     }
 
+    pub fn ratcn_state(&self) -> ratcn::InputState {
+        ratcn::InputState::from_editor(self.editor())
+    }
+
+    fn editor(&self) -> ratcn::text_edit::Editor<'static> {
+        use ratcn::text_edit::{CursorMove, Editor};
+
+        let mut editor = Editor::new(vec![display_text(&self.value)]);
+        let column = display_text(&self.value[..self.cursor]).chars().count();
+        editor.move_cursor(CursorMove::Jump(
+            0,
+            u16::try_from(column).unwrap_or(u16::MAX),
+        ));
+        editor
+    }
+
+    pub fn text_area(&self, theme: &Theme) -> ratcn::TextAreaWidget<'static> {
+        let state = ratcn::TextAreaState::from_editor(self.editor());
+        let palette = theme.ratcn();
+        ratcn::TextAreaWidget::new(&state)
+            .focused(true)
+            .style(ratcn::TextAreaStyle {
+                foreground: palette.secondary_foreground,
+                focused_background: palette.secondary,
+                ..ratcn::TextAreaStyle::from_theme(&palette)
+            })
+    }
+
+    pub fn widget<'a>(&self, prefix: Span<'a>, theme: &Theme) -> ratcn::InputWidget<'a> {
+        ratcn::InputWidget::new(&self.ratcn_state())
+            .themed(&theme.ratcn())
+            .prefix(prefix)
+            .focused(true)
+    }
+
+    pub fn field(&self, theme: &Theme) -> ratcn::InputWidget<'static> {
+        let palette = theme.ratcn();
+        self.widget(Span::raw(""), theme).style(ratcn::InputStyle {
+            foreground: palette.secondary_foreground,
+            focused_background: palette.secondary,
+            ..ratcn::InputStyle::from_theme(&palette)
+        })
+    }
+
     pub fn line(&self, prefix: Span<'static>, theme: &Theme) -> Line<'static> {
         Line::from_iter(std::iter::once(prefix).chain(self.spans(theme)))
     }
 
     pub fn spans(&self, theme: &Theme) -> [Span<'static>; 4] {
-        let display = Span::raw(self.value.escape_debug().to_string());
-        let cursor: usize = self.value[..self.cursor]
-            .escape_debug()
-            .map(char::len_utf8)
-            .sum();
+        let display = Span::raw(display_text(&self.value));
+        let cursor = display_text(&self.value[..self.cursor]).len();
         let mut start = 0;
         for grapheme in display.styled_graphemes(theme.accent) {
             let end = start + grapheme.symbol.len();
@@ -186,13 +239,13 @@ pub fn field_row(
     let mut row = Vec::new();
     match draft {
         Some((true, input)) => row.extend(input.spans(theme)),
-        _ => row.push(Span::styled(field.escape_debug().to_string(), theme.folder)),
+        _ => row.push(Span::styled(display_text(field), theme.folder)),
     }
     if let Some(value) = value {
         row.push(Span::raw("  "));
         match draft {
             Some((false, input)) => row.extend(input.spans(theme)),
-            _ => row.push(Span::styled(value.escape_debug().to_string(), theme.text)),
+            _ => row.push(Span::styled(display_text(value), theme.text)),
         }
     }
     theme.list_row(depth, selected, row)
@@ -331,14 +384,15 @@ impl Search {
         })
     }
 
-    pub fn line(&self, theme: &Theme) -> Line<'static> {
-        let mut line = self
+    pub fn widget(&self, theme: &Theme) -> ratcn::InputWidget<'static> {
+        let input = self
             .input
-            .line(Span::styled(" Find / ", theme.accent), theme);
+            .widget(Span::styled(" Find / ", theme.accent), theme);
         if self.no_match {
-            line.spans.push(Span::styled("  No matches", theme.warning));
+            input.suffix(Span::styled("  No matches", theme.warning))
+        } else {
+            input
         }
-        line
     }
 }
 
@@ -442,7 +496,7 @@ impl<T: Clone + PartialEq> MultiSelect<T> {
     }
 
     pub fn single_key(&mut self, key: KeyCode, choices: &[T]) -> Edit<T> {
-        if let Some(cursor) = list::navigate(self.cursor, key, choices.len()) {
+        if let Some(cursor) = list::navigate_choices(self.cursor, key, choices.len()) {
             self.cursor = cursor;
         } else {
             match key {
@@ -459,7 +513,7 @@ impl<T: Clone + PartialEq> MultiSelect<T> {
     }
 
     pub fn key(&mut self, key: KeyCode, choices: &[T]) -> Edit<&[T]> {
-        if let Some(cursor) = list::navigate(self.cursor, key, choices.len()) {
+        if let Some(cursor) = list::navigate_choices(self.cursor, key, choices.len()) {
             self.cursor = cursor;
         } else {
             match key {
@@ -522,6 +576,64 @@ impl<T: Clone + PartialEq> MultiSelect<T> {
             self.cursor = index;
         }
         found.is_some()
+    }
+
+    pub fn draw(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        choices: &[T],
+        theme: &Theme,
+        label: impl Fn(&T) -> String,
+    ) {
+        if !self.ordered && area.height >= 4 {
+            let labels: Vec<_> = choices.iter().map(&label).collect();
+            let options: Vec<_> = labels.iter().map(String::as_str).collect();
+            let selected = choices
+                .iter()
+                .position(|choice| self.selected.contains(choice));
+            let first = (self.cursor + 1).saturating_sub(usize::from(area.height - 3));
+            frame.render_widget(
+                ratcn::SelectWidget::new(selected.map(|index| options[index]))
+                    .placeholder("Choose a value")
+                    .options(&options)
+                    .open(true)
+                    .focused(true)
+                    .focused_item(Some(self.cursor))
+                    .selected_item(selected)
+                    .first_item(first)
+                    .style(theme.select_style()),
+                area,
+            );
+            return;
+        }
+        let rows = self.rows(choices);
+        let style = theme.checkbox_style();
+        for (y, (index, choice)) in
+            (area.y..area.bottom()).zip(list::visible(&rows, self.cursor, usize::from(area.height)))
+        {
+            let selected = index == self.cursor;
+            let row = Rect {
+                y,
+                height: 1,
+                ..area
+            };
+            let [marker, item] =
+                Layout::horizontal([Constraint::Length(2), Constraint::Min(0)]).areas(row);
+            let line = theme.list_row(0, selected, []);
+            frame
+                .buffer_mut()
+                .set_style(row, theme.background.patch(line.style));
+            frame.render_widget(Paragraph::new(line), marker);
+            frame.render_widget(
+                ratcn::CheckboxWidget::new(&label(choice), self.selected.contains(*choice))
+                    .checked_marker(checkbox_marker(true))
+                    .unchecked_marker(checkbox_marker(false))
+                    .style(style)
+                    .focused(selected),
+                item,
+            );
+        }
     }
 
     pub fn view(
@@ -612,10 +724,9 @@ pub fn inspector_tags(tags: &tagwise_app::domain::Tags, theme: &Theme) -> Vec<Li
             lines.extend(Text::raw(inspector_lyrics(values)).lines);
             continue;
         }
-        lines.push(Line::from_iter(theme.key_value(
-            key.escape_debug(),
-            values.join(", ").escape_debug().to_string(),
-        )));
+        lines.push(Line::from_iter(
+            theme.key_value(display_text(key), display_text(&values.join(", "))),
+        ));
     }
     lines
 }
@@ -672,15 +783,39 @@ pub fn progress(
     )
 }
 
-pub fn progress_meter(ratio: f64, theme: &Theme) -> ratatui::widgets::Gauge<'static> {
-    let background = match theme.background.bg {
-        Some(color) if color != Color::Reset => color,
-        _ => Color::Black,
+pub fn draw_progress(
+    frame: &mut Frame,
+    area: Rect,
+    ratio: f64,
+    label: Option<&str>,
+    theme: &Theme,
+) {
+    if area.is_empty() {
+        return;
+    }
+    let palette = theme.ratcn();
+    let ratio = if ratio.is_nan() {
+        0.0
+    } else {
+        ratio.clamp(0.0, 1.0)
     };
-    // Gauge inverts these colors where its label overlaps the fill.
-    ratatui::widgets::Gauge::default()
-        .gauge_style(theme.accent.bg(background))
-        .ratio(ratio)
+    let percentage = format!("{:.0}%", ratio * 100.0);
+    let max_label_width = area.width.saturating_sub(2).min(area.width / 2);
+    let label = label
+        .filter(|label| Line::raw(*label).width() <= usize::from(max_label_width))
+        .unwrap_or(&percentage);
+    let label_width = (Line::raw(label).width() as u16).min(max_label_width);
+    let [bar, value] = Layout::horizontal([Constraint::Min(1), Constraint::Length(label_width)])
+        .spacing(1)
+        .areas(area);
+    frame.render_widget(
+        ratcn::ProgressWidget::new(ratio).style(ratcn::ProgressStyle {
+            track: palette.secondary,
+            ..ratcn::ProgressStyle::from_theme(&palette)
+        }),
+        bar,
+    );
+    frame.render_widget(Paragraph::new(label).style(theme.text), value);
 }
 
 #[cfg(test)]
@@ -688,30 +823,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn progress_label_inverts_colors_at_the_fill_boundary() {
-        use crate::theme::ThemeChoice;
-        use ratatui::{buffer::Buffer, layout::Rect, widgets::Widget};
+    fn progress_shows_the_percentage_when_the_status_label_does_not_fit() {
+        use ratatui::{Terminal, backend::TestBackend};
 
-        let area = Rect::new(0, 0, 20, 1);
-        for choice in [
-            ThemeChoice::Classic,
-            ThemeChoice::Midnight,
-            ThemeChoice::Forest,
-            ThemeChoice::Paper,
-            ThemeChoice::RetroVinyl,
-        ] {
-            let theme = Theme::new(choice);
-            let mut buffer = Buffer::empty(area);
-            progress_meter(0.5, &theme).render(area, &mut buffer);
-            let filled = &buffer[(8, 0)];
-            let unfilled = &buffer[(10, 0)];
-            assert_eq!(filled.symbol(), "5");
-            assert_eq!(unfilled.symbol(), "%");
-            assert_eq!(filled.fg, unfilled.bg);
-            assert_eq!(filled.bg, unfilled.fg);
-            assert_ne!(filled.fg, filled.bg);
-            assert_ne!(filled.fg, Color::Reset);
-        }
+        let mut terminal = Terminal::new(TestBackend::new(20, 1)).unwrap();
+        terminal
+            .draw(|frame| {
+                draw_progress(
+                    frame,
+                    frame.area(),
+                    0.5,
+                    Some("Generating proposals · 50%"),
+                    &Theme::default(),
+                )
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(17, 0)].symbol(), "5");
+        assert_eq!(buffer[(19, 0)].symbol(), "%");
+        assert_eq!(buffer[(0, 0)].symbol(), "█");
+        assert_eq!(buffer[(15, 0)].symbol(), " ");
     }
 
     #[test]
@@ -780,6 +911,32 @@ mod tests {
             assert_eq!(line.width(), at_end.width());
             assert_eq!(line.to_string(), r"a界e\u{301}\t ");
         }
+    }
+
+    #[test]
+    fn text_input_displays_literal_punctuation_and_escapes_control_characters() {
+        use ratatui::{buffer::Buffer, widgets::Widget};
+        let theme = Theme::default();
+        let value = "It's \"a/b\\c\"\t";
+        let expected = r#"It's "a/b\c"\t"#;
+        let mut input = TextInput::new(String::new(), InputKind::Text);
+        for character in value.chars() {
+            input.key(KeyCode::Char(character));
+        }
+        assert_eq!(input.value(), value);
+        input.key(KeyCode::Left);
+        let spans = input.spans(&theme);
+        assert_eq!(spans[1].content, "\\");
+        assert_eq!(Line::from_iter(spans).to_string().trim_end(), expected);
+        let state = input.ratcn_state();
+        assert_eq!(state.value(), expected);
+        assert_eq!(state.cursor(), expected.len() - 2);
+
+        let area = Rect::new(0, 0, 30, 1);
+        let mut buffer = Buffer::empty(area);
+        input.field(&theme).render(area, &mut buffer);
+        let row: String = (0..area.width).map(|x| buffer[(x, 0)].symbol()).collect();
+        assert_eq!(row.trim_end(), expected);
     }
 
     #[test]

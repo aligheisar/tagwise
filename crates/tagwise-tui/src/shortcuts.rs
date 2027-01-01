@@ -10,6 +10,14 @@ pub const REPLACE_PRODUCER: KeyCode = KeyCode::Char('\u{03}');
 
 pub const NEXT_WORD: KeyCode = KeyCode::Char('\u{06}');
 
+pub fn horizontal_key(key: KeyCode) -> KeyCode {
+    match key {
+        KeyCode::Char('h') => KeyCode::Left,
+        KeyCode::Char('l') => KeyCode::Right,
+        key => key,
+    }
+}
+
 pub fn half_page_direction(key: KeyEvent) -> Option<bool> {
     match (key.modifiers, key.code) {
         (KeyModifiers::CONTROL, KeyCode::Char('d')) => Some(true),
