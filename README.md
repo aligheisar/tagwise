@@ -171,6 +171,36 @@ needed for each request. When you select a hosted endpoint, that data is sent
 to the service. The API key is masked in Settings and saved in the local
 SQLite database.
 
+From Library Overview or the track list in Tag Summary, press `Space` to
+mark tracks or folders. Selecting advances to the next row, and a folder
+selects all its tracks in the current view, including collapsed subfolders.
+Press `F3` to transfer the selection to workspace chat and clear the row
+highlights. The Tag
+Summary group list can attach all tracks in marked groups. In History,
+`Space` marks batches. Press `F8` to open or close workspace chat from any
+screen, including dialogs. `Tab` returns focus to the application and
+Attachments apply to the next message you send. Use `/detach` to remove them
+before sending.
+
+Workspace chat can inspect indexed tags, summarize History, look up public
+recording metadata when requested, and queue tag edits or producer steps.
+Catalog searches try MusicBrainz, iTunes, and Deezer in that order until a
+source returns matches. Ask for a specific catalog to search it directly.
+You can also ask the assistant to correct titles from filenames or separate
+semicolon-delimited artists in a named library. Press `F7` after the turn to
+open the pending proposals for review. Workspace conversation history lasts for the current session.
+
+Use `/permission` to open the access picker. The current level is highlighted.
+Press Enter to save your choice or Esc to cancel. The selection
+applies to both chats and is saved in the local TagWise database.
+
+- **Read** allows library, history, review, and catalog inspection.
+- **Review** also allows preparing proposals and changing review
+  decisions. This is the default.
+- **Full** also allows applying accepted proposals, rolling back
+  changes, managing registered libraries and producers, scanning, and
+  supported track repairs. Ask explicitly for file changes or maintenance.
+
 In Review, press `F3` to open the assistant, `Enter` to send an
 instruction, `Tab` to return focus to Review, and `F4` to cancel an active
 turn while the assistant has focus. Each successful turn commits its review

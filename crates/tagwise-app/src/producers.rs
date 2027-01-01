@@ -289,40 +289,63 @@ impl App {
         cancel: Cancel,
         progress: impl Fn(String) + Send + 'static,
     ) -> std::io::Result<JoinHandle<Result<String>>> {
-        let database = self.worker_database()?;
-        let producer_runs = self.producer_runs.clone();
-        thread::Builder::new()
-            .name("tagwise-proposals".into())
-            .spawn(move || {
-                timed("generate operations", || {
-                    let mut conn = database::open(database)?;
-                    let batch = new_id(&conn)?;
-                    let time = timestamp(&conn)?;
-                    let mut run = timed("run producers and preflight proposals", || {
-                        catalog.0.run_steps_with_progress(
-                            &mut conn, &steps, &library, &batch, &cancel, &progress,
-                        )
-                    })?;
-                    ensure!(!cancel.cancelled(), "Proposal generation cancelled");
-                    progress(format!(
-                        "Saving {} proposals for review",
-                        run.batch.operations.len()
-                    ));
-                    let producer_ids: Vec<_> =
-                        steps.iter().map(|step| step.producer_id.as_str()).collect();
-                    save_run(&mut conn, &mut run, &time, initial_review, &producer_ids)?;
-                    let mut histories = producer_runs.lock().unwrap();
-                    let history = Arc::make_mut(histories.entry(library).or_default());
-                    for (step, summary) in steps.into_iter().zip(run.summaries) {
-                        let summary = Arc::new(summary);
-                        history
-                            .by_producer
-                            .insert(step.producer_id, summary.clone());
-                        history.by_step.insert(step.instance_id, summary);
-                    }
-                    Ok(batch)
-                })
-            })
+        self.start_mutable_background("tagwise-proposals", move |mut app| {
+            let (batch, _) = app.generate_proposals(
+                &library,
+                &catalog.0,
+                steps,
+                initial_review,
+                &cancel,
+                progress,
+            )?;
+            Ok(batch)
+        })
+    }
+
+    pub(crate) fn generate_proposals(
+        &mut self,
+        library: &str,
+        registry: &Registry,
+        steps: Vec<ProducerStep>,
+        initial_review: InitialReview,
+        cancel: &Cancel,
+        progress: impl Fn(String),
+    ) -> Result<(String, usize)> {
+        timed("generate operations", || {
+            let batch = new_id(&self.conn)?;
+            let time = timestamp(&self.conn)?;
+            let mut run = timed("run producers and preflight proposals", || {
+                registry.run_steps_with_progress(
+                    &mut self.conn,
+                    &steps,
+                    library,
+                    &batch,
+                    cancel,
+                    &progress,
+                )
+            })?;
+            ensure!(!cancel.cancelled(), "Proposal generation cancelled");
+            let count = run.batch.operations.len();
+            progress(format!("Saving {count} proposals for review"));
+            let producer_ids: Vec<_> = steps.iter().map(|step| step.producer_id.as_str()).collect();
+            save_run(
+                &mut self.conn,
+                &mut run,
+                &time,
+                initial_review,
+                &producer_ids,
+            )?;
+            let mut histories = self.producer_runs.lock().unwrap();
+            let history = Arc::make_mut(histories.entry(library.into()).or_default());
+            for (step, summary) in steps.into_iter().zip(run.summaries) {
+                let summary = Arc::new(summary);
+                history
+                    .by_producer
+                    .insert(step.producer_id, summary.clone());
+                history.by_step.insert(step.instance_id, summary);
+            }
+            Ok((batch, count))
+        })
     }
 }
 

@@ -863,7 +863,8 @@ fn confirms_and_applies_only_accepted_operations_and_reports_conflict() {
         &[
             ("\x1b[?25l", b"5"),
             ("Batch 1/1", b"\r"),
-            ("Confirm apply", b"n?"),
+            ("Confirm apply", b"\x1b[19~"),
+            ("Workspace assistant", b"\x1b[19~n?"),
             ("Keyboard shortcuts", b"?v"),
             ("Rejected", b"q"),
         ],
@@ -1346,4 +1347,156 @@ fn selects_an_installed_ollama_model_in_settings() {
     let config = tagwise_review::load_config(&conn).unwrap();
     assert!(config.enabled);
     assert_eq!(config.model, model);
+}
+
+#[test]
+fn attaches_selected_tracks_and_opens_the_assistants_review() {
+    use serde_json::{Value, json};
+    use std::{
+        io::{BufRead, BufReader},
+        net::TcpListener,
+    };
+    use tagwise_core::{OperationKind, ReviewStatus};
+    use tagwise_database::{LibraryService, indexed_files, operation_store, synchronize};
+
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path().join("Music");
+    std::fs::create_dir(&root).unwrap();
+    let audio = include_bytes!("../../tagwise-metadata/tests/fixtures/silence.mp3");
+    let track = root.join("Attached Track.mp3");
+    std::fs::write(&track, audio).unwrap();
+    std::fs::write(root.join("Unselected Track.mp3"), audio).unwrap();
+
+    let db = data.path().join("tagwise.sqlite3");
+    let mut conn = tagwise_database::open(&db).unwrap();
+    let mut libraries = LibraryService::new(&mut conn);
+    libraries
+        .register("music", "Music", &root, "2026-01-01")
+        .unwrap();
+    libraries.select("music").unwrap();
+    synchronize(&mut conn, "music", &tagwise_metadata::LoftyMetadata, |_| {}).unwrap();
+    let file_id = indexed_files(&conn, "music")
+        .unwrap()
+        .into_iter()
+        .find(|file| file.path == "Attached Track.mp3")
+        .unwrap()
+        .id;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    tagwise_review::save_config(
+        &conn,
+        &tagwise_llm::Config {
+            enabled: true,
+            provider: tagwise_llm::ProviderKind::OpenAi,
+            endpoint: format!("http://{}/v1", listener.local_addr().unwrap()),
+            model: "test-model".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    drop(conn);
+    let server = std::thread::spawn(move || {
+        let actions = [
+            json!({"action":"tracks","attached_only":true}),
+            json!({"action":"queue_tags","edits":[{"track":file_id,"field":"title","values":["Attached Track"]}]}),
+            json!({"action":"reply","text":"Queued a title correction."}),
+            json!({"action":"reply","text":"No track attachments."}),
+        ];
+        for (index, action) in actions.into_iter().enumerate() {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut request = BufReader::new(&mut socket);
+            let mut length = None;
+            loop {
+                let mut line = String::new();
+                assert_ne!(request.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = Some(value.trim().parse().unwrap());
+                }
+            }
+            let mut body = vec![0; length.unwrap()];
+            request.read_exact(&mut body).unwrap();
+            let messages: Value = serde_json::from_slice(&body).unwrap();
+            let last = messages["messages"].as_array().unwrap().last().unwrap()["content"]
+                .as_str()
+                .unwrap();
+            if index == 1 {
+                assert!(last.contains(&file_id), "{last}");
+                assert!(last.contains("Attached Track.mp3"), "{last}");
+                assert!(!last.contains("Unselected Track.mp3"), "{last}");
+            }
+            if index == 3 {
+                let context = &messages["messages"].as_array().unwrap();
+                assert!(
+                    context[context.len() - 2]["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains(r#""attached_track_count":0"#)
+                );
+            }
+            let response = json!({"choices":[{"message":{"content":action.to_string()},"finish_reason":"stop"}]}).to_string();
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+        }
+    });
+    run_from_overview(
+        data.path(),
+        &root,
+        &[
+            ("overview", b" \x1bOR"),
+            ("1 attached", b"\t3"),
+            ("Tag Summary · artist", b"\r"),
+            ("Space Select track", b" \x1bOR"),
+            ("> ▏", b"Correct this track's title using its filename.\r"),
+            (
+                "F7 Open assistant review",
+                b"\x1b[19~\x1b[19~Are there any attached tracks?\r",
+            ),
+            ("No track attachments.", b"\x1b[18~"),
+            ("Batch 1/1", b"q"),
+        ],
+    );
+    server.join().unwrap();
+    let conn = tagwise_database::open(&db).unwrap();
+    let batches = operation_store::prepared_batches(&conn, "music").unwrap();
+    assert_eq!(batches.len(), 1);
+    let batch = operation_store::load(&conn, &batches[0]).unwrap().unwrap();
+    let [proposal] = batch.operations.as_slice() else {
+        panic!("Expected exactly one proposal");
+    };
+    assert_eq!(proposal.target, "Attached Track.mp3");
+    assert_eq!(proposal.review, ReviewStatus::Pending);
+    let OperationKind::UpdateTags { tags } = &proposal.kind else {
+        panic!("Expected a tag update");
+    };
+    assert_eq!(tags["title"], ["Attached Track"]);
+    assert_eq!(std::fs::read(track).unwrap(), audio);
+}
+
+#[test]
+fn global_assistant_shortcut_works_in_editor_help_and_settings() {
+    let data = tempfile::tempdir().unwrap();
+    run_terminal_steps(
+        data.path(),
+        None,
+        &[
+            ("Folder path", b"\x1b[19~"),
+            ("Workspace assistant", b"draft\x1b[19~\x1b[Z?"),
+            ("Keyboard shortcuts", b"\x1b[19~"),
+            ("Workspace assistant", b"\x1b[3~/exit\r?q"),
+        ],
+    );
+    run_terminal_steps(
+        data.path(),
+        None,
+        &[
+            ("\x1b[?25l", b"\x1b[Z,"),
+            ("Show contextual details", b"\x1b[19~"),
+            ("Workspace assistant", b"\x1b[19~q"),
+        ],
+    );
 }

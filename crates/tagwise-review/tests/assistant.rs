@@ -667,3 +667,61 @@ fn rejects_duplicate_choices_and_accepts_corrected_yes_no_question() {
         ["Yes", "No"]
     );
 }
+
+#[test]
+fn oversized_workspace_catalog_can_select_a_library_with_a_small_context() {
+    let config = Config {
+        enabled: true,
+        context_tokens: 4096,
+        ..Config::default()
+    };
+    let provider = Mock::new(vec![
+        json!({"action":"libraries"}),
+        json!({"action":"select_library","arguments":{"library":"records"}}),
+        json!({"action":"register_library","arguments":{"path":"/media/Hans Zimmer"}}),
+        json!({"action":"reply","text":"Selected Records."}),
+    ]);
+    let tools = (0..32).map(|i| tagwise_review::Tool {
+        name: match i { 0 => "libraries", 1 => "select_library",
+                2 => "register_library", _ => "other_action" },
+        description: "Read or modify an application object using the supplied ID.",
+        properties: json!({"library":{"type":"string","description":"Long argument description".repeat(20)},"path":{"type":"string"}}),
+        required: &[],
+    }).collect::<Vec<_>>();
+    let messages = vec![
+        tagwise_llm::Message::new(tagwise_llm::Role::System, "Follow the user's request."),
+        tagwise_llm::Message::new(
+            tagwise_llm::Role::User,
+            "Host context: current library music.",
+        ),
+        tagwise_llm::Message::new(tagwise_llm::Role::User, "Select Records."),
+    ];
+    let mut selected = false;
+    let mut registered = false;
+    let (reply, _) = tagwise_review::run_workspace(
+        &provider,
+        &config,
+        &config.control(Cancel::default()),
+        messages,
+        &tools,
+        |name, arguments| match name {
+            "libraries" => Ok(json!({"items":[{"id":"records","name":"Records"}]})),
+            "select_library" => {
+                assert_eq!(arguments["library"], "records");
+                selected = true;
+                Ok(json!({"selected":"records"}))
+            }
+            "register_library" => {
+                assert_eq!(arguments["path"], "/media/Hans Zimmer");
+                registered = true;
+                Ok(json!({"id":"hans-zimmer"}))
+            }
+            _ => unreachable!(),
+        },
+        |_| {},
+    )
+    .unwrap();
+    assert!(selected);
+    assert!(registered);
+    assert_eq!(reply, "Selected Records.");
+}

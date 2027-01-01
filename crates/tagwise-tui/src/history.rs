@@ -28,6 +28,7 @@ pub struct History {
     layout: HistoryLayout,
     outcomes: BTreeMap<String, Vec<(String, usize)>>,
     batch_cursor: usize,
+    attached_batches: std::collections::BTreeSet<String>,
     detail: Option<BatchDetail>,
     rollback_sources: BTreeMap<String, String>,
     cursor: usize,
@@ -55,6 +56,7 @@ impl History {
             outcomes,
             rollback_sources,
             batch_cursor: 0,
+            attached_batches: Default::default(),
             detail: None,
             cursor: 0,
             scroll: 0,
@@ -88,6 +90,13 @@ impl History {
         self.rows
             .iter()
             .position(|&(index, _)| self.batches[index].0 == id)
+    }
+
+    pub fn take_assistant_references(&mut self) -> Vec<tagwise_app::AssistantReference> {
+        std::mem::take(&mut self.attached_batches)
+            .into_iter()
+            .map(|id| tagwise_app::AssistantReference::Batch { id })
+            .collect()
     }
 
     pub fn library(&self) -> &str {
@@ -201,7 +210,7 @@ impl History {
         } else if self.detail.is_some() {
             "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  u Undo operation  ·  U Undo batch  ·  PgUp/PgDn Details  ·  r Select source  ·  F2 Review revisions  ·  Esc/b Back  ·  q Quit"
         } else {
-            "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  Enter Open batch  ·  r Select source  ·  PgUp/PgDn Details  ·  Esc/b Overview  ·  q Quit"
+            "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  Enter Open batch  ·  Space Select batch  ·  F3 Attach  ·  r Select source  ·  PgUp/PgDn Details  ·  Esc/b Overview  ·  q Quit"
         }
     }
 
@@ -232,6 +241,25 @@ impl History {
             return false;
         }
         match key {
+            KeyCode::Char(' ') => {
+                if let Some((id, _, _)) = self.selected_batch() {
+                    let id = id.clone();
+                    if !self.attached_batches.remove(&id) {
+                        self.attached_batches.insert(id);
+                        if self.detail.is_none()
+                            && let Some(next) = crate::list::navigate(
+                                self.batch_cursor,
+                                KeyCode::Down,
+                                self.rows.len(),
+                            )
+                            && next != self.batch_cursor
+                        {
+                            self.batch_cursor = next;
+                            self.scroll = 0;
+                        }
+                    }
+                }
+            }
             KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(1),
             KeyCode::PageDown => {
                 self.scroll = (self.scroll + 1).min(self.details().len().saturating_sub(1))
@@ -340,14 +368,15 @@ impl History {
         }
         let count = usize::from(height).saturating_sub(lines.len() + 1);
         if let Some(BatchDetail { batch, .. }) = &self.detail {
-            lines.push(Line::from(vec![
+            let header = Line::from(vec![
                 Span::styled(
                     format!("Batch {:.8}", batch.id.escape_debug().to_string()),
                     theme.heading,
                 ),
                 self.rollback_label(&batch.id, theme),
                 Span::styled(format!(" · {:?}", batch.status), theme.heading),
-            ]));
+            ]);
+            lines.push(theme.mark_row(header, self.attached_batches.contains(&batch.id), false));
             lines.extend(crate::components::selectable_rows(
                 crate::list::visible(&batch.operations, self.cursor, count),
                 Some(self.cursor),
@@ -376,7 +405,7 @@ impl History {
                 crate::list::visible(&self.rows, self.batch_cursor, count)
             {
                 let (id, state, created) = &self.batches[batch];
-                lines.push(theme.list_row(
+                let row = theme.list_row(
                     depth,
                     index == self.batch_cursor,
                     [
@@ -386,6 +415,11 @@ impl History {
                         Span::styled(state.replace('_', " "), batch_style(state, theme)),
                         Span::raw(format!(" · {}", created.escape_debug())),
                     ],
+                );
+                lines.push(theme.mark_row(
+                    row,
+                    self.attached_batches.contains(id),
+                    index == self.batch_cursor,
                 ));
             }
         }

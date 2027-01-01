@@ -103,9 +103,29 @@ fn run() -> Result<()> {
         let mut background_apply: Option<apply::Apply> = None;
         let mut background_history: Option<history::History> = None;
         let mut settings: Option<settings::Settings> = None;
+        let mut workspace_chat = assistant::Panel::default();
         let folder_check_interval = Duration::from_secs(2);
         let mut next_folder_check = Instant::now() + folder_check_interval;
         loop {
+            if workspace_chat.poll() && welcome.sync_libraries(&mut app)? {
+                workspace_chat.sync_workspace_library(
+                    welcome.active_library().map(|library| library.id.clone()),
+                );
+                let reopen_overview = overview_requested || overview.is_some();
+                overview = None;
+                overview_requested = reopen_overview;
+                index_load = welcome
+                    .active_library()
+                    .filter(|_| reopen_overview)
+                    .map(|library| app.scan(library.id.clone(), ScanMode::Load));
+                if let Some(screen) = review.take().filter(review::Review::running) {
+                    background_review = Some(screen);
+                }
+                if let Some(screen) = history.take().filter(history::History::running) {
+                    background_history = Some(screen);
+                }
+                last_find = None;
+            }
             if triage_batch
                 .as_ref()
                 .is_some_and(std::thread::JoinHandle::is_finished)
@@ -213,6 +233,7 @@ fn run() -> Result<()> {
             let theme = theme::Theme::new(preferences.theme);
             let mut workspace = workspace::Workspace {
                 theme: &theme,
+                assistant: &workspace_chat,
                 welcome: &welcome,
                 overview: overview.as_ref(),
                 scan: scan.as_ref().or(index_load.as_ref()),
@@ -240,10 +261,15 @@ fn run() -> Result<()> {
             workspace.last_find = last_find.as_ref().filter(|_| searchable);
             let mut navigation_height = 0;
             terminal.draw(|frame| navigation_height = workspace::draw(frame, workspace))?;
-            let working = history
-                .iter()
-                .chain(background_history.iter())
-                .any(history::History::running)
+            let working = workspace_chat.running()
+                || review
+                    .as_ref()
+                    .and_then(review::Review::assistant_panel)
+                    .is_some_and(assistant::Panel::running)
+                || history
+                    .iter()
+                    .chain(background_history.iter())
+                    .any(history::History::running)
                 || apply
                     .iter()
                     .chain(background_apply.iter())
@@ -281,10 +307,13 @@ fn run() -> Result<()> {
                         ..
                     },
                 ) => {
-                    if help.is_none()
-                        && search.is_none()
-                        && let Some(chat) =
-                            review.as_ref().and_then(review::Review::assistant_panel)
+                    if (workspace_chat.focused
+                        || workspace_chat.question_open()
+                        || (help.is_none() && search.is_none()))
+                        && let Some(chat) = workspace_chat
+                            .visible
+                            .then_some(&workspace_chat)
+                            .or_else(|| review.as_ref().and_then(review::Review::assistant_panel))
                         && chat.mouse_scroll(mouse)
                     {
                         continue;
@@ -298,9 +327,41 @@ fn run() -> Result<()> {
                 }
                 _ => continue,
             };
-            if triage_batch.is_some()
-                || !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
+            if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+                continue;
+            }
+            if key.code == shortcuts::WORKSPACE_ASSISTANT {
+                if key.kind != KeyEventKind::Press {
+                    continue;
+                }
+                shortcuts.clear();
+                if workspace_chat.focused || workspace_chat.question_open() {
+                    workspace_chat.focused = false;
+                    workspace_chat.visible = false;
+                } else if workspace_chat.running() {
+                    workspace_chat.visible = true;
+                    workspace_chat.focused = true;
+                } else {
+                    workspace_chat.open_workspace(assistant_context(
+                        &welcome,
+                        overview.as_ref(),
+                        producers.as_ref(),
+                        review.as_ref(),
+                        history.as_ref(),
+                        settings.is_some(),
+                        apply.is_some(),
+                    ));
+                }
+                continue;
+            }
+            if workspace_chat.visible
+                && (workspace_chat.focused || workspace_chat.question_open())
+                && (key.code != KeyCode::F(7) || workspace_chat.question_open())
             {
+                workspace_chat.workspace_key(key, &mut app);
+                continue;
+            }
+            if triage_batch.is_some() {
                 continue;
             }
             let half_page = shortcuts::half_page_direction(key);
@@ -592,6 +653,63 @@ fn run() -> Result<()> {
                 }
                 continue;
             }
+            if settings.is_none() && apply.is_none() && search.is_none() {
+                if key.code == KeyCode::F(7)
+                    && key.kind == KeyEventKind::Press
+                    && !busy_screen
+                    && !history.as_ref().is_some_and(history::History::running)
+                    && !review
+                        .as_ref()
+                        .is_some_and(|screen| screen.blocks_navigation())
+                    && let Some((library, batch)) = workspace_chat.workspace_batch.take()
+                {
+                    workspace_chat.focused = false;
+                    workspace_chat.visible = false;
+                    history = None;
+                    cached_producers = producers.take().or(cached_producers);
+                    review = Some(review::Review::start_opening_batch(
+                        &app,
+                        library,
+                        batch,
+                        preferences.initial_review,
+                    ));
+                    continue;
+                }
+                if !typing
+                    && !busy_screen
+                    && key.kind == KeyEventKind::Press
+                    && key.code == KeyCode::F(3)
+                    && review.as_ref().is_none_or(review::Review::in_tag_summary)
+                {
+                    if !workspace_chat.running() {
+                        let mut context = assistant_context(
+                            &welcome,
+                            overview.as_ref(),
+                            producers.as_ref(),
+                            review.as_ref(),
+                            history.as_ref(),
+                            false,
+                            false,
+                        );
+                        context.references = if let Some(screen) = &mut history {
+                            screen.take_assistant_references()
+                        } else if let Some(screen) = &mut review {
+                            screen.take_assistant_references()
+                        } else if producers.is_none()
+                            && let Some(screen) = &mut overview
+                        {
+                            screen.take_assistant_references()
+                        } else {
+                            Vec::new()
+                        };
+                        workspace_chat.open_workspace(context);
+                    } else {
+                        workspace_chat.visible = true;
+                        workspace_chat.focused = true;
+                    }
+                    continue;
+                }
+            }
             let Some(code) = shortcuts.key(key, typing, remove, busy_screen, replace_producer)
             else {
                 continue;
@@ -737,6 +855,9 @@ fn run() -> Result<()> {
                     settings_warning.take(),
                 ));
             } else if let Some(screen) = &mut history {
+                if key.code == KeyCode::Char(' ') && key.kind != KeyEventKind::Press {
+                    continue;
+                }
                 if screen.running() && matches!(key.code, KeyCode::Esc | KeyCode::Char('b')) {
                     background_history = history.take();
                     continue;
@@ -806,12 +927,19 @@ fn run() -> Result<()> {
                     continue;
                 }
                 if screen.assistant_key(key, &mut app) {
+                    if key.code == KeyCode::F(3) {
+                        workspace_chat.visible = false;
+                    }
                     continue;
                 }
                 match key.code {
                     KeyCode::Char('q') if !screen.typing() => break,
                     KeyCode::Enter
                         if screen.in_tag_summary() && key.kind != KeyEventKind::Press => {}
+                    KeyCode::Char(' ')
+                        if screen.in_tag_summary()
+                            && !screen.typing()
+                            && key.kind != KeyEventKind::Press => {}
                     _ if screen.editing() => screen.key(
                         components::Autocomplete::navigation_key(key, screen.typing()),
                         &mut app,
@@ -894,6 +1022,12 @@ fn run() -> Result<()> {
                     }
                 }
             } else if let Some(screen) = &mut overview {
+                if key.code == KeyCode::Char(' ')
+                    && key.kind != KeyEventKind::Press
+                    && !screen.triage_open()
+                {
+                    continue;
+                }
                 match key.code {
                     KeyCode::Char('q') => break,
                     KeyCode::Esc if scan_running => {
@@ -1020,6 +1154,45 @@ fn run() -> Result<()> {
         welcome.save_pending_selection(&mut app);
     }
     Ok(())
+}
+
+fn assistant_context(
+    welcome: &welcome::Welcome,
+    overview: Option<&overview::Overview>,
+    producers: Option<&producers::Producers>,
+    review: Option<&review::Review>,
+    history: Option<&history::History>,
+    settings: bool,
+    apply: bool,
+) -> tagwise_app::AssistantContext {
+    let library = welcome.active_library().map(|library| library.id.clone());
+    let (view, library) = if settings {
+        ("Settings", library)
+    } else if apply {
+        ("Apply", library)
+    } else if let Some(screen) = history {
+        ("History", Some(screen.library().to_owned()))
+    } else if let Some(screen) = review {
+        (
+            if screen.in_tag_summary() {
+                "Tag Summary"
+            } else {
+                "Review"
+            },
+            Some(screen.library().to_owned()),
+        )
+    } else if producers.is_some() {
+        ("Producers", library)
+    } else if overview.is_some() {
+        ("Library Overview", library)
+    } else {
+        ("Libraries", library)
+    };
+    tagwise_app::AssistantContext {
+        view,
+        library,
+        references: Vec::new(),
+    }
 }
 
 fn open_review(

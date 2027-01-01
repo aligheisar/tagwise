@@ -77,6 +77,31 @@ impl Welcome {
         Ok(())
     }
 
+    /// Refresh the picker after a workspace action and report an active-library change.
+    pub fn sync_libraries(&mut self, app: &mut App) -> anyhow::Result<bool> {
+        let libraries = app.libraries()?;
+        let selected = app.selected_library()?.map(|library| library.id);
+        let selection_changed = selected != self.selected;
+        if !selection_changed && libraries == self.libraries {
+            return Ok(false);
+        }
+        let focused = if selection_changed {
+            selected.as_deref()
+        } else {
+            self.libraries
+                .get(self.cursor)
+                .map(|library| library.id.as_str())
+        };
+        self.cursor = libraries
+            .iter()
+            .position(|library| Some(library.id.as_str()) == focused)
+            .unwrap_or_else(|| self.cursor.min(libraries.len().saturating_sub(1)));
+        self.libraries = libraries;
+        self.selected = selected;
+        self.refresh_folders();
+        Ok(selection_changed)
+    }
+
     pub fn refresh_folders(&mut self) {
         self.unavailable = self
             .libraries
@@ -404,6 +429,23 @@ mod tests {
     use std::fs;
 
     #[cfg(unix)]
+    #[test]
+    fn syncing_libraries_removes_inactive_entries_without_switching_libraries() {
+        let mut app = crate::test_app(tagwise_database::open_in_memory().unwrap());
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let active = app.open_folder(first.path()).unwrap();
+        let removed = app.open_folder(second.path()).unwrap();
+        app.select_library(&active.id).unwrap();
+        let mut welcome = Welcome::new(&mut app, None).unwrap();
+        assert_eq!(welcome.libraries.len(), 2);
+
+        assert!(app.remove_library(&removed.id).unwrap());
+        assert!(!welcome.sync_libraries(&mut app).unwrap());
+        assert_eq!(welcome.libraries.len(), 1);
+        assert_eq!(welcome.active_library().unwrap().id, active.id);
+    }
+
     #[test]
     fn refresh_tracks_a_registered_folder_disappearing_and_returning() {
         let directory = tempfile::tempdir().unwrap();

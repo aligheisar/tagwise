@@ -25,7 +25,10 @@ pub use tagwise_plugin_protocol::{ProducerChange, ProducerImpact};
 use tagwise_producer_manager::ProducerManager;
 pub use tagwise_producer_manager::{ProducerRun, ProposalSummary};
 
-pub use assistant::{AssistantEvent, ModelDiscovery, set_ai_endpoint};
+pub use assistant::{
+    AssistantContext, AssistantEvent, AssistantPermission, AssistantReference, ModelDiscovery,
+    WorkspaceReply, set_ai_endpoint,
+};
 pub use library::{
     FolderState, LibraryIndex, Scan, ScanMode, ScanProgress, ScanRepair, folder_completions,
     folder_state, folder_status, resolve_folder_input,
@@ -156,6 +159,14 @@ impl App {
         name: &str,
         task: impl FnOnce(&Self) -> Result<T> + Send + 'static,
     ) -> std::io::Result<std::thread::JoinHandle<Result<T>>> {
+        self.start_mutable_background(name, move |app| task(&app))
+    }
+
+    fn start_mutable_background<T: Send + 'static>(
+        &self,
+        name: &str,
+        task: impl FnOnce(Self) -> Result<T> + Send + 'static,
+    ) -> std::io::Result<std::thread::JoinHandle<Result<T>>> {
         let database = self.worker_database()?;
         let manager = self.manager.clone();
         let producer_runs = self.producer_runs.clone();
@@ -163,7 +174,7 @@ impl App {
             .name(name.into())
             .spawn(move || {
                 let conn = tagwise_database::open(&database)?;
-                task(&Self {
+                task(Self {
                     conn,
                     database,
                     manager,

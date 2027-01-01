@@ -27,6 +27,7 @@ pub struct Help {
 
 pub struct Workspace<'a> {
     pub theme: &'a Theme,
+    pub assistant: &'a crate::assistant::Panel,
     pub welcome: &'a Welcome,
     pub overview: Option<&'a Overview>,
     pub scan: Option<&'a Scan>,
@@ -104,6 +105,7 @@ const SCREEN_SHORTCUTS: [(&str, &str); 7] = [
 pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) -> u16 {
     let Workspace {
         theme,
+        assistant,
         welcome,
         overview,
         scan,
@@ -123,6 +125,11 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) -> u16 {
         background_producers,
     } = workspace;
     let area = frame.area();
+    assistant.clear_area();
+    let assistant_overlay = assistant.visible && (assistant.focused || assistant.question_open());
+    let active_chat = (assistant.visible && !assistant_overlay)
+        .then_some(assistant)
+        .or_else(|| review.and_then(Review::assistant_panel));
     if let Some(chat) = review.and_then(Review::assistant_panel) {
         chat.clear_area();
     }
@@ -150,7 +157,13 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) -> u16 {
     );
     let rail_visible = area.width >= 70;
     let review_shortcuts = review.map(Review::shortcuts);
-    let shortcuts = if search.is_some() {
+    let shortcuts = if assistant_overlay {
+        if assistant.running() {
+            "F4 Cancel assistant  ·  Tab Return to application  ·  Esc Hide chat"
+        } else {
+            "Enter Send  ·  PgUp/PgDn Conversation  ·  Tab Return to application  ·  Esc Hide chat"
+        }
+    } else if search.is_some() {
         "Enter Jump to match  ·  Esc Cancel search"
     } else if let Some(settings) = settings {
         settings.shortcuts()
@@ -183,14 +196,18 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) -> u16 {
     } else {
         welcome.shortcuts()
     };
-    let footer_shortcuts =
-        if search.is_none() && settings.is_none() && history.is_none() && apply.is_none() {
-            review
-                .and_then(Review::footer_shortcuts)
-                .unwrap_or(shortcuts)
-        } else {
-            shortcuts
-        };
+    let footer_shortcuts = if search.is_none()
+        && settings.is_none()
+        && history.is_none()
+        && apply.is_none()
+        && !assistant.focused
+    {
+        review
+            .and_then(Review::footer_shortcuts)
+            .unwrap_or(shortcuts)
+    } else {
+        shortcuts
+    };
     let background_status = [
         scan.filter(|worker| worker.running() && worker.mode() != tagwise_app::ScanMode::Load)
             .map(|_| "F6 Cancel scan"),
@@ -215,6 +232,10 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) -> u16 {
                 "6 Rollback result"
             }
         }),
+        assistant
+            .workspace_batch
+            .as_ref()
+            .map(|_| "F7 Open assistant review"),
         background_producers
             .filter(|screen| screen.loading())
             .map(|_| "4 Producer work in progress…"),
@@ -488,7 +509,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) -> u16 {
     let mut content_area = content_area;
     if settings.is_none()
         && apply.is_none()
-        && let Some(chat) = review.and_then(Review::assistant_panel)
+        && let Some(chat) = active_chat
     {
         let height = content_area.height;
         let panel_height = if chat.focused {
@@ -609,9 +630,9 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) -> u16 {
         };
         components::modal::confirmation(frame, title, text, height, theme);
     }
-    if settings.is_none()
+    if !assistant_overlay
+        && settings.is_none()
         && apply.is_none()
-        && history.is_none()
         && help.is_none()
         && let Some(chat) = review.and_then(Review::question_panel)
     {
@@ -644,6 +665,15 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) -> u16 {
         for (heading, bindings) in [
             ("Switch screens", screen_bindings.as_slice()),
             (
+                "Workspace assistant",
+                &[
+                    ("Space", "Mark tracks, tag groups, or history batches"),
+                    ("F3", "Attach marked items and open chat"),
+                    ("F8", "Open or close workspace chat from any screen"),
+                    ("F7", "Open the assistant’s prepared review"),
+                ],
+            ),
+            (
                 "Lists and trees",
                 &[
                     ("↑↓ / j/k", "Move through rows"),
@@ -670,7 +700,7 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) -> u16 {
                     ("Ctrl+← / →", "Move by word"),
                     ("Backspace", "Delete previous character"),
                     ("Delete", "Clear text"),
-                    ("Ctrl+W", "Delete previous word"),
+                    ("Ctrl+W / Ctrl+Backspace", "Delete previous word"),
                 ][..],
             ),
             (
@@ -716,9 +746,28 @@ pub fn draw(frame: &mut Frame, workspace: Workspace<'_>) -> u16 {
             "/ Search  ·  ↑↓ Scroll  ·  Ctrl+d/u  ·  PgUp/PgDn  ·  Esc/? Close"
         };
         frame.render_widget(Paragraph::new(hints).style(theme.muted), controls);
+        if assistant_overlay {
+            draw_workspace_assistant(frame, assistant, theme);
+        }
         return inner.height;
     }
+    if assistant_overlay {
+        draw_workspace_assistant(frame, assistant, theme);
+    }
     apply_height.unwrap_or(height)
+}
+
+fn draw_workspace_assistant(frame: &mut Frame, assistant: &crate::assistant::Panel, theme: &Theme) {
+    let area = frame.area();
+    let horizontal_margin = area.width.saturating_sub(96) / 2;
+    let vertical_margin = area.height / 6;
+    let area = area.inner(ratatui::layout::Margin {
+        horizontal: horizontal_margin,
+        vertical: vertical_margin,
+    });
+    frame.render_widget(ratatui::widgets::Clear, area);
+    assistant.draw(frame, area, theme);
+    assistant.draw_question(frame, theme);
 }
 
 fn help_row(keys: &str, action: &str, theme: &Theme) -> Line<'static> {

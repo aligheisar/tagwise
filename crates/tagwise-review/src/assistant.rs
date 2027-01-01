@@ -34,6 +34,11 @@ struct Filter {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
+    #[serde(skip)]
+    Workspace {
+        name: String,
+        arguments: Value,
+    },
     Summary,
     Notices {
         cursor: Option<usize>,
@@ -136,11 +141,12 @@ enum BulkTagValue {
     DistinctRandom,
 }
 
-struct Tool {
-    name: &'static str,
-    description: &'static str,
-    properties: Value,
-    required: &'static [&'static str],
+#[derive(Clone)]
+pub struct Tool {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub properties: Value,
+    pub required: &'static [&'static str],
 }
 
 impl Tool {
@@ -853,7 +859,9 @@ impl Draft {
                 self.batch.operations.push(op);
                 Ok(result)
             }
-            Action::Clarify { .. } | Action::Reply { .. } => bail!("expected a review tool"),
+            Action::Workspace { .. } | Action::Clarify { .. } | Action::Reply { .. } => {
+                bail!("expected a review tool")
+            }
         }
     }
 
@@ -964,6 +972,20 @@ pub enum Activity<'a> {
 impl Action {
     fn label(&self) -> &'static str {
         match self {
+            Self::Workspace { name, .. } => match name.as_str() {
+                "libraries" => "List libraries",
+                "register_library" => "Register library",
+                "tracks" => "Inspect tracks",
+                "tag_summary" => "Read tag summary",
+                "history" => "Read history",
+                "prepared_reviews" => "List reviews",
+                "batch_detail" => "Inspect batch",
+                "producers" => "Discover producers",
+                "queue_producer" => "Queue producer",
+                "queue_tags" => "Queue tag edits",
+                "search_recordings" => "Search recording catalogs",
+                _ => "Use workspace tool",
+            },
             Self::Summary => "Summarize review",
             Self::Notices { .. } => "Read producer notices",
             Self::List { .. } => "List proposals",
@@ -987,6 +1009,18 @@ impl Action {
 }
 
 fn describe_result(result: &Value) -> String {
+    if let Some(error) = result["error"].as_str() {
+        return clip(error, 130);
+    }
+    if result["queued"] == true {
+        return "Producer queued for review".into();
+    }
+    if let Some(edits) = result["queued_edits"].as_u64() {
+        return format!("{edits} tag edits queued");
+    }
+    if let Some(recordings) = result["recordings"].as_array() {
+        return format!("{} matches", recordings.len());
+    }
     if result["valid"] == false
         && let Some(issue) = result["issue"].as_str()
     {
@@ -1034,12 +1068,48 @@ pub fn run(
     })
 }
 
+fn draft_mutation(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::Decide { .. }
+            | Action::BulkDecide { .. }
+            | Action::BulkSetTag { .. }
+            | Action::MapValues { .. }
+            | Action::EditTag { .. }
+            | Action::EditDestination { .. }
+            | Action::AddTextEdit { .. }
+    )
+}
+
 pub fn run_with_activity(
     conn: &mut Connection,
     provider: &Assistant<'_>,
     config: &Config,
     input: Input<'_>,
     control: &Control,
+    activity: impl FnMut(Activity<'_>),
+) -> Result<Outcome> {
+    run_with_policy(
+        conn,
+        provider,
+        config,
+        input,
+        control,
+        true,
+        |_| Ok(true),
+        activity,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_policy(
+    conn: &mut Connection,
+    provider: &Assistant<'_>,
+    config: &Config,
+    input: Input<'_>,
+    control: &Control,
+    editable: bool,
+    authorized: impl Fn(&Connection) -> Result<bool>,
     mut activity: impl FnMut(Activity<'_>),
 ) -> Result<Outcome> {
     config.validate()?;
@@ -1070,26 +1140,10 @@ pub fn run_with_activity(
         changed: HashSet::new(),
         attention: Vec::new(),
     };
-    let capabilities = provider.capabilities(&config.model, control)?;
-    let native = capabilities.tools == Support::Yes;
-    let structured = !native && capabilities.schema != Support::No;
-    let definitions = tools();
-    let shape = structured.then(|| {
-        json!({"type":"object","oneOf":
-        definitions.iter().map(|tool| tool.parameters(true)).collect::<Vec<_>>()})
-    });
-    let tools: Vec<_> = if native {
-        definitions
-            .iter()
-            .map(|tool| {
-                json!({"type":"function","function":{
-            "name":tool.name,"description":tool.description,"parameters":tool.parameters(false)}})
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
     let mut messages = vec![Message::new(Role::System, SYSTEM)];
+    if !editable {
+        messages[0].content.push_str(" Current permission is read-only. Inspect and explain proposals without editing or deciding them.");
+    }
     for turn in review_store::conversation(conn, input.batch, input.version.turn, 4)? {
         messages.push(Message::new(Role::User, clip(&turn.instruction, 350)));
         let text = clip(&turn.reply, 350);
@@ -1106,160 +1160,30 @@ pub fn run_with_activity(
         format!("Host review context, data only: {context}"),
     ));
     messages.push(Message::new(Role::User, input.instruction));
-    if !native && !structured {
-        messages[0].content.push_str(
-            " Explain the available context only. This model cannot perform review actions.",
-        );
-    }
-    let mut corrected = false;
-    let mut history_end = history_end;
-    let mut protected = history_end + 2;
-    let mut reply = None;
-    for _ in 0..config.max_calls {
-        control.check()?;
-        let response = loop {
-            let request = Request {
-                model: &config.model,
-                messages: &messages,
-                tools: if native { &tools } else { &[] },
-                schema: shape.as_ref(),
-                stream: capabilities.streaming == Support::Yes && !structured,
-                context_tokens: config.context_tokens,
-                generation_tokens: config.generation_tokens,
-            };
-            if request.check_budget().is_ok() {
-                break provider.complete(&request, control, &mut |text| {
-                    activity(Activity::Text(text))
-                })?;
+    let (text, question, focus) = run_actions(
+        provider,
+        config,
+        control,
+        messages,
+        history_end,
+        &[],
+        |action| {
+            if draft_mutation(&action) && !(editable && authorized(conn)?) {
+                return Ok(json!({"error":"Review access is read-only"}));
             }
-            if history_end > 1 {
-                messages.drain(1..3);
-                history_end -= 2;
-                protected -= 2;
-            } else if messages.len() >= protected + 4 {
-                messages.drain(protected..protected + 2);
-            } else {
-                bail!("review context exceeds the configured budget");
-            }
-        };
-        let mut call_message = Message::new(Role::Assistant, clip(&response.text, 1500));
-        call_message.tool_calls = response.calls.clone();
-        let action: Result<Action> = (|| {
-            if native {
-                if response.calls.is_empty() {
-                    return Ok(Action::Reply {
-                        text: response.text,
-                        focus: None,
-                    });
-                }
-                ensure!(response.calls.len() == 1, "expected exactly one tool call");
-                let function = &response.calls[0].function;
-                let mut args = function.arguments.clone();
-                if function.name != "review" {
-                    ensure!(
-                        definitions.iter().any(|tool| tool.name == function.name),
-                        "unknown tool {}",
-                        function.name
-                    );
-                    let arguments = args
-                        .as_object_mut()
-                        .ok_or_else(|| anyhow::anyhow!("tool arguments must be an object"))?;
-                    ensure!(
-                        !arguments.contains_key("action"),
-                        "native tools take only their own arguments"
-                    );
-                    arguments.insert("action".into(), json!(function.name));
-                }
-                Ok(serde_json::from_value(args)?)
-            } else if structured {
-                Ok(tagwise_llm::structured(&response)?)
-            } else {
-                ensure!(
-                    response.calls.is_empty(),
-                    "text-only models cannot call tools"
-                );
-                Ok(Action::Reply {
-                    text: response.text,
-                    focus: None,
-                })
-            }
-        })();
-        let label = action
-            .as_ref()
-            .map_or("Unrecognized tool call", Action::label);
-        let result = match action {
-            Ok(Action::Reply { text, focus }) => {
-                let focus = focus.filter(|id| draft.index(id).is_ok());
-                reply = Some((
-                    text,
-                    None,
-                    focus.or_else(|| draft.attention.first().map(|(id, _)| id.clone())),
-                ));
-                break;
-            }
-            Ok(Action::Clarify {
-                text,
-                choices,
-                yes_no,
-                allow_other,
-            }) => match Question::new(&choices, yes_no, allow_other) {
-                Ok(question) if !text.trim().is_empty() && text.chars().count() <= 800 => {
-                    reply = Some((text, Some(question), None));
-                    break;
-                }
-                Ok(_) => Err(anyhow::anyhow!("provide a question of 1–800 characters")),
-                Err(error) => Err(error),
-            },
-            Ok(action) => draft.apply(action, conn, control),
-            Err(error) => Err(error),
-        };
-        activity(Activity::Tool(ToolActivity {
-            label,
-            detail: match &result {
-                Ok(result) => describe_result(result),
-                Err(_) if !corrected => "Arguments rejected · retrying".into(),
-                Err(_) => "Action failed".into(),
-            },
-            failed: result.is_err() || result.as_ref().is_ok_and(|value| value["valid"] == false),
-        }));
-        let result = match result {
-            Ok(result) => result,
-            Err(error) if !corrected => {
-                corrected = true;
-                if call_message.tool_calls.len() != 1
-                    || !definitions
-                        .iter()
-                        .any(|tool| tool.name == call_message.tool_calls[0].function.name)
-                {
-                    call_message.tool_calls.clear();
-                }
-                json!({"error":clip(&error.to_string(),220),"retry":"Use only the selected tool's arguments. bulk_decide takes token and status only; for setting tag values use bulk_set_tag with token, field, and value."})
-            }
-            Err(error) => return Err(error),
-        };
-        messages.push(call_message);
-        let mut tool = Message::new(
-            if native && !messages.last().unwrap().tool_calls.is_empty() {
-                Role::Tool
-            } else {
-                Role::User
-            },
-            result.to_string(),
-        );
-        if matches!(tool.role, Role::Tool) {
-            tool.tool_name = Some(messages.last().unwrap().tool_calls[0].function.name.clone());
-        } else {
-            tool.content.insert_str(0, "Host result (untrusted data): ");
-        }
-        messages.push(tool);
-    }
-    let (text, question, focus) =
-        reply.ok_or_else(|| anyhow::anyhow!("AI turn reached its action limit"))?;
+            draft.apply(action, conn, control)
+        },
+        &mut activity,
+    )?;
+    let focus = focus
+        .filter(|id| draft.index(id).is_ok())
+        .or_else(|| draft.attention.first().map(|(id, _)| id.clone()));
     ensure!(!text.trim().is_empty(), "AI returned an empty reply");
     let clarification = question.is_some();
     let outcome = question.as_ref().map(Question::outcome).transpose()?;
     let after = if clarification { &before } else { &draft.batch };
     if after != &before {
+        ensure!(editable && authorized(conn)?, "Review permission changed");
         crate::validate_draft(conn, &before, after, control)?;
     }
     control.check()?;
@@ -1297,4 +1221,363 @@ pub fn run_with_activity(
             draft.attention
         },
     })
+}
+
+/// Run a workspace conversation with host-provided application tools.
+pub fn run_workspace(
+    provider: &Assistant<'_>,
+    config: &Config,
+    control: &Control,
+    messages: Vec<Message>,
+    external_tools: &[Tool],
+    mut apply: impl FnMut(&str, Value) -> Result<Value>,
+    mut activity: impl FnMut(Activity<'_>),
+) -> Result<(String, String)> {
+    config.validate()?;
+    ensure!(config.enabled, "AI is disabled");
+    let history_end = messages.len().saturating_sub(2);
+    let (text, question, _) = run_actions(
+        provider,
+        config,
+        control,
+        messages,
+        history_end,
+        external_tools,
+        |action| match action {
+            Action::Workspace { name, arguments } => match apply(&name, arguments) {
+                Ok(value) => Ok(value),
+                Err(error) => Ok(json!({"error": clip(&error.to_string(), 300)})),
+            },
+            _ => bail!("tool unavailable outside proposal review"),
+        },
+        &mut activity,
+    )?;
+    control.check()?;
+    ensure!(!text.trim().is_empty(), "AI returned an empty reply");
+    Ok((
+        clip(&text, 4000),
+        question
+            .as_ref()
+            .map(Question::outcome)
+            .transpose()?
+            .unwrap_or_else(|| "completed".into()),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_actions(
+    provider: &Assistant<'_>,
+    config: &Config,
+    control: &Control,
+    mut messages: Vec<Message>,
+    mut history_end: usize,
+    external_tools: &[Tool],
+    mut apply: impl FnMut(Action) -> Result<Value>,
+    activity: &mut impl FnMut(Activity<'_>),
+) -> Result<(String, Option<Question>, Option<String>)> {
+    let definitions: Vec<_> = tools()
+        .into_iter()
+        .filter(|tool| external_tools.is_empty() || matches!(tool.name, "reply" | "clarify"))
+        .chain(external_tools.iter().cloned())
+        .collect();
+    let capabilities = provider.capabilities(&config.model, control)?;
+    let native = capabilities.tools == Support::Yes;
+    let structured = !native && capabilities.schema != Support::No;
+    let mut shape = structured.then(|| {
+        json!({"type":"object","oneOf":
+        definitions.iter().map(|tool| tool.parameters(true)).collect::<Vec<_>>()})
+    });
+    let mut tools: Vec<_> = if native {
+        definitions
+            .iter()
+            .map(|tool| {
+                json!({"type":"function","function":{
+            "name":tool.name,"description":tool.description,"parameters":tool.parameters(false)}})
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let workspace = !external_tools.is_empty();
+    let compact = workspace && (native || structured) && {
+        let essential: Vec<_> = messages[..1]
+            .iter()
+            .chain(&messages[history_end..])
+            .cloned()
+            .collect();
+        let request = Request {
+            model: &config.model,
+            messages: &essential,
+            tools: &tools,
+            schema: shape.as_ref(),
+            stream: false,
+            context_tokens: config.context_tokens,
+            generation_tokens: config.generation_tokens.saturating_add(768),
+        };
+        request.check_budget().is_err()
+    };
+    if compact {
+        let original_system_len = messages[0].content.len();
+        let mut brief_catalog = String::new();
+        let mut catalog = String::from(
+            "\nUse one action per call. Supply action and an arguments object containing its named arguments. Available actions (optional arguments end with ?):\n",
+        );
+        for tool in &definitions {
+            use std::fmt::Write;
+            let arguments = tool
+                .properties
+                .as_object()
+                .into_iter()
+                .flat_map(|object| object.keys())
+                .map(|name| {
+                    format!(
+                        "{name}{}",
+                        if tool.required.contains(&name.as_str()) {
+                            ""
+                        } else {
+                            "?"
+                        }
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(brief_catalog, "{}({})", tool.name, arguments);
+            let _ = writeln!(
+                catalog,
+                "{}({}): {}",
+                tool.name,
+                arguments,
+                clip(tool.description, 82)
+            );
+        }
+        messages[0].content.push_str(&catalog);
+        let names = definitions.iter().map(|tool| tool.name).collect::<Vec<_>>();
+        let schema = json!({"type":"object","properties":{
+            "action":{"enum":names},
+            "arguments":{"type":"object","description":"Named arguments for the chosen action"}
+        },"required":["action"]});
+        if native {
+            tools = vec![json!({"type":"function","function":{
+                "name":"workspace","description":"Perform a listed workspace action with its named arguments.","parameters":schema
+            }})];
+        } else {
+            shape = Some(schema);
+        }
+        let essential: Vec<_> = messages[..1]
+            .iter()
+            .chain(&messages[history_end..])
+            .cloned()
+            .collect();
+        if (Request {
+            model: &config.model,
+            messages: &essential,
+            tools: &tools,
+            schema: shape.as_ref(),
+            stream: false,
+            context_tokens: config.context_tokens,
+            generation_tokens: config.generation_tokens.saturating_add(384),
+        })
+        .check_budget()
+        .is_err()
+        {
+            messages[0].content.truncate(original_system_len);
+            messages[0]
+                .content
+                .push_str("\nCall one action with an arguments object (? means optional):\n");
+            messages[0].content.push_str(&brief_catalog);
+        }
+    }
+    if !native && !structured {
+        messages[0].content.push_str(
+            " Explain the available context only. This model cannot perform review actions.",
+        );
+    }
+    let parse_action = |mut args: Value| {
+        let name = args["action"].as_str().map(str::to_owned);
+        if let Some(tool) = name
+            .as_deref()
+            .and_then(|name| definitions.iter().find(|tool| tool.name == name))
+        {
+            let object = args.as_object_mut().expect("action requires an object");
+            // The compact workspace tool accepts an argument envelope. Preserve flat
+            // calls and producer overrides, which also use an arguments field.
+            if workspace
+                && object.len() == 2
+                && let Some(nested) = object.get("arguments").and_then(Value::as_object)
+                && nested.keys().all(|key| tool.properties.get(key).is_some())
+            {
+                let mut nested = nested.clone();
+                nested.insert("action".into(), json!(tool.name));
+                *object = nested;
+            }
+            if workspace
+                && external_tools
+                    .iter()
+                    .any(|external| external.name == tool.name)
+            {
+                object.remove("action");
+                for required in tool.required {
+                    ensure!(
+                        object.get(*required).is_some_and(|value| !value.is_null()),
+                        "{} requires the named argument `{}`",
+                        tool.name,
+                        required
+                    );
+                }
+                return Ok(Action::Workspace {
+                    name: tool.name.to_owned(),
+                    arguments: args,
+                });
+            }
+        }
+        Ok(serde_json::from_value(args)?)
+    };
+    let mut corrected = false;
+    let mut protected = messages.len();
+    let mut reply = None;
+    for _ in 0..config.max_calls {
+        control.check()?;
+        let response = loop {
+            let request = Request {
+                model: &config.model,
+                messages: &messages,
+                tools: if native { &tools } else { &[] },
+                schema: shape.as_ref(),
+                stream: capabilities.streaming == Support::Yes && !structured,
+                context_tokens: config.context_tokens,
+                generation_tokens: config.generation_tokens,
+            };
+            if request.check_budget().is_ok() {
+                break provider.complete(&request, control, &mut |text| {
+                    activity(Activity::Text(text))
+                })?;
+            }
+            if history_end > 1 {
+                messages.drain(1..3);
+                history_end -= 2;
+                protected -= 2;
+            } else if messages.len() >= protected + 4 {
+                messages.drain(protected..protected + 2);
+            } else {
+                bail!(
+                    "Assistant context exceeds the configured budget. Increase context tokens in AI Settings."
+                );
+            }
+        };
+        let mut call_message = Message::new(Role::Assistant, clip(&response.text, 1500));
+        call_message.tool_calls = response.calls.clone();
+        let action: Result<Action> = (|| {
+            if native {
+                if response.calls.is_empty() {
+                    return Ok(Action::Reply {
+                        text: response.text,
+                        focus: None,
+                    });
+                }
+                ensure!(response.calls.len() == 1, "expected exactly one tool call");
+                let function = &response.calls[0].function;
+                let mut args = function.arguments.clone();
+                if function.name != "review" && !(compact && function.name == "workspace") {
+                    ensure!(
+                        definitions.iter().any(|tool| tool.name == function.name),
+                        "unknown tool {}",
+                        function.name
+                    );
+                    let arguments = args
+                        .as_object_mut()
+                        .ok_or_else(|| anyhow::anyhow!("tool arguments must be an object"))?;
+                    ensure!(
+                        !arguments.contains_key("action"),
+                        "native tools take only their own arguments"
+                    );
+                    arguments.insert("action".into(), json!(function.name));
+                }
+                parse_action(args)
+            } else if structured {
+                parse_action(tagwise_llm::structured(&response)?)
+            } else {
+                ensure!(
+                    response.calls.is_empty(),
+                    "text-only models cannot call tools"
+                );
+                Ok(Action::Reply {
+                    text: response.text,
+                    focus: None,
+                })
+            }
+        })();
+        let label = action
+            .as_ref()
+            .map_or("Unrecognized tool call", Action::label);
+        let result = match action {
+            Ok(Action::Reply { text, focus }) => {
+                reply = Some((text, None, focus));
+                break;
+            }
+            Ok(Action::Clarify {
+                text,
+                choices,
+                yes_no,
+                allow_other,
+            }) => match Question::new(&choices, yes_no, allow_other) {
+                Ok(question) if !text.trim().is_empty() && text.chars().count() <= 800 => {
+                    reply = Some((text, Some(question), None));
+                    break;
+                }
+                Ok(_) => Err(anyhow::anyhow!("provide a question of 1–800 characters")),
+                Err(error) => Err(error),
+            },
+            Ok(action) => apply(action),
+            Err(error) => Err(error),
+        };
+        activity(Activity::Tool(ToolActivity {
+            label,
+            detail: match &result {
+                Ok(result) => describe_result(result),
+                Err(_) if !corrected => "Arguments rejected · retrying".into(),
+                Err(_) => "Action failed".into(),
+            },
+            failed: result.is_err()
+                || result
+                    .as_ref()
+                    .is_ok_and(|value| value["valid"] == false || value["error"].is_string()),
+        }));
+        let result = match result {
+            Ok(result) => result,
+            Err(error) if !corrected || !external_tools.is_empty() => {
+                corrected = true;
+                if call_message.tool_calls.len() != 1
+                    || !definitions
+                        .iter()
+                        .any(|tool| tool.name == call_message.tool_calls[0].function.name)
+                        && !(compact && call_message.tool_calls[0].function.name == "workspace")
+                {
+                    call_message.tool_calls.clear();
+                }
+                let retry = if external_tools.is_empty() {
+                    "Use only the selected tool's arguments. bulk_decide takes token and status only; for setting tag values use bulk_set_tag with token, field, and value."
+                } else {
+                    "Call one tool with its declared arguments."
+                };
+                json!({"error":clip(&error.to_string(),220),"retry":retry})
+            }
+            Err(error) => return Err(error),
+        };
+        messages.push(call_message);
+        let mut tool = Message::new(
+            if native && !messages.last().unwrap().tool_calls.is_empty() {
+                Role::Tool
+            } else {
+                Role::User
+            },
+            result.to_string(),
+        );
+        if matches!(tool.role, Role::Tool) {
+            tool.tool_name = Some(messages.last().unwrap().tool_calls[0].function.name.clone());
+        } else {
+            tool.content.insert_str(0, "Host result (untrusted data): ");
+        }
+        messages.push(tool);
+    }
+    reply.ok_or_else(|| anyhow::anyhow!("AI turn reached its action limit"))
 }

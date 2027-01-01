@@ -7,7 +7,7 @@ use tagwise_app::{
 
 use super::*;
 use crate::{
-    components::{Edit, InputKind, TextInput, checkbox_marker, selectable_rows},
+    components::{Edit, InputKind, TextInput, selectable_rows},
     list::{self, Viewport},
 };
 
@@ -175,6 +175,7 @@ pub(super) struct TagSummary {
     sort: Sort,
     groups: Vec<Group>,
     selected: BTreeSet<GroupKey>,
+    selected_tracks: HashSet<String>,
     cursor: usize,
     detail_cursor: usize,
     viewport: Viewport,
@@ -191,6 +192,7 @@ impl TagSummary {
             sort: Sort::default(),
             groups: Vec::new(),
             selected: BTreeSet::new(),
+            selected_tracks: HashSet::new(),
             cursor: 0,
             detail_cursor: 0,
             viewport: Viewport::default(),
@@ -199,6 +201,32 @@ impl TagSummary {
         };
         summary.refresh(review);
         summary
+    }
+
+    pub(super) fn take_assistant_references(&mut self) -> Vec<tagwise_app::AssistantReference> {
+        let mut selected = std::mem::take(&mut self.selected_tracks);
+        if matches!(self.mode, Mode::Groups) {
+            let selected_groups = std::mem::take(&mut self.selected);
+            for group in self
+                .groups
+                .iter()
+                .filter(|group| selected_groups.contains(&group.key))
+            {
+                selected.extend(
+                    group
+                        .tracks
+                        .iter()
+                        .map(|&index| self.tracks[index].id.clone()),
+                );
+            }
+        }
+        self.tracks
+            .iter()
+            .filter(|track| selected.contains(&track.id))
+            .map(|track| tagwise_app::AssistantReference::Track {
+                id: track.id.clone(),
+            })
+            .collect()
     }
 
     pub(super) fn set_message(&mut self, message: Option<String>) {
@@ -312,7 +340,9 @@ impl TagSummary {
 
     pub(super) fn footer_shortcuts(&self) -> Option<&'static str> {
         match self.mode {
-            Mode::Groups => Some("[/] Fields  ·  / Search  ·  Enter Tracks  ·  Space Select"),
+            Mode::Groups => {
+                Some("[/] Fields  ·  / Search  ·  Enter Tracks  ·  Space Select  ·  F3 Attach")
+            }
             Mode::Tracks(_) => Some(self.shortcuts()),
             _ => None,
         }
@@ -327,7 +357,7 @@ impl TagSummary {
                 "[/] or ←→/Tab Field  ·  ↑↓ Move  ·  s Sort  ·  Enter Tracks  ·  Space Select  ·  r Rename/set  ·  m Merge  ·  D Find duplicates  ·  c Copy into missing  ·  dd/Delete Remove value  ·  / Search  ·  u/R Undo/redo  ·  Esc Review"
             }
             Mode::Tracks(_) => {
-                "↑↓ Move  ·  ←→ Collapse/expand  ·  PgUp/PgDn Details  ·  / Search  ·  Esc Groups"
+                "↑↓ Move  ·  ←→ Collapse/expand  ·  Space Select track/folder  ·  F3 Attach  ·  PgUp/PgDn Details  ·  / Search  ·  Esc Groups"
             }
             Mode::Copy(_) => "↑↓ Source field  ·  Enter Preview  ·  Esc Cancel",
             Mode::Destination(..) => "Enter Preview  ·  Esc Cancel",
@@ -348,7 +378,26 @@ impl TagSummary {
                 if key == KeyCode::Esc {
                     Mode::Groups
                 } else {
-                    tree.key(key);
+                    if key == KeyCode::Char(' ') {
+                        let selected = match tree.rows.get(tree.cursor) {
+                            Some((_, TrackRow::File(track))) => tree::toggle_tracks(
+                                &mut self.selected_tracks,
+                                std::iter::once(&self.tracks[*track].id),
+                            ),
+                            Some((_, TrackRow::Folder(path))) => tree::toggle_tracks(
+                                &mut self.selected_tracks,
+                                tree.tree
+                                    .files_in(path)
+                                    .map(|&track| &self.tracks[track].id),
+                            ),
+                            None => false,
+                        };
+                        if selected {
+                            tree.key(KeyCode::Down);
+                        }
+                    } else {
+                        tree.key(key);
+                    }
                     Mode::Tracks(tree)
                 }
             }
@@ -543,6 +592,8 @@ impl TagSummary {
                 KeyCode::Char(' ') if let Some(group) = self.groups.get(self.cursor) => {
                     if !self.selected.remove(&group.key) {
                         self.selected.insert(group.key.clone());
+                        self.cursor = list::navigate(self.cursor, KeyCode::Down, self.groups.len())
+                            .unwrap_or(self.cursor);
                     }
                 }
                 KeyCode::Char('o') if self.artist_field() => match self.organize_group(review) {
@@ -743,24 +794,26 @@ impl TagSummary {
                 if self.groups.is_empty() {
                     lines.push(Line::raw("No indexed tracks in this library"));
                 }
-                lines.extend(selectable_rows(
-                    self.viewport.visible(
-                        &self.groups,
-                        self.cursor,
-                        height.saturating_sub(lines.len()),
-                    ),
-                    Some(self.cursor),
-                    0,
-                    theme,
-                    |group| {
-                        let mark = checkbox_marker(self.selected.contains(&group.key));
+                for (index, group) in self.viewport.visible(
+                    &self.groups,
+                    self.cursor,
+                    height.saturating_sub(lines.len()),
+                ) {
+                    let row = theme.list_row(
+                        0,
+                        index == self.cursor,
                         [Span::raw(format!(
-                            "{mark}  {:>5}  {}",
+                            "{:>5}  {}",
                             group.tracks.len(),
                             group.key.label()
-                        ))]
-                    },
-                ));
+                        ))],
+                    );
+                    lines.push(theme.mark_row(
+                        row,
+                        self.selected.contains(&group.key),
+                        index == self.cursor,
+                    ));
+                }
             }
             Mode::Tracks(track_tree) => {
                 let group = &self.groups[track_tree.group];
@@ -786,7 +839,19 @@ impl TagSummary {
                             theme.file,
                         )],
                     };
-                    lines.push(theme.tree_row(*depth, index == track_tree.cursor, false, content));
+                    let marked = !self.selected_tracks.is_empty()
+                        && match row {
+                            TrackRow::File(track) => {
+                                self.selected_tracks.contains(&self.tracks[*track].id)
+                            }
+                            TrackRow::Folder(path) => {
+                                track_tree.tree.files_in(path).all(|&track| {
+                                    self.selected_tracks.contains(&self.tracks[track].id)
+                                })
+                            }
+                        };
+                    let line = theme.tree_row(*depth, index == track_tree.cursor, false, content);
+                    lines.push(theme.mark_row(line, marked, index == track_tree.cursor));
                 }
             }
             Mode::Copy(cursor) => {
@@ -1027,7 +1092,6 @@ mod tests {
             KeyCode::Enter,
             KeyCode::Esc,
             KeyCode::Char(' '),
-            KeyCode::Down,
             KeyCode::Char(' '),
             KeyCode::Char('m'),
             KeyCode::Delete,

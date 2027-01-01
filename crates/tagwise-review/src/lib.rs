@@ -3,7 +3,8 @@ mod assistant;
 mod validation;
 
 pub use assistant::{
-    Activity, Assistant, Input, Outcome, Question, ToolActivity, run, run_with_activity,
+    Activity, Assistant, Input, Outcome, Question, Tool, ToolActivity, run, run_with_activity,
+    run_with_policy, run_workspace,
 };
 pub use validation::validate_draft;
 
