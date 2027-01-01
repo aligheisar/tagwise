@@ -2,13 +2,15 @@ use std::{cell::RefCell, collections::HashSet};
 
 use crossterm::event::KeyCode;
 use ratatui::text::{Line, Span, Text};
-use tagwise_app::LibraryIndex;
-use tagwise_app::domain::IndexedFile;
+use tagwise_app::domain::{IndexedFile, OperationKind};
+use tagwise_app::{App, LibraryIndex};
 
 use crate::{
     components::SearchQuery,
+    metadata_editor::MetadataEditor,
     theme::Theme,
     tree::{self, Entry, Tree},
+    undo::{Direction, Undo},
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -28,6 +30,10 @@ pub struct Overview {
     missing: usize,
     failed: usize,
     triage: Option<crate::triage::Triage>,
+    editor: Option<MetadataEditor>,
+    edit_error: Option<String>,
+    tag_undo: Undo<OperationKind>,
+    draft: Option<OperationKind>,
     tree: Tree<usize>,
     rows: Vec<(usize, Row)>,
     filtered: RefCell<Option<FilteredRows>>,
@@ -61,6 +67,10 @@ impl Overview {
             missing,
             failed,
             triage: None,
+            editor: None,
+            edit_error: None,
+            tag_undo: Undo::default(),
+            draft: None,
             tree,
             rows: Vec::new(),
             filtered: RefCell::new(None),
@@ -225,6 +235,95 @@ impl Overview {
             .collect()
     }
 
+    fn selected_track(&self) -> Option<&IndexedFile> {
+        let (_, Row::File(index)) = self.rows.get(self.cursor)? else {
+            return None;
+        };
+        Some(&self.files[*index].0)
+    }
+
+    pub fn can_edit_tags(&self) -> bool {
+        self.error.is_none()
+            && self.triage.is_none()
+            && self
+                .selected_track()
+                .is_some_and(|file| !file.missing && file.scan_error.is_none())
+    }
+
+    pub fn open_tag_editor(&mut self) {
+        if self.can_edit_tags() {
+            self.tag_undo = Undo::default();
+            let file = self.selected_track().unwrap();
+            let editor = MetadataEditor::for_track(&file.metadata.tags, &file.path);
+            self.draft = Some(editor.operation());
+            self.editor = Some(editor);
+        }
+    }
+
+    pub fn editing_tags(&self) -> bool {
+        self.editor.is_some()
+    }
+
+    pub fn tag_editor_typing(&self) -> bool {
+        self.editor.as_ref().is_some_and(|editor| editor.typing())
+    }
+
+    pub fn tag_editor_shortcuts(&self) -> Option<&'static str> {
+        self.editor.as_ref().map(|editor| {
+            if editor.typing() {
+                editor.shortcuts()
+            } else {
+                "s Save tags  ·  Esc Cancel  ·  ↑↓ j/k Move  ·  Enter Edit value  ·  f Edit field  ·  n Add field  ·  + Add value  ·  dd/Delete Remove row  ·  u/R Undo/redo"
+            }
+        })
+    }
+
+    pub fn edit_tags(&mut self, key: KeyCode, app: &App) -> Option<crate::apply::Apply> {
+        let editor = self.editor.as_mut()?;
+        self.edit_error = None;
+        if !editor.typing()
+            && let Some(direction) = Direction::from_key(key)
+        {
+            if let Some((_, restore)) = self.tag_undo.change(direction) {
+                self.editor = editor.refreshed(restore);
+                self.draft = Some(restore.clone());
+                self.tag_undo.complete(direction);
+            }
+            return None;
+        }
+        if editor.typing() || !matches!(key, KeyCode::Esc | KeyCode::Char('s')) {
+            match editor.key(key) {
+                Ok(Some(after)) => {
+                    let before = self.draft.replace(after.clone()).unwrap();
+                    self.tag_undo.record(before, after);
+                }
+                Ok(None) => {}
+                Err(error) => self.edit_error = Some(error.to_string()),
+            }
+            return None;
+        }
+        self.editor = None;
+        let draft = self.draft.take().unwrap();
+        if key == KeyCode::Esc {
+            return None;
+        }
+        let OperationKind::UpdateTags { mut tags } = draft else {
+            unreachable!("track editor only edits tags");
+        };
+        let file = self.selected_track().unwrap();
+        for field in file.metadata.tags.keys() {
+            tags.entry(field.clone()).or_default();
+        }
+        tags.retain(|field, values| match file.metadata.tags.get(field) {
+            Some(original) => original != values,
+            None => !values.is_empty(),
+        });
+        if tags.is_empty() {
+            return None;
+        }
+        Some(crate::apply::Apply::tag_edit(app, file.clone(), tags))
+    }
+
     pub fn key(&mut self, key: KeyCode) {
         if let Some(triage) = &mut self.triage {
             triage.key(key);
@@ -339,6 +438,21 @@ impl Overview {
     pub fn view(&self, height: u16, theme: &Theme) -> Text<'static> {
         if let Some(triage) = &self.triage {
             return triage.view(height, theme);
+        }
+        if let Some(editor) = &self.editor {
+            let mut lines = vec![Line::styled(
+                self.selected_track()
+                    .unwrap()
+                    .path
+                    .escape_debug()
+                    .to_string(),
+                theme.heading,
+            )];
+            if let Some(error) = &self.edit_error {
+                lines.push(Line::styled(error.clone(), theme.danger));
+            }
+            lines.extend(editor.lines(0, usize::from(height).saturating_sub(lines.len()), theme));
+            return Text::from(lines);
         }
         self.render(height, theme, &self.rows, self.cursor, None)
     }
@@ -535,6 +649,53 @@ mod tests {
             overview.view(8, &Theme::default()).lines[0].to_string(),
             "Could not load library index"
         );
+    }
+
+    #[test]
+    fn tag_rows_stay_sorted_after_adding_and_restoring_fields() {
+        let mut conn = tagwise_database::open_in_memory().unwrap();
+        let library = tagwise_database::LibraryService::new(&mut conn)
+            .register("music", "Music", Path::new("."), "2026-01-01")
+            .unwrap();
+        let app = crate::test_app(conn);
+        let mut overview = Overview::from_index(app.library_index(library));
+        let tags = [
+            ("artist".into(), vec!["Artist".into()]),
+            ("title".into(), vec!["Title".into()]),
+            ("tracknumber".into(), vec!["1".into()]),
+        ]
+        .into_iter()
+        .collect();
+        let editor = MetadataEditor::for_track(&tags, "track.mp3");
+        overview.draft = Some(editor.operation());
+        overview.editor = Some(editor);
+
+        for key in [
+            KeyCode::Char('n'),
+            KeyCode::Char('a'),
+            KeyCode::Char('l'),
+            KeyCode::Char('b'),
+            KeyCode::Enter,
+            KeyCode::Delete,
+        ] {
+            overview.edit_tags(key, &app);
+        }
+        let rows = |overview: &Overview| {
+            overview
+                .editor
+                .as_ref()
+                .unwrap()
+                .lines(0, 8, &Theme::default())
+                .into_iter()
+                .map(|line| line.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert!(rows(&overview)[0].contains("artist"));
+        overview.edit_tags(KeyCode::Char('u'), &app);
+        assert!(rows(&overview)[0].contains("album"));
+        assert!(rows(&overview)[1].contains("artist"));
+        overview.edit_tags(KeyCode::Char('R'), &app);
+        assert!(rows(&overview)[0].contains("artist"));
     }
 
     #[test]

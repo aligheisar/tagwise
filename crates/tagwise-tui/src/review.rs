@@ -551,7 +551,11 @@ impl Review {
         {
             None
         } else if self.file_editor_cursor.is_some() {
-            Some("Enter Edit  ·  n Add field  ·  Esc Close")
+            Some(if self.editing_manual_file_row() {
+                "+ Add value  ·  f Edit field  ·  Enter Edit  ·  n Add field  ·  Esc Close"
+            } else {
+                "+ Add value  ·  Enter Edit  ·  n Add field  ·  Esc Close"
+            })
         } else {
             if self.ai_enabled {
                 Some(
@@ -599,7 +603,11 @@ impl Review {
                 editor.shortcuts()
             }
         } else if self.file_editor_cursor.is_some() {
-            "↑↓ j/k Move  ·  Enter Edit change  ·  + Add value  ·  n Add manual field  ·  dd/Delete Remove manual change  ·  u/R Undo/redo  ·  Esc Close"
+            if self.editing_manual_file_row() {
+                "+ Add value  ·  f Edit field  ·  Enter Edit change  ·  ↑↓ j/k Move  ·  n Add manual field  ·  dd/Delete Remove manual change  ·  u/R Undo/redo  ·  Esc Close"
+            } else {
+                "+ Add value  ·  Enter Edit change  ·  ↑↓ j/k Move  ·  n Add manual field  ·  dd/Delete Remove manual change  ·  u/R Undo/redo  ·  Esc Close"
+            }
         } else {
             return format!(
                 "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  -/+ Collapse/expand  ·  {}  ·  a/r Accept/reject  ·  A/D Accept/reject all  ·  u/R Undo/redo  ·  e Edit  ·  T Tag summary  ·  Enter Apply  ·  [/] Switch batch  ·  v All proposals/effects  ·  PgUp/PgDn Details  ·  Esc/b Back  ·  q Quit",
@@ -705,8 +713,7 @@ impl Review {
                     if self.adding_manual {
                         let index = self.add_manual(app, kind)?;
                         self.adding_manual = false;
-                        self.file_editor_cursor =
-                            Some(self.file_editor_rows().len().saturating_sub(1));
+                        self.select_file_editor_operation(index, 0);
                         self.open_operation_editor(index);
                         if let Some(editor) = &mut self.metadata_editor {
                             let _ = editor.key(KeyCode::Enter);
@@ -754,7 +761,7 @@ impl Review {
                 match key {
                     KeyCode::Esc => self.file_editor_cursor = None,
                     KeyCode::Enter => self.edit_file_row(&rows, cursor, key),
-                    KeyCode::Char('+') => self.edit_file_row(&rows, cursor, key),
+                    KeyCode::Char('+' | 'f') => self.edit_file_row(&rows, cursor, key),
                     KeyCode::Delete => {
                         self.message = self
                             .remove_manual_row(app, &rows, cursor)
@@ -872,6 +879,12 @@ impl Review {
         }
     }
 
+    fn editing_manual_file_row(&self) -> bool {
+        self.editor_index().is_some_and(|index| {
+            self.batch.as_ref().unwrap().operations[index].producer_id == MANUAL_REVIEW_PRODUCER
+        })
+    }
+
     fn editor_index(&self) -> Option<usize> {
         match self.file_editor_cursor {
             Some(cursor) => self.file_editor_rows().get(cursor).map(|row| row.operation),
@@ -883,8 +896,7 @@ impl Review {
         if let Some(selected) = rows.get(cursor) {
             let row = rows[..cursor]
                 .iter()
-                .rev()
-                .take_while(|row| row.operation == selected.operation)
+                .filter(|row| row.operation == selected.operation)
                 .count();
             self.open_operation_editor(selected.operation);
             if let Some(editor) = &mut self.metadata_editor {
@@ -899,8 +911,12 @@ impl Review {
 
     fn open_operation_editor(&mut self, index: usize) {
         let op = &self.batch.as_ref().unwrap().operations[index];
-        self.metadata_editor = crate::metadata_editor::MetadataEditor::new(&op.kind)
-            .map(|editor| editor.with_target(&op.target).without_field_addition());
+        self.metadata_editor =
+            crate::metadata_editor::MetadataEditor::new(&op.kind).map(|editor| {
+                editor
+                    .with_target(&op.target)
+                    .restrict_fields(op.producer_id == MANUAL_REVIEW_PRODUCER)
+            });
         self.message = self
             .metadata_editor
             .is_none()
@@ -969,7 +985,11 @@ impl Review {
                 }
             }
         }
-        rows.sort_by_key(|row| source_order[row.source.as_str()]);
+        rows.sort_by(|left, right| {
+            source_order[left.source.as_str()]
+                .cmp(&source_order[right.source.as_str()])
+                .then_with(|| left.field.cmp(&right.field))
+        });
         rows
     }
 
@@ -1023,8 +1043,7 @@ impl Review {
             let mut editor = crate::metadata_editor::MetadataEditor::new(&op.kind).unwrap();
             let position = rows[..cursor]
                 .iter()
-                .rev()
-                .take_while(|row| row.operation == index)
+                .filter(|row| row.operation == index)
                 .count();
             editor.select_row(position);
             if let Some(kind) = editor.key(KeyCode::Delete)? {
@@ -2917,6 +2936,24 @@ mod tests {
         review.key(KeyCode::Char('Y'), &mut app);
         review.key(KeyCode::Enter, &mut app);
         assert!(view(&review).contains("artist  Y"));
+        assert!(review.footer_shortcuts().unwrap().contains("+ Add value"));
+        review.key(KeyCode::Char('f'), &mut app);
+        assert!(!review.typing());
+
+        review.file_editor_cursor = review
+            .file_editor_rows()
+            .iter()
+            .position(|row| row.field == "genre");
+        assert!(review.footer_shortcuts().unwrap().contains("f Edit field"));
+        review.key(KeyCode::Char('f'), &mut app);
+        assert!(review.typing());
+        review.key(KeyCode::Delete, &mut app);
+        for ch in "comment".chars() {
+            review.key(KeyCode::Char(ch), &mut app);
+        }
+        review.key(KeyCode::Enter, &mut app);
+        assert!(review.message.is_none(), "{:?}", review.message);
+        assert!(view(&review).contains("comment  X"));
         assert!(view(&review).contains("artist  Edited artist"));
 
         let theme = Theme::default();
