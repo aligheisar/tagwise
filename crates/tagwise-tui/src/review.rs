@@ -2792,7 +2792,7 @@ fn review_editor_source(op: &Operation) -> &str {
     }
 }
 
-fn label(kind: &OperationKind) -> &'static str {
+pub(crate) fn label(kind: &OperationKind) -> &'static str {
     match kind {
         OperationKind::UpdateTags { .. } | OperationKind::RemoveTags { .. } => "Tags",
         OperationKind::RenameFile { .. } | OperationKind::RenameDirectory { .. } => "Rename",

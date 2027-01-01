@@ -95,6 +95,13 @@ and redo draft edits. Press `s` to save or
 `Esc` to discard the draft. Each save that changes tags is recorded as an
 **Edit tags** batch in History and can be undone there.
 
+Open a History batch with `Enter` to see folders and tracks, with each producer’s
+operations beneath its track. Use `←`/`→` to collapse or expand a branch.
+Press `Space` to mark tracks or individual producer operations,
+then `u` to undo the selection. With no marks, `u` undoes the focused row.
+`U` always undoes the whole batch. A selected operation may conflict if a later
+change has moved or modified its target.
+
 Press `s` in the overview to scan the active library. The Scan panel shows
 indexing activity and the result below the overview. Press `Esc` during
 a scan to cancel it. The overview refreshes automatically when the scan completes.

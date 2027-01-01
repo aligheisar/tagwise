@@ -2739,6 +2739,21 @@ pub fn rollback_batch(
     )
 }
 
+/// Return the selected applied operations in execution order.
+pub fn rollback_selection<'a>(
+    batch: &'a tagwise_core::OperationBatch,
+    selected: Option<&std::collections::HashSet<String>>,
+) -> Vec<&'a Operation> {
+    batch
+        .operations
+        .iter()
+        .filter(|op| {
+            op.execution == tagwise_core::ExecutionStatus::Applied
+                && selected.is_none_or(|ids| ids.contains(&op.id))
+        })
+        .collect()
+}
+
 /// Report completed and total undo operations after preparation and after each durable outcome.
 pub fn rollback_batch_with_progress(
     conn: &mut rusqlite::Connection,
@@ -2746,7 +2761,52 @@ pub fn rollback_batch_with_progress(
     operation_id: Option<&str>,
     undo_batch_id: &str,
     timestamp: &str,
+    progress: impl FnMut(usize, usize),
+) -> Result<tagwise_core::OperationBatch, ExecuteError> {
+    rollback_with_progress(
+        conn,
+        batch_id,
+        undo_batch_id,
+        timestamp,
+        progress,
+        |batch| {
+            batch
+                .operations
+                .iter()
+                .filter(|op| {
+                    op.execution == tagwise_core::ExecutionStatus::Applied
+                        && operation_id.is_none_or(|id| id == op.id)
+                })
+                .collect()
+        },
+    )
+}
+
+pub fn rollback_selected_with_progress(
+    conn: &mut rusqlite::Connection,
+    batch_id: &str,
+    selected: Option<&std::collections::HashSet<String>>,
+    undo_batch_id: &str,
+    timestamp: &str,
+    progress: impl FnMut(usize, usize),
+) -> Result<tagwise_core::OperationBatch, ExecuteError> {
+    rollback_with_progress(
+        conn,
+        batch_id,
+        undo_batch_id,
+        timestamp,
+        progress,
+        |batch| rollback_selection(batch, selected),
+    )
+}
+
+fn rollback_with_progress(
+    conn: &mut rusqlite::Connection,
+    batch_id: &str,
+    undo_batch_id: &str,
+    timestamp: &str,
     mut progress: impl FnMut(usize, usize),
+    select: impl FnOnce(&tagwise_core::OperationBatch) -> Vec<&Operation>,
 ) -> Result<tagwise_core::OperationBatch, ExecuteError> {
     use tagwise_core::{BatchStatus, ExecutionStatus, OperationBatch};
     use tagwise_database::operation_store as store;
@@ -2761,15 +2821,12 @@ pub fn rollback_batch_with_progress(
     }
     let mut undo = OperationBatch {
         id: undo_batch_id.into(),
-        library_id: original.library_id,
+        library_id: original.library_id.clone(),
         status: BatchStatus::Prepared,
         operations: Vec::new(),
     };
     let mut links = Vec::new();
-    for op in original.operations.into_iter().rev() {
-        if op.execution != ExecutionStatus::Applied || operation_id.is_some_and(|id| id != op.id) {
-            continue;
-        }
+    for op in select(&original).into_iter().rev().cloned() {
         let (target, kind, expected) = if let Some(movement) = move_details(&op.kind) {
             let kind = if movement.directory {
                 OperationKind::MoveDirectory {

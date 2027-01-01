@@ -503,6 +503,42 @@ impl App {
         operation: Option<String>,
         progress: impl FnMut(usize, usize) + Send + 'static,
     ) -> std::io::Result<JoinHandle<Result<OperationBatch>>> {
+        self.start_rollback_worker(move |conn, id, timestamp| {
+            Ok(operations::rollback_batch_with_progress(
+                conn,
+                &batch_id,
+                operation.as_deref(),
+                id,
+                timestamp,
+                progress,
+            )?)
+        })
+    }
+
+    pub fn start_selected_rollback(
+        &self,
+        batch_id: String,
+        selected: Option<HashSet<String>>,
+        progress: impl FnMut(usize, usize) + Send + 'static,
+    ) -> std::io::Result<JoinHandle<Result<OperationBatch>>> {
+        self.start_rollback_worker(move |conn, id, timestamp| {
+            Ok(operations::rollback_selected_with_progress(
+                conn,
+                &batch_id,
+                selected.as_ref(),
+                id,
+                timestamp,
+                progress,
+            )?)
+        })
+    }
+
+    fn start_rollback_worker(
+        &self,
+        rollback: impl FnOnce(&mut rusqlite::Connection, &str, &str) -> Result<OperationBatch>
+        + Send
+        + 'static,
+    ) -> std::io::Result<JoinHandle<Result<OperationBatch>>> {
         let database = self.worker_database()?;
         thread::Builder::new()
             .name("tagwise-rollback".into())
@@ -510,14 +546,7 @@ impl App {
                 let mut conn = database::open(database)?;
                 let id = new_id(&conn)?;
                 let timestamp = timestamp(&conn)?;
-                Ok(operations::rollback_batch_with_progress(
-                    &mut conn,
-                    &batch_id,
-                    operation.as_deref(),
-                    &id,
-                    &timestamp,
-                    progress,
-                )?)
+                rollback(&mut conn, &id, &timestamp)
             })
     }
 }
