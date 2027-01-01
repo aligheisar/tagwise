@@ -24,13 +24,15 @@ pub struct MetadataEditor {
     fields: Fields,
     inserting: bool,
     can_add_field: bool,
+    can_rename_field: bool,
+    allow_empty: bool,
     candidates: Vec<&'static str>,
     autocomplete: Autocomplete,
 }
 
 impl MetadataEditor {
     pub fn new(kind: &OperationKind) -> Option<Self> {
-        let (rows, fields) = match kind {
+        let (mut rows, fields): (Vec<_>, _) = match kind {
             OperationKind::UpdateTags { tags } => (
                 tags.iter()
                     .flat_map(|(name, values)| {
@@ -59,6 +61,7 @@ impl MetadataEditor {
             ),
             _ => return None,
         };
+        rows.sort_by(|left, right| left.0.cmp(&right.0));
         Some(Self {
             rows,
             cursor: 0,
@@ -66,13 +69,24 @@ impl MetadataEditor {
             fields,
             inserting: false,
             can_add_field: true,
+            can_rename_field: true,
+            allow_empty: false,
             candidates: Vec::new(),
             autocomplete: Autocomplete::default(),
         })
     }
 
-    pub fn without_field_addition(mut self) -> Self {
+    pub fn for_track(tags: &Tags, path: &str) -> Self {
+        let mut editor = Self::new(&OperationKind::UpdateTags { tags: tags.clone() })
+            .unwrap()
+            .with_target(path);
+        editor.allow_empty = true;
+        editor
+    }
+
+    pub fn restrict_fields(mut self, can_rename: bool) -> Self {
         self.can_add_field = false;
+        self.can_rename_field = can_rename;
         self
     }
 
@@ -120,6 +134,8 @@ impl MetadataEditor {
             "Enter Confirm text  ·  Ctrl+Backspace/Ctrl+W Delete word  ·  Delete Clear text  ·  Esc Cancel text"
         } else if matches!(self.fields, Fields::Destination(_)) {
             "Enter Edit value  ·  u/R Undo/redo  ·  Esc Close"
+        } else if !self.can_add_field && self.can_rename_field {
+            "↑↓ j/k Move  ·  f Edit field  ·  Enter Edit value  ·  + Add value  ·  dd/Delete Remove row  ·  u/R Undo/redo  ·  Esc Close"
         } else if !self.can_add_field {
             "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  Enter Edit value  ·  + Add value  ·  dd/Delete Remove row  ·  u/R Undo/redo  ·  Esc Close"
         } else {
@@ -172,8 +188,12 @@ impl MetadataEditor {
                     } else {
                         row.1 = Some(text.to_owned());
                     }
+                    let sort_fields = *field;
                     self.input = None;
                     self.inserting = false;
+                    if sort_fields {
+                        self.sort_fields();
+                    }
                     return Ok(Some(self.operation()));
                 }
                 Edit::Pending => {}
@@ -205,7 +225,7 @@ impl MetadataEditor {
             KeyCode::Char('f') | KeyCode::Enter
                 if !self.rows.is_empty()
                     && (key == KeyCode::Enter
-                        || (self.can_add_field
+                        || (self.can_rename_field
                             && !matches!(self.fields, Fields::Destination(_)))) =>
             {
                 let (name, value) = &self.rows[self.cursor];
@@ -225,13 +245,27 @@ impl MetadataEditor {
             KeyCode::Delete
                 if !self.rows.is_empty() && !matches!(self.fields, Fields::Destination(_)) =>
             {
-                ensure!(self.rows.len() > 1, "A proposal needs at least one row");
+                ensure!(
+                    self.allow_empty || self.rows.len() > 1,
+                    "A proposal needs at least one row"
+                );
                 self.remove_row();
                 return Ok(Some(self.operation()));
             }
             _ => {}
         }
         Ok(None)
+    }
+
+    fn sort_fields(&mut self) {
+        let name = &self.rows[self.cursor].0;
+        self.cursor = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(index, (field, _))| field < name || (field == name && *index < self.cursor))
+            .count();
+        self.rows.sort_by(|left, right| left.0.cmp(&right.0));
     }
 
     fn remove_row(&mut self) {
@@ -243,14 +277,8 @@ impl MetadataEditor {
         let mut editor = Self::new(kind)?;
         editor.candidates.clone_from(&self.candidates);
         editor.can_add_field = self.can_add_field;
-        // The operation groups tags by name. Keep the editor's visual order
-        // for existing fields, while adopting the restored order of their values.
-        editor.rows.sort_by_key(|(name, _)| {
-            self.rows
-                .iter()
-                .position(|(existing, _)| existing == name)
-                .unwrap_or(self.rows.len())
-        });
+        editor.can_rename_field = self.can_rename_field;
+        editor.allow_empty = self.allow_empty;
         editor.cursor = self
             .rows
             .get(self.cursor)
@@ -269,7 +297,7 @@ impl MetadataEditor {
         matches!(self.fields, Fields::Destination(_))
     }
 
-    fn operation(&self) -> OperationKind {
+    pub fn operation(&self) -> OperationKind {
         match &self.fields {
             Fields::Destination(kind) => {
                 let mut kind = kind.clone();
@@ -371,20 +399,27 @@ mod tests {
             tags: Tags::from([("title".into(), vec!["Track".into()])]),
         };
         let mut editor = MetadataEditor::new(&kind).unwrap();
-        editor.rows.push(("bpm".into(), None));
-        editor.cursor = 1;
+        for key in [
+            KeyCode::Char('n'),
+            KeyCode::Char('b'),
+            KeyCode::Char('p'),
+            KeyCode::Char('m'),
+            KeyCode::Enter,
+        ] {
+            editor.key(key).unwrap();
+        }
         let before = editor.operation();
-        editor.rows[1].1 = Some("128".into());
+        editor.rows[0].1 = Some("128".into());
         let after = editor.operation();
 
         let undone = editor.refreshed(&before).unwrap();
-        assert_eq!(undone.rows[0].0, "title");
-        assert_eq!(undone.rows[1], ("bpm".into(), None));
-        assert_eq!(undone.cursor, 1);
+        assert_eq!(undone.rows[0], ("bpm".into(), None));
+        assert_eq!(undone.rows[1].0, "title");
+        assert_eq!(undone.cursor, 0);
 
         let redone = undone.refreshed(&after).unwrap();
         assert_eq!(redone.rows, editor.rows);
-        assert_eq!(redone.cursor, 1);
+        assert_eq!(redone.cursor, 0);
     }
 
     #[test]

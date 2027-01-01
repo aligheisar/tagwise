@@ -30,6 +30,7 @@ pub struct History {
     batch_cursor: usize,
     attached_batches: std::collections::BTreeSet<String>,
     detail: Option<BatchDetail>,
+    tag_edit_batches: std::collections::HashSet<String>,
     rollback_sources: BTreeMap<String, String>,
     cursor: usize,
     scroll: usize,
@@ -43,6 +44,7 @@ impl History {
     pub fn open(app: &App, library: String, layout: HistoryLayout) -> Self {
         let HistorySummary {
             batches,
+            tag_edit_batches,
             rollback_sources,
             outcomes,
             warning: message,
@@ -54,6 +56,7 @@ impl History {
             layout,
             batches,
             outcomes,
+            tag_edit_batches,
             rollback_sources,
             batch_cursor: 0,
             attached_batches: Default::default(),
@@ -175,7 +178,7 @@ impl History {
             query
                 .find(self.batch_cursor, self.rows.len(), |index| {
                     let (id, status, created) = &self.batches[self.rows[index].0];
-                    query.matches(&[id, &status.replace('_', " "), created])
+                    query.matches(&[id, &status.replace('_', " "), created, self.batch_label(id)])
                 })
                 .map(|index| (&mut self.batch_cursor, index))
         };
@@ -411,6 +414,12 @@ impl History {
                     [
                         Span::raw(format!("{:.8}", id.escape_debug().to_string())),
                         self.rollback_label(id, theme),
+                        Span::raw(if self.batch_label(id).is_empty() {
+                            ""
+                        } else {
+                            " · "
+                        }),
+                        Span::raw(self.batch_label(id)),
                         Span::raw(" · "),
                         Span::styled(state.replace('_', " "), batch_style(state, theme)),
                         Span::raw(format!(" · {}", created.escape_debug())),
@@ -424,6 +433,14 @@ impl History {
             }
         }
         Text::from(lines)
+    }
+
+    fn batch_label(&self, id: &str) -> &'static str {
+        if self.tag_edit_batches.contains(id) && !self.rollback_sources.contains_key(id) {
+            "Edit tags"
+        } else {
+            ""
+        }
     }
 
     fn rollback_label(&self, id: &str, theme: &Theme) -> Span<'static> {

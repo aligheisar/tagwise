@@ -30,6 +30,7 @@ pub enum ReviewDecision {
 
 pub struct HistorySummary {
     pub batches: Vec<(String, String, String)>,
+    pub tag_edit_batches: HashSet<String>,
     pub rollback_sources: BTreeMap<String, String>,
     pub outcomes: BTreeMap<String, Vec<(String, usize)>>,
     pub warning: Option<String>,
@@ -88,7 +89,13 @@ impl App {
                 warning = Some(error.to_string());
                 BTreeMap::new()
             });
+        let tag_edit_batches = operation_store::tag_edit_batches(&self.conn, library)
+            .unwrap_or_else(|error| {
+                warning = Some(error.to_string());
+                HashSet::new()
+            });
         HistorySummary {
+            tag_edit_batches,
             batches,
             rollback_sources,
             outcomes,
@@ -403,25 +410,66 @@ impl App {
 
     pub fn start_apply(
         &self,
-        mut batch: OperationBatch,
+        batch: OperationBatch,
         reviewed: Option<Version>,
         progress: impl FnMut(ApplyEvent<'_>) + Send + 'static,
+    ) -> std::io::Result<JoinHandle<Result<ApplyOutcome>>> {
+        self.start_apply_worker(reviewed, progress, move |_, _| Ok(batch))
+    }
+
+    pub fn start_tag_edit(
+        &self,
+        file: IndexedFile,
+        tags: Tags,
+        progress: impl FnMut(ApplyEvent<'_>) + Send + 'static,
+    ) -> std::io::Result<JoinHandle<Result<ApplyOutcome>>> {
+        self.start_apply_worker(None, progress, move |conn, created_at| {
+            ensure!(
+                !file.missing && file.scan_error.is_none(),
+                "Track is unavailable"
+            );
+            let operation_id = new_id(conn)?;
+            let mut operation = operations::validate_indexed_proposal(
+                conn,
+                &file,
+                &operation_id,
+                operation_store::TAG_EDIT_PRODUCER,
+                OperationKind::UpdateTags { tags },
+            )?;
+            operation.review = ReviewStatus::Accepted;
+            let batch = OperationBatch {
+                id: new_id(conn)?,
+                library_id: file.library_id,
+                status: BatchStatus::Prepared,
+                operations: vec![operation],
+            };
+            operation_store::prepare(conn, &batch, created_at)?;
+            Ok(batch)
+        })
+    }
+
+    fn start_apply_worker(
+        &self,
+        reviewed: Option<Version>,
+        progress: impl FnMut(ApplyEvent<'_>) + Send + 'static,
+        prepare: impl FnOnce(&mut rusqlite::Connection, &str) -> Result<OperationBatch> + Send + 'static,
     ) -> std::io::Result<JoinHandle<Result<ApplyOutcome>>> {
         let database = self.worker_database()?;
         thread::Builder::new()
             .name("tagwise-apply".into())
             .spawn(move || {
                 crate::logging::timed("apply operations", || {
-                    ensure!(
-                        has_accepted_operations(&batch),
-                        "Accept at least one operation before applying"
-                    );
                     let mut conn = database::open(database)?;
                     let timestamp = timestamp(&conn)?;
                     let batch_size =
                         crate::settings::read_limit("TAGWISE_TAG_WRITE_BATCH_SIZE", 128, 4096)?;
                     let concurrency =
                         crate::settings::read_limit("TAGWISE_TAG_WRITE_CONCURRENCY", 8, 256)?;
+                    let mut batch = prepare(&mut conn, &timestamp)?;
+                    ensure!(
+                        has_accepted_operations(&batch),
+                        "Accept at least one operation before applying"
+                    );
                     tracing::info!(batch = %batch.id, batch_size, concurrency, "apply started");
                     operations::execute_reviewed_batch(
                         &mut conn,

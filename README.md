@@ -54,6 +54,12 @@ entries. Move with `↑`/`↓` or `j`/`k`. Use `h`/`l` or `←`/`→` to collaps
 and expand folders. Select a file to see its
 metadata in the inspector. Press `Esc` or `b` to return to the picker.
 
+Highlight an indexed track and press `e` to edit its tags. Press `Enter` to edit a
+value, `n` to add a field, or `Delete` to remove a row. Use `u` and `R` to undo
+and redo draft edits. Press `s` to save or
+`Esc` to discard the draft. Each save that changes tags is recorded as an
+**Edit tags** batch in History and can be undone there.
+
 Press `s` in the overview to scan the active library. The Scan panel shows
 indexing activity and the result below the overview. Press `Esc` during
 a scan to cancel it. The overview refreshes automatically when the scan completes.
