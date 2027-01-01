@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     sync::{Arc, Mutex},
     thread::JoinHandle,
 };
@@ -11,13 +11,48 @@ use ratatui::{
     text::{Line, Span, Text},
 };
 
-use crate::{settings::HistoryLayout, theme::Theme};
-use tagwise_app::domain::{ExecutionStatus, Operation, OperationBatch, OperationKind};
-use tagwise_app::{App, BatchDetail, HistorySummary, rollback_available};
+use crate::{
+    settings::HistoryLayout,
+    theme::Theme,
+    tree::{self, Entry, Tree},
+};
+use tagwise_app::domain::{BatchStatus, ExecutionStatus, Operation, OperationBatch, OperationKind};
+use tagwise_app::{App, BatchDetail, HistorySummary, rollback_selection};
 
 #[derive(Default)]
 struct RollbackProgress {
     completed: usize,
+    total: usize,
+}
+
+enum DetailItem {
+    Folder(String),
+    Track,
+    Operation,
+}
+
+struct DetailRow {
+    item: DetailItem,
+    operations: Vec<usize>,
+}
+
+impl DetailRow {
+    fn outcomes(&self, batch: &OperationBatch) -> (usize, usize) {
+        let mut applied = 0;
+        let mut reverted = 0;
+        for &index in &self.operations {
+            match batch.operations[index].execution {
+                ExecutionStatus::Applied => applied += 1,
+                ExecutionStatus::Reverted => reverted += 1,
+                _ => {}
+            }
+        }
+        (applied, reverted)
+    }
+}
+
+struct RollbackConfirmation {
+    selected: Option<HashSet<String>>,
     total: usize,
 }
 
@@ -30,12 +65,17 @@ pub struct History {
     batch_cursor: usize,
     attached_batches: std::collections::BTreeSet<String>,
     detail: Option<BatchDetail>,
+    detail_rows: Vec<(usize, DetailRow)>,
+    collapsed_folders: HashSet<String>,
+    collapsed_tracks: HashSet<usize>,
+    selected_operations: HashSet<String>,
     tag_edit_batches: std::collections::HashSet<String>,
     rollback_sources: BTreeMap<String, String>,
     cursor: usize,
     scroll: usize,
-    confirmation: Option<bool>,
+    confirmation: Option<RollbackConfirmation>,
     worker: Option<JoinHandle<Result<OperationBatch>>>,
+    show_source_after_rollback: bool,
     progress: Option<Arc<Mutex<RollbackProgress>>>,
     message: Option<String>,
 }
@@ -61,10 +101,15 @@ impl History {
             batch_cursor: 0,
             attached_batches: Default::default(),
             detail: None,
+            detail_rows: Vec::new(),
+            collapsed_folders: HashSet::new(),
+            collapsed_tracks: HashSet::new(),
+            selected_operations: HashSet::new(),
             cursor: 0,
             scroll: 0,
             confirmation: None,
             worker: None,
+            show_source_after_rollback: false,
             progress: None,
             message,
         }
@@ -117,24 +162,79 @@ impl History {
             .is_some_and(|worker| worker.is_finished())
         {
             let result = self.worker.take().unwrap().join();
-            *self = Self::open(app, self.library.clone(), self.layout);
-            match result {
+            let mut refreshed = Self::open(app, self.library.clone(), self.layout);
+            std::mem::swap(&mut refreshed.attached_batches, &mut self.attached_batches);
+            let source_position = self
+                .detail
+                .as_ref()
+                .and_then(|detail| refreshed.batch_position(&detail.batch.id));
+            let mut return_to_source = self.show_source_after_rollback;
+            let (rollback_position, status) = match result {
                 Ok(Ok(batch)) => {
-                    let status = format!("Rollback: {:?}", batch.status);
-                    if let Some(index) = self.batch_position(&batch.id) {
-                        self.batch_cursor = index;
-                        self.open_batch(app);
-                    }
-                    if self.message.is_none() {
-                        self.message = Some(status);
-                    }
+                    let reverted = batch
+                        .operations
+                        .iter()
+                        .filter(|op| op.execution == ExecutionStatus::Applied)
+                        .count();
+                    let status = if return_to_source && reverted == 0 {
+                        if let Some(conflict) =
+                            batch.operations.iter().find_map(|op| op.conflict.as_ref())
+                        {
+                            format!("No operations reverted · {}", conflict.reason)
+                        } else {
+                            format!("No operations reverted · {:?}", batch.status)
+                        }
+                    } else if return_to_source && reverted < batch.operations.len() {
+                        format!(
+                            "Reverted {reverted} of {} operations",
+                            batch.operations.len()
+                        )
+                    } else if return_to_source && reverted == 1 {
+                        "Reverted 1 operation".into()
+                    } else if return_to_source {
+                        format!("Reverted {reverted} operations")
+                    } else {
+                        format!("Rollback: {:?}", batch.status)
+                    };
+                    (refreshed.batch_position(&batch.id), status)
                 }
-                Ok(Err(error)) => self.message = Some(error.to_string()),
+                Ok(Err(error)) => {
+                    return_to_source = true;
+                    (None, format!("Undo failed · {error}"))
+                }
                 Err(_) => {
-                    self.message =
-                        Some("Rollback stopped unexpectedly; check recorded history".into())
+                    return_to_source = true;
+                    (
+                        None,
+                        "Undo stopped unexpectedly. Check recorded history.".into(),
+                    )
                 }
+            };
+            if let Some(index) = if return_to_source {
+                source_position.or(rollback_position)
+            } else {
+                rollback_position.or(source_position)
+            } {
+                refreshed.batch_cursor = index;
+                refreshed.open_batch(app);
             }
+            if return_to_source
+                && source_position.is_some()
+                && let Some(detail) = &refreshed.detail
+            {
+                refreshed.collapsed_folders = std::mem::take(&mut self.collapsed_folders);
+                refreshed.collapsed_tracks = std::mem::take(&mut self.collapsed_tracks);
+                refreshed.detail_rows = detail_rows(
+                    &detail.batch,
+                    &refreshed.collapsed_folders,
+                    &refreshed.collapsed_tracks,
+                );
+                refreshed.cursor = self
+                    .cursor
+                    .min(refreshed.detail_rows.len().saturating_sub(1));
+            }
+            refreshed.message.get_or_insert(status);
+            *self = refreshed;
         }
     }
 
@@ -145,8 +245,16 @@ impl History {
         let result = app.history_detail(id);
         match result {
             Ok(detail) => {
-                self.detail = Some(detail);
+                self.collapsed_folders.clear();
+                self.collapsed_tracks.clear();
+                self.detail_rows = detail_rows(
+                    &detail.batch,
+                    &self.collapsed_folders,
+                    &self.collapsed_tracks,
+                );
+                self.selected_operations.clear();
                 self.cursor = 0;
+                self.detail = Some(detail);
                 self.scroll = 0;
             }
             Err(error) => self.message = Some(error.to_string()),
@@ -160,18 +268,22 @@ impl History {
     pub fn find(&mut self, query: &crate::components::SearchQuery) -> bool {
         let found = if let Some(detail) = &self.detail {
             query
-                .find(self.cursor, detail.batch.operations.len(), |index| {
-                    let op = &detail.batch.operations[index];
-                    let destination = match &op.kind {
-                        OperationKind::MoveFile { destination, .. } => destination.as_str(),
-                        _ => "",
-                    };
-                    query.matches(&[
-                        &op.target,
-                        destination,
-                        &op.producer_id,
-                        &format!("{:?}", op.execution),
-                    ])
+                .find(self.cursor, self.detail_rows.len(), |index| {
+                    let (_, row) = &self.detail_rows[index];
+                    let op = &detail.batch.operations[row.operations[0]];
+                    match &row.item {
+                        DetailItem::Folder(path) => query.matches(&[path]),
+                        DetailItem::Track => query.matches(&[&op.target]),
+                        DetailItem::Operation => {
+                            query.matches(&[
+                                &op.target,
+                                &op.producer_id,
+                                &format!("{:?}", op.execution),
+                            ]) || operation_diff(op, detail.originals.get(&op.id))
+                                .iter()
+                                .any(|line| query.matches(&[line]))
+                        }
+                    }
                 })
                 .map(|index| (&mut self.cursor, index))
         } else {
@@ -211,7 +323,7 @@ impl History {
         } else if self.confirming() {
             "y OK  ·  n No"
         } else if self.detail.is_some() {
-            "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  u Undo operation  ·  U Undo batch  ·  PgUp/PgDn Details  ·  r Select source  ·  F2 Review revisions  ·  Esc/b Back  ·  q Quit"
+            "Space Select track/producer  ·  u Undo selection/row  ·  U Undo batch  ·  ←→ Collapse/expand  ·  ↑↓ j/k Move  ·  PgUp/PgDn Details  ·  F2 Revisions  ·  Esc/b Back"
         } else {
             "↑↓ j/k Move  ·  Home/gg and End/G First/last  ·  Enter Open batch  ·  Space Select batch  ·  F3 Attach  ·  r Select source  ·  PgUp/PgDn Details  ·  Esc/b Overview  ·  q Quit"
         }
@@ -222,19 +334,19 @@ impl History {
         if self.running() {
             return false;
         }
-        if let Some(single) = self.confirmation {
+        if self.confirming() {
             match key {
                 KeyCode::Esc => self.confirmation = None,
                 KeyCode::Enter => {
-                    self.confirmation = None;
-                    self.start_rollback(app, single);
+                    let confirmation = self.confirmation.take().unwrap();
+                    self.start_rollback(app, confirmation);
                 }
                 _ => {}
             }
             return false;
         }
-        let (cursor, count) = if let Some(BatchDetail { batch, .. }) = &self.detail {
-            (&mut self.cursor, batch.operations.len())
+        let (cursor, count) = if self.detail.is_some() {
+            (&mut self.cursor, self.detail_rows.len())
         } else {
             (&mut self.batch_cursor, self.rows.len())
         };
@@ -244,6 +356,17 @@ impl History {
             return false;
         }
         match key {
+            KeyCode::Left | KeyCode::Right | KeyCode::Char('h' | 'l') if self.detail.is_some() => {
+                self.navigate_tree(tree::navigation_key(key));
+            }
+            KeyCode::Char(' ') if self.detail.is_some() => {
+                let ids = self.focused_operations();
+                if ids.iter().all(|id| self.selected_operations.contains(id)) {
+                    self.selected_operations.retain(|id| !ids.contains(id));
+                } else {
+                    self.selected_operations.extend(ids);
+                }
+            }
             KeyCode::Char(' ') => {
                 if let Some((id, _, _)) = self.selected_batch() {
                     let id = id.clone();
@@ -291,11 +414,19 @@ impl History {
             }
             KeyCode::Char('u' | 'U') => {
                 if let Some(BatchDetail { batch, .. }) = &self.detail {
-                    let single = key == KeyCode::Char('u');
-                    let operation = single.then(|| batch.operations[self.cursor].id.as_str());
-                    let eligible = rollback_available(batch, operation);
-                    if eligible {
-                        self.confirmation = Some(single);
+                    let selected = (key == KeyCode::Char('u')).then(|| {
+                        if self.selected_operations.is_empty() {
+                            self.focused_operations()
+                        } else {
+                            self.selected_operations.clone()
+                        }
+                    });
+                    let plan = rollback_selection(batch, selected.as_ref());
+                    if !plan.is_empty() && batch.status != BatchStatus::Applying {
+                        self.confirmation = Some(RollbackConfirmation {
+                            total: plan.len(),
+                            selected,
+                        });
                         self.message = None;
                     } else {
                         self.message = Some("No eligible applied operations to undo".into());
@@ -307,20 +438,65 @@ impl History {
         false
     }
 
-    fn start_rollback(&mut self, app: &App, single: bool) {
+    fn navigate_tree(&mut self, key: KeyCode) {
+        let Some(detail) = &self.detail else {
+            return;
+        };
+        let Some((_, row)) = self.detail_rows.get(self.cursor) else {
+            return;
+        };
+        let changed = match &row.item {
+            DetailItem::Folder(path) => tree::update_branch(key, path, &mut self.collapsed_folders),
+            DetailItem::Track if key == KeyCode::Left => {
+                self.collapsed_tracks.insert(row.operations[0])
+            }
+            DetailItem::Track => self.collapsed_tracks.remove(&row.operations[0]),
+            DetailItem::Operation => false,
+        };
+        if changed {
+            self.detail_rows = detail_rows(
+                &detail.batch,
+                &self.collapsed_folders,
+                &self.collapsed_tracks,
+            );
+        } else if key == KeyCode::Left
+            && let Some(parent) = tree::parent(&self.detail_rows, self.cursor)
+        {
+            self.cursor = parent;
+        }
+        self.scroll = 0;
+    }
+
+    fn focused_operations(&self) -> HashSet<String> {
+        let Some(detail) = &self.detail else {
+            return HashSet::new();
+        };
+        self.detail_rows
+            .get(self.cursor)
+            .into_iter()
+            .flat_map(|(_, row)| &row.operations)
+            .map(|&index| &detail.batch.operations[index])
+            .filter(|op| op.execution == ExecutionStatus::Applied)
+            .map(|op| op.id.clone())
+            .collect()
+    }
+
+    fn start_rollback(&mut self, app: &App, confirmation: RollbackConfirmation) {
         let BatchDetail { batch, .. } =
             self.detail.as_ref().expect("confirmation requires a batch");
         let id = batch.id.clone();
-        let operation = single.then(|| batch.operations[self.cursor].id.clone());
         let progress = Arc::new(Mutex::new(RollbackProgress::default()));
         let worker_progress = Arc::clone(&progress);
-        let spawn = app.start_rollback(id, operation, move |completed, total| {
-            *worker_progress.lock().unwrap() = RollbackProgress { completed, total };
-        });
+        let show_source = confirmation.selected.is_some();
+        let spawn =
+            app.start_selected_rollback(id, confirmation.selected, move |completed, total| {
+                *worker_progress.lock().unwrap() = RollbackProgress { completed, total };
+            });
         match spawn {
             Ok(worker) => {
                 self.worker = Some(worker);
-                self.progress = (!single).then_some(progress);
+                self.show_source_after_rollback = show_source;
+                self.progress = (confirmation.total > 1).then_some(progress);
             }
             Err(error) => self.message = Some(error.to_string()),
         }
@@ -336,19 +512,15 @@ impl History {
     }
 
     pub fn confirmation(&self, theme: &crate::theme::Theme) -> Option<Text<'static>> {
-        if let Some(single) = self.confirmation {
-            return Some(crate::components::confirmation(
-                if single {
-                    "Undo the selected operation?"
-                } else {
-                    "Undo applied operations in this batch?"
-                }
-                .into(),
-                None,
-                theme,
-            ));
-        }
-        None
+        let confirmation = self.confirmation.as_ref()?;
+        let prompt = if confirmation.selected.is_none() {
+            "Undo applied operations in this batch?".into()
+        } else if confirmation.total == 1 {
+            "Undo the selected operation?".into()
+        } else {
+            format!("Undo {} selected operations?", confirmation.total)
+        };
+        Some(crate::components::confirmation(prompt, None, theme))
     }
 
     pub fn view(&self, height: u16, theme: &crate::theme::Theme) -> Text<'static> {
@@ -380,21 +552,67 @@ impl History {
                 Span::styled(format!(" · {:?}", batch.status), theme.heading),
             ]);
             lines.push(theme.mark_row(header, self.attached_batches.contains(&batch.id), false));
-            lines.extend(crate::components::selectable_rows(
-                crate::list::visible(&batch.operations, self.cursor, count),
-                Some(self.cursor),
-                0,
-                theme,
-                |op| {
-                    [
-                        Span::styled(
-                            format!("{:?}", op.execution),
-                            execution_style(&op.execution, theme),
+            for (index, (depth, row)) in crate::list::visible(&self.detail_rows, self.cursor, count)
+            {
+                let (applied, reverted) = row.outcomes(batch);
+                let mut selected = 0;
+                for &operation in &row.operations {
+                    let op = &batch.operations[operation];
+                    selected += usize::from(self.selected_operations.contains(&op.id));
+                }
+                let first = &batch.operations[row.operations[0]];
+                let partial = if selected > 0 && selected < applied {
+                    "◐ "
+                } else {
+                    ""
+                };
+                let mut summary = format!(" · {applied}/{} applied", row.operations.len());
+                if reverted > 0 {
+                    summary.push_str(&format!(" · {reverted} reverted"));
+                }
+                let content = match &row.item {
+                    DetailItem::Folder(path) => tree::folder_label(
+                        &format!("{partial}{}", tree::name(path)),
+                        self.collapsed_folders.contains(path),
+                        &summary,
+                        theme,
+                    ),
+                    DetailItem::Track => vec![
+                        tree::branch_label(
+                            self.collapsed_tracks.contains(&row.operations[0]),
+                            theme,
                         ),
-                        Span::raw(format!(" · {}", op.target.escape_debug())),
-                    ]
-                },
-            ));
+                        Span::styled(
+                            format!("{partial}{}", tree::name(&first.target).escape_debug()),
+                            theme.file,
+                        ),
+                        Span::styled(summary, theme.muted),
+                    ],
+                    DetailItem::Operation => {
+                        let mut spans = vec![
+                            Span::styled(
+                                format!("{:?}", first.execution),
+                                execution_style(&first.execution, theme),
+                            ),
+                            Span::styled(
+                                format!(
+                                    " · {} · {}",
+                                    crate::review::label(&first.kind),
+                                    first.producer_id.escape_debug()
+                                ),
+                                theme.muted,
+                            ),
+                        ];
+                        if let Some(destination) = operation_destination(&first.kind) {
+                            spans.push(Span::raw(format!(" · {}", destination.escape_debug())));
+                        }
+                        spans
+                    }
+                };
+                let focused = index == self.cursor;
+                let line = theme.list_row(*depth, focused, content);
+                lines.push(theme.mark_row(line, selected > 0 && selected == applied, focused));
+            }
         } else {
             lines.push(
                 if self.batches.is_empty() {
@@ -476,26 +694,49 @@ impl History {
             originals,
         }) = &self.detail
         {
-            let Some(op) = batch.operations.get(self.cursor) else {
+            let Some((_, row)) = self.detail_rows.get(self.cursor) else {
                 return Vec::new();
             };
-            let mut lines = vec![op.target.escape_debug().to_string()];
-            lines.extend(operation_diff(op, originals.get(&op.id)));
-            let reason = op
-                .conflict
-                .as_ref()
-                .map(|conflict| conflict.reason.as_str());
-            if let Some(reason) = reason {
-                lines.push(format!("Conflict: {}", reason.escape_debug()));
-            }
-            for event in events.iter().filter(|event| event.operation_id == op.id) {
-                if let Some(message) = event
-                    .details
-                    .get("message")
-                    .and_then(|value| value.as_str())
-                    .filter(|message| !message.is_empty() && Some(*message) != reason)
-                {
-                    lines.push(message.escape_debug().to_string());
+            let first = &batch.operations[row.operations[0]];
+            let mut lines = match &row.item {
+                DetailItem::Folder(path) => vec![path.escape_debug().to_string()],
+                DetailItem::Track => vec![first.target.escape_debug().to_string()],
+                DetailItem::Operation => {
+                    vec![format!("Producer · {}", first.producer_id.escape_debug())]
+                }
+            };
+            if !matches!(row.item, DetailItem::Operation) {
+                let (applied, reverted) = row.outcomes(batch);
+                lines.push(format!(
+                    "{applied}/{} operations applied",
+                    row.operations.len()
+                ));
+                if reverted > 0 {
+                    lines.push(format!("{reverted} reverted"));
+                }
+            } else {
+                for &index in &row.operations {
+                    let op = &batch.operations[index];
+                    lines.push(format!("Status · {:?}", op.execution));
+                    lines.push(op.target.escape_debug().to_string());
+                    lines.extend(operation_diff(op, originals.get(&op.id)));
+                    let reason = op
+                        .conflict
+                        .as_ref()
+                        .map(|conflict| conflict.reason.as_str());
+                    if let Some(reason) = reason {
+                        lines.push(format!("Conflict: {}", reason.escape_debug()));
+                    }
+                    for event in events.iter().filter(|event| event.operation_id == op.id) {
+                        if let Some(message) = event
+                            .details
+                            .get("message")
+                            .and_then(|value| value.as_str())
+                            .filter(|message| !message.is_empty() && Some(*message) != reason)
+                        {
+                            lines.push(message.escape_debug().to_string());
+                        }
+                    }
                 }
             }
             if let Some(source) = self.rollback_sources.get(&batch.id) {
@@ -550,6 +791,74 @@ impl History {
                 })
                 .collect::<Vec<_>>(),
         )
+    }
+}
+
+fn detail_rows(
+    batch: &OperationBatch,
+    collapsed_folders: &HashSet<String>,
+    collapsed_tracks: &HashSet<usize>,
+) -> Vec<(usize, DetailRow)> {
+    let mut tree = Tree::default();
+    let mut track_indices = BTreeMap::new();
+    let mut tracks: Vec<Vec<usize>> = Vec::new();
+    for (index, op) in batch.operations.iter().enumerate() {
+        let key = (
+            op.file_id.as_deref(),
+            op.file_id.is_none().then_some(op.target.as_str()),
+        );
+        let track = *track_indices.entry(key).or_insert_with(|| {
+            let track = tracks.len();
+            tracks.push(Vec::new());
+            tree.push(&op.target, track);
+            track
+        });
+        tracks[track].push(index);
+    }
+    let mut rows = Vec::new();
+    tree.visit(collapsed_folders, |depth, entry| match entry {
+        Entry::Folder(path) => rows.push((
+            depth,
+            DetailRow {
+                item: DetailItem::Folder(path.to_owned()),
+                operations: tree
+                    .files_in(path)
+                    .flat_map(|&track| tracks[track].iter().copied())
+                    .collect(),
+            },
+        )),
+        Entry::File(&track) => {
+            let operations = &tracks[track];
+            rows.push((
+                depth,
+                DetailRow {
+                    item: DetailItem::Track,
+                    operations: operations.clone(),
+                },
+            ));
+            if !collapsed_tracks.contains(&operations[0]) {
+                rows.extend(operations.iter().map(|&index| {
+                    (
+                        depth + 1,
+                        DetailRow {
+                            item: DetailItem::Operation,
+                            operations: vec![index],
+                        },
+                    )
+                }));
+            }
+        }
+    });
+    rows
+}
+
+fn operation_destination(kind: &OperationKind) -> Option<&str> {
+    match kind {
+        OperationKind::RenameFile { destination }
+        | OperationKind::MoveFile { destination, .. }
+        | OperationKind::RenameDirectory { destination }
+        | OperationKind::MoveDirectory { destination } => Some(destination),
+        _ => None,
     }
 }
 

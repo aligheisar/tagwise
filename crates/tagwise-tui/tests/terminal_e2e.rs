@@ -885,7 +885,7 @@ fn confirms_and_applies_only_accepted_operations_and_reports_conflict() {
             ("Batch 1/1", b"\r"),
             ("Confirm apply", b"\r"),
             ("Scan complete", b"\r"),
-            ("Folder:", b"6\rj"),
+            ("Folder:", b"6\rjjj"),
             ("exists", b"q"),
         ],
     );
@@ -989,7 +989,7 @@ fn edits_overview_tags_and_undoes_the_save_from_history() {
             ("\x1b[?25l", b"6"),
             ("Edit tags", b"\ru"),
             ("Confirm rollback", b"y"),
-            ("track.mp3", b"q"),
+            ("Reverted 1 operation", b"q"),
         ],
     );
     synchronize(&mut conn, "music", &tagwise_metadata::LoftyMetadata, |_| {}).unwrap();
@@ -1005,7 +1005,7 @@ fn edits_overview_tags_and_undoes_the_save_from_history() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn browses_history_and_rolls_back_one_operation_then_the_batch() {
+fn history_leaves_dependent_operation_in_place_until_whole_batch_rollback() {
     use tagwise_core::{BatchStatus, ExecutionStatus, OperationBatch, OperationKind, ReviewStatus};
     use tagwise_database::{LibraryService, indexed_files, operation_store, synchronize};
 
@@ -1013,7 +1013,7 @@ fn browses_history_and_rolls_back_one_operation_then_the_batch() {
     let root = data.path().join("Music");
     std::fs::create_dir(&root).unwrap();
     let audio = include_bytes!("../../tagwise-metadata/tests/fixtures/silence.mp3");
-    for name in ["first.mp3", "second.mp3"] {
+    for name in ["first.mp3", "second.mp3", "third.mp3"] {
         std::fs::write(root.join(name), audio).unwrap();
     }
     let database = data.path().join("tagwise.sqlite3");
@@ -1022,12 +1022,12 @@ fn browses_history_and_rolls_back_one_operation_then_the_batch() {
         .register("music", "Music", &root, "2026-01-01")
         .unwrap();
     conn.execute(
-        "INSERT INTO producers(id,name,version) VALUES ('test','Test','1')",
+        "INSERT INTO producers(id,name,version) VALUES ('test','Test','1'), ('dependent','Dependent','1')",
         [],
     )
     .unwrap();
     synchronize(&mut conn, "music", &tagwise_metadata::LoftyMetadata, |_| {}).unwrap();
-    let operations = indexed_files(&conn, "music")
+    let mut operations: Vec<_> = indexed_files(&conn, "music")
         .unwrap()
         .iter()
         .map(|file| {
@@ -1046,6 +1046,13 @@ fn browses_history_and_rolls_back_one_operation_then_the_batch() {
             op
         })
         .collect();
+    let mut dependent = operations[0].clone();
+    dependent.id = "dependent-move".into();
+    dependent.producer_id = "dependent".into();
+    dependent.kind = OperationKind::RenameFile {
+        destination: "final-first.mp3".into(),
+    };
+    operations.push(dependent);
     let mut batch = OperationBatch {
         id: "history-original".into(),
         library_id: "music".into(),
@@ -1059,26 +1066,47 @@ fn browses_history_and_rolls_back_one_operation_then_the_batch() {
         data.path(),
         &root,
         &[
-            ("\x1b[?25l", b"6\ru"),
-            ("Confirm rollback", b"y"),
-            ("new-first.mp3", b"q"),
+            ("\x1b[?25l", b"6\r"),
+            ("dependent", b"j u"),
+            ("Undo the selected operation?", b"y"),
+            ("Undo failed", b"u"),
+            ("Undo the selected operation?", b"nq"),
         ],
     );
-    assert_eq!(std::fs::read(root.join("first.mp3")).unwrap(), audio);
+    assert!(!root.join("first.mp3").exists());
+    assert_eq!(std::fs::read(root.join("final-first.mp3")).unwrap(), audio);
     assert!(root.join("new-second.mp3").exists());
+
+    let output = run_from_overview(
+        data.path(),
+        &root,
+        &[
+            ("\x1b[?25l", b"6\rjju"),
+            ("Undo the selected operation?", b"y"),
+            ("Reverted 1 operation", b"q"),
+        ],
+    );
+    let screen = String::from_utf8_lossy(&output);
+    assert!(screen.contains("PartiallyReverted"));
+    assert!(screen.contains("1 reverted"));
+    assert!(!root.join("first.mp3").exists());
+    assert_eq!(std::fs::read(root.join("new-first.mp3")).unwrap(), audio);
+    assert!(!root.join("final-first.mp3").exists());
 
     run_from_overview(
         data.path(),
         &root,
         &[
-            ("\x1b[?25l", b"6j\rU"),
-            ("Confirm rollback", b"y"),
-            ("new-second.mp3", b"q"),
+            ("\x1b[?25l", b"6j\rjjj U"),
+            ("Undo applied operations in this batch?", b"y"),
+            ("batch history-original", b"q"),
         ],
     );
     assert_eq!(std::fs::read(root.join("second.mp3")).unwrap(), audio);
+    assert_eq!(std::fs::read(root.join("third.mp3")).unwrap(), audio);
     assert!(!root.join("new-first.mp3").exists());
     assert!(!root.join("new-second.mp3").exists());
+    assert!(!root.join("new-third.mp3").exists());
     let conn = tagwise_database::open(database).unwrap();
     let original = operation_store::load(&conn, "history-original")
         .unwrap()
@@ -1092,17 +1120,17 @@ fn browses_history_and_rolls_back_one_operation_then_the_batch() {
     );
     let sources = operation_store::rollback_sources(&conn, "music").unwrap();
     assert_eq!(sources.len(), 2);
+    let mut counts = Vec::new();
     for (rollback_id, original_id) in sources {
         assert_eq!(original_id, "history-original");
-        let originals = operation_store::rollback_originals(&conn, &rollback_id).unwrap();
-        assert_eq!(originals.len(), 1);
+        counts.push(
+            operation_store::rollback_originals(&conn, &rollback_id)
+                .unwrap()
+                .len(),
+        );
     }
-    assert_eq!(
-        operation_store::recorded_batches(&conn, "music")
-            .unwrap()
-            .len(),
-        3
-    );
+    counts.sort_unstable();
+    assert_eq!(counts, [1, 3]);
 }
 
 #[test]

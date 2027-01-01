@@ -44,6 +44,7 @@ pub use tags::{
     effective_proposals, plan_tag_edits, plan_tag_moves, project_tag_tracks, renamer_title_inputs,
     tag_values,
 };
+pub use tagwise_operations::rollback_selection;
 pub use templates::{Template, TemplateStep};
 pub use triage::{
     BatchReport as TriageBatchReport, BatchWorker as TriageBatchWorker, TriageFailure, TriageGroup,
