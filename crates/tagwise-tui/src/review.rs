@@ -1876,7 +1876,8 @@ impl Review {
                     .as_ref()
                     .map(|editor| editor.inline_lines(remaining, theme).into_iter());
                 let active = inline.as_mut().and_then(Iterator::next);
-                let popup_height = inline.as_ref().map_or(0, ExactSizeIterator::len);
+                let start = lines.len();
+                let mut active_line = None;
                 let mut entries = Vec::new();
                 let mut selected = 0;
                 let mut previous_source = None;
@@ -1890,8 +1891,7 @@ impl Review {
                     }
                     entries.push((position, false));
                 }
-                for (_, &(position, heading)) in
-                    crate::list::visible(&entries, selected, remaining.saturating_sub(popup_height))
+                for (_, &(position, heading)) in crate::list::visible(&entries, selected, remaining)
                 {
                     let change = &rows[position];
                     if heading {
@@ -1902,6 +1902,7 @@ impl Review {
                     } else if position == cursor
                         && let Some(row) = &active
                     {
+                        active_line = Some(lines.len());
                         lines.push(row.clone());
                     } else {
                         lines.push(crate::components::field_row(
@@ -1914,7 +1915,19 @@ impl Review {
                         ));
                     }
                 }
-                lines.extend(inline.into_iter().flatten());
+                if let Some(active) = active_line {
+                    let below = (start + remaining).saturating_sub(active + 1);
+                    let popup_height = inline.as_ref().map_or(0, ExactSizeIterator::len);
+                    let popup = inline.into_iter().flatten();
+                    let above = popup_height > below && active - start > below;
+                    let available = if above { active - start } else { below };
+                    crate::metadata_editor::overlay_suggestions(
+                        &mut lines,
+                        active,
+                        above,
+                        popup.take(available).collect(),
+                    );
+                }
             } else if let Some(editor) = &self.metadata_editor {
                 lines.extend(editor.lines(0, remaining, theme));
             }

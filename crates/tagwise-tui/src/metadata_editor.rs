@@ -337,27 +337,55 @@ impl MetadataEditor {
         }
         let suggestions = self.suggestions();
         let popup_height = suggestions.len().min(5).min(height.saturating_sub(1));
-        let row_height = if inline { 1 } else { height - popup_height };
-        let mut lines: Vec<_> = list::visible(&self.rows, self.cursor, row_height)
-            .map(|(index, (field, value))| {
-                let draft = self
-                    .input
-                    .as_ref()
-                    .filter(|_| index == self.cursor)
-                    .map(|(editing_label, input)| (*editing_label, input));
-                let value = (!matches!(self.fields, Fields::Names))
-                    .then(|| value.as_deref().unwrap_or("(clear field)"));
-                field_row(field, value, draft, depth, index == self.cursor, theme)
-            })
-            .collect();
-        lines.extend(self.autocomplete.rows(
+        let row_height = if inline { 1 } else { height };
+        let mut lines = Vec::new();
+        let mut active = 0;
+        for (index, (field, value)) in list::visible(&self.rows, self.cursor, row_height) {
+            let selected = index == self.cursor;
+            if selected {
+                active = lines.len();
+            }
+            let draft = self
+                .input
+                .as_ref()
+                .filter(|_| selected)
+                .map(|(editing_label, input)| (*editing_label, input));
+            let value = (!matches!(self.fields, Fields::Names))
+                .then(|| value.as_deref().unwrap_or("(clear field)"));
+            lines.push(field_row(field, value, draft, depth, selected, theme));
+        }
+        let below = height.saturating_sub(active + 1);
+        let above = below < popup_height && active > below;
+        let available = if above { active } else { below };
+        let popup = self.autocomplete.rows(
             &suggestions,
-            popup_height,
+            popup_height.min(available),
             depth + 1,
             theme,
             |name| Span::raw(*name),
-        ));
+        );
+        overlay_suggestions(&mut lines, active, above, popup);
         lines
+    }
+}
+
+pub fn overlay_suggestions(
+    lines: &mut Vec<Line<'static>>,
+    active: usize,
+    above: bool,
+    popup: Vec<Line<'static>>,
+) {
+    let start = if above {
+        active - popup.len()
+    } else {
+        active + 1
+    };
+    for (index, suggestion) in (start..).zip(popup) {
+        if let Some(row) = lines.get_mut(index) {
+            *row = suggestion;
+        } else {
+            lines.push(suggestion);
+        }
     }
 }
 
@@ -385,6 +413,33 @@ mod tests {
         let redone = undone.refreshed(&after).unwrap();
         assert_eq!(redone.rows, editor.rows);
         assert_eq!(redone.cursor, 1);
+    }
+
+    #[test]
+    fn autocomplete_overlays_rows_below_the_field_being_edited() {
+        let tags = Tags::from([
+            ("artist".into(), vec!["Example Artist".into()]),
+            ("title".into(), vec!["Example Track".into()]),
+        ]);
+        let mut editor = MetadataEditor::new(&OperationKind::UpdateTags { tags })
+            .unwrap()
+            .with_target("track.mp3");
+        editor.key(KeyCode::Char('f')).unwrap();
+
+        let lines = editor.lines(0, 10, &Theme::default());
+        assert!(lines[0].to_string().contains("Example Artist"));
+        assert!(lines[1].to_string().contains("artist"));
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.to_string().contains("Example Track"))
+        );
+        assert_ne!(lines[0].style.bg, lines[1].style.bg);
+
+        let short_lines = editor.lines(0, 2, &Theme::default());
+        assert_eq!(short_lines.len(), 2);
+        assert!(short_lines[0].to_string().contains("Example Artist"));
+        assert!(short_lines[1].to_string().contains("artist"));
     }
 
     #[test]
